@@ -1,0 +1,8 @@
+/target
+/assets2/
+/renders/
+*.pt
+/glbs/
+/rotation_frames/
+/rotation_frames2/
+/runs/

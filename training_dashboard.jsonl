@@ -1,0 +1,4 @@
+{"event":"init","t":1794904069748,"widgets":[{"name":"loss","kind":"curve"},{"name":"val_psnr_fg","kind":"curve"},{"name":"val_normal_deg","kind":"curve"},{"name":"val_iou","kind":"graph"},{"name":"lr","kind":"box"},{"name":"img_per_s","kind":"box"},{"name":"vram_gb","kind":"box"}]}
+{"event":"hero","t":1794904069748,"text":"Preparing run: calibrating assets and loading data..."}
+{"event":"hero","t":1794904104770,"text":"Starting training..."}
+{"event":"hero","t":1794904104770,"text":"Paused at step 0/40000, loss nan"}
