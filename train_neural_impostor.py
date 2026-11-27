@@ -69,6 +69,29 @@ stays on stdout, metrics go to <out_dir>/metrics.jsonl, checkpoints to <out_dir>
 ckpt_best.pt, and pause is  kill -USR1 <pid>  (the pid is printed). --resume (or --resume_from)
 continues from ckpt_last.pt. Only torch, numpy, scipy and pillow are needed.
 
+COOL / FAST PATH (WSL2, RTX laptop)
+-----------------------------------
+What keeps a CPU core hot in the normal loop is the trainer thread: thousands of kernel launches per step and a
+spin-wait for the GPU. The finite-gradient check now waits on a blocking CUDA event (the thread sleeps), and the
+[train] line shows `trainer-thread CPU xx%` so the effect is visible. Optional flags:
+
+    --step_sleep_ms 25      real idle time per step; never more than --max_sleep_frac (30%) of the median step
+    --cuda_graph            capture the step as 2 CUDA graphs (needs --accum 1 --k_max 3 --view_dropout 0, no --compile);
+                            falls back to the normal loop if capture fails. Compare the first 200 steps' loss with and
+                            without it before trusting a long run.
+    --data_mode gpuzstd     whole training set compressed in VRAM, decoded per step with nvCOMP, batches sampled from
+                            ALL assets. Build the cache once (low priority, parallel, self-checked). The converter runs
+                            on Windows too, straight from the renders on D: (see convert_gpu_cache.py), and WSL can read
+                            the .gzc files over /mnt/d at start-up, so the PNGs never need copying:
+
+        python convert_gpu_cache.py --data_root ~/data/assets2 --out_dir ~/runs/impostor --cache_dir ~/data/impostor_gpucache
+        python train_neural_impostor.py --data_root ~/data/assets2 --out_dir ~/runs/impostor --data_mode gpuzstd \
+            --cache_dir ~/data/impostor_gpucache --step_sleep_ms 25 --cuda_graph
+
+    Needs: pip install zstandard nvidia-nvcomp-cu12. Validation assets still come from the PNGs.
+    The cache bakes depth/R: after a recalibration re-run convert_gpu_cache.py (only changed assets are redone with
+    --only_missing).
+
 SQLite log (tc.init_log): one row every --log_every steps plus one at every validation; NaN means
 not measured at that row. Columns: train_step, loss (= total), comp, fg, alpha, depth, normal,
 grad, lpips, lr, img_per_s, vram_gb, val_psnr_fg, val_psnr, val_iou, val_depth_l1,
@@ -260,9 +283,13 @@ def parse_args():
     p.add_argument("--clip", type=float, default=1.0)
     p.add_argument("--num_workers", type=int, default=2,
                    help="each worker caches decoded views in RAM (~1.4 GB for 30 assets @256)")
-    p.add_argument("--data_mode", default="gpu", choices=["gpu", "loader"],
+    p.add_argument("--data_mode", default="gpu", choices=["gpu", "loader", "gpuzstd"],
                    help="gpu = decode once into RAM, keep chunks resident in VRAM, double-buffered; "
-                        "loader = old per-step DataLoader path")
+                        "loader = old per-step DataLoader path; "
+                        "gpuzstd = whole training set compressed in VRAM (zstd frames made by convert_gpu_cache.py), "
+                        "decoded per step on the GPU with nvCOMP, batches sampled from all assets (needs --cache_dir)")
+    p.add_argument("--cache_dir", default=None,
+                   help="folder with the <asset>.gzc files from convert_gpu_cache.py (--data_mode gpuzstd; use a WSL path)")
     p.add_argument("--gpu_budget_gb", type=float, default=3.0,
                    help="VRAM for dataset chunks. If the data fits it stays resident; otherwise two slots of "
                         "budget/2 are double-buffered (train on one while the next uploads)")
@@ -271,11 +298,26 @@ def parse_args():
     p.add_argument("--cpu_threads", type=int, default=2, help="torch CPU threads in the trainer process (the GPU does the work)")
     p.add_argument("--step_sleep_ms", type=float, default=0.0,
                    help="optional thermal throttle: sleep this long after every optimizer step (0 = off)")
+    p.add_argument("--max_sleep_frac", type=float, default=0.30,
+                   help="never sleep longer than this fraction of the measured median step time, so the throttle "
+                        "cannot slow training down by more than ~1/(1+frac) of the speed (use a large value to disable)")
+    p.add_argument("--cuda_graph", action="store_true",
+                   help="capture the training step as CUDA graphs (trainer thread almost idle). Needs --accum 1, "
+                        "--k_max 3, --view_dropout 0, no --compile; falls back to the normal loop if capture fails")
     p.add_argument("--chunk_steps", type=int, default=0,
                    help="optimizer steps per VRAM chunk before swapping (0 = one pass over the chunk)")
     p.add_argument("--no_amp", action="store_true")
     p.add_argument("--compile", action="store_true", help="torch.compile the net (needs Triton)")
     p.add_argument("--seed", type=int, default=0)
+    # resolution scaling / tight crops
+    p.add_argument("--multires", action="store_true",
+                   help="train the TARGET camera at random resolutions (--res_set) with a tight per-asset crop (half-extent "
+                        "measured from the masks); the source views stay at --resolution. Cannot be combined with --cuda_graph "
+                        "(static shapes)")
+    p.add_argument("--res_set", default="64,96,128,192,256",
+                   help="comma list of target resolutions sampled per step with --multires (each between 16 and --resolution)")
+    p.add_argument("--p_loose", type=float, default=0.3,
+                   help="--multires: probability that a sample uses a random looser crop (between the tight crop and the full frame)")
     # loss weights
     p.add_argument("--w_comp", type=float, default=0.5)
     p.add_argument("--w_fg", type=float, default=1.0)
@@ -407,15 +449,33 @@ class Asset:
         self.R = 1.0
         self.normal_space = "world"
         cache = Path(cache_dir) / f"{self.name}.json"
+        self.half_ext = None
         if cache.exists() and not cfg.recalibrate:
             c = json.load(open(cache))
             self.R, self.normal_space, self.report = c["R"], c["normal_space"], c["report"]
+            self.half_ext = c.get("half_ext")
         else:
             self.calibrate(cfg)
+        if self.half_ext is None:               # new asset, or a calibration cache from before the crop size existed
+            self.half_ext = self.measure_extent()
             cache.parent.mkdir(parents=True, exist_ok=True)
-            json.dump({"R": self.R, "normal_space": self.normal_space, "report": self.report},
-                      open(cache, "w"), indent=1)
+            json.dump({"R": self.R, "normal_space": self.normal_space, "report": self.report,
+                       "half_ext": self.half_ext}, open(cache, "w"), indent=1)
         self.ok = self.report.get("ok", False)
+
+    def measure_extent(self, margin=1.03):
+        """Tangent-space half-extent of the foreground over ALL kept views = the tight crop half-size h of this asset
+        (a target camera frame spans +-h; the full frame is tan(fov/2))."""
+        h_full = math.tan(self.fov / 2)
+        e, n = 0.0, 1
+        for i in self.ids[self.keep]:
+            mk = np.array(Image.open(_stem(self.dir, i) + "_mask.png").convert("L")) > 127
+            if not mk.any():
+                continue
+            n = mk.shape[0]
+            ys, xs = np.nonzero(mk)
+            e = max(e, float(np.abs(xs + 0.5 - n / 2).max()), float(np.abs(ys + 0.5 - n / 2).max()))
+        return float(min(h_full, (e + 0.5) / (n / 2) * h_full * margin)) if e > 0 else float(h_full)
 
     # -- calibration ---------------------------------------------------------
     def _sample(self, i, rng, n=3000):
@@ -608,6 +668,7 @@ class ImpostorDataset(Dataset):
             tgt_depth=torch.from_numpy(tg["depth"]), tgt_mask=torch.from_numpy(tg["mask"]),
             tgt_pos=torch.from_numpy(asset.pos[t]).float(), tgt_rot=torch.from_numpy(asset.rot[t]).float(),
             nrm_cam=torch.tensor(asset.normal_space == "camera"),
+            tgt_h=torch.tensor(asset.half_ext, dtype=torch.float32),
         )
 
 
@@ -698,6 +759,7 @@ class AssetPlan:
             sel, b, v = select_views(dirs[pool], dirs[t], K)
             self.src[t], self.bary[t], self.valid[t] = pool[sel], b, v
         self.nrm_cam = asset.normal_space == "camera"
+        self.half_ext = float(asset.half_ext)
         self.bytes = self.n * 12 * cfg.resolution ** 2      # rgb+pad+nrm (3 each) + depth fp16 (2) + mask (1)
 
 
@@ -742,7 +804,7 @@ class RamTier:
 
 class Chunk:
     """A set of whole assets resident on `device`, plus a shuffled sampler over their target views."""
-    _T = ("rgb", "pad", "nrm", "depth", "mask", "pos", "rot", "tgt", "src", "bary", "valid", "nrm_cam", "_perm")
+    _T = ("rgb", "pad", "nrm", "depth", "mask", "pos", "rot", "tgt", "src", "bary", "valid", "nrm_cam", "h", "_perm")
 
     def __init__(self, plans, arrays, cfg, device, stride=1):
         self.device, H = device, cfg.resolution
@@ -750,18 +812,20 @@ class Chunk:
         new = lambda shape, dt: torch.empty(shape, dtype=dt, device=device)
         self.rgb, self.pad, self.nrm = (new((n, 3, H, H), torch.uint8) for _ in range(3))
         self.depth, self.mask = new((n, H, H), torch.float16), new((n, H, H), torch.uint8)
-        off, tgt, src, bary, valid, nc = 0, [], [], [], [], []
+        off, tgt, src, bary, valid, nc, hh = 0, [], [], [], [], [], []
         for p, arr in zip(plans, arrays):
             for k in ("rgb", "pad", "nrm", "depth", "mask"):
                 getattr(self, k)[off:off + p.n].copy_(torch.from_numpy(arr[k]), non_blocking=True)
             ts = np.arange(0, p.n, stride)
             tgt.append(off + ts); src.append(off + p.src[ts]); bary.append(p.bary[ts]); valid.append(p.valid[ts])
             nc.append(np.full(len(ts), p.nrm_cam))
+            hh.append(np.full(len(ts), p.half_ext))
             off += p.n
         to = lambda x, dt: torch.from_numpy(np.concatenate(x)).to(device=device, dtype=dt)
         self.pos, self.rot = to([p.pos for p in plans], torch.float32), to([p.rot for p in plans], torch.float32)
         self.tgt, self.src = to(tgt, torch.long), to(src, torch.long)
         self.bary, self.valid, self.nrm_cam = to(bary, torch.float32), to(valid, torch.bool), to(nc, torch.bool)
+        self.h = to(hh, torch.float32)                  # per-sample tight crop half-extent (tangent units)
         self.n_samples = len(self.tgt)
         self.nbytes = sum(getattr(self, k).numel() * getattr(self, k).element_size() for k in ("rgb", "pad", "nrm", "depth", "mask"))
         self._perm, self._ptr = torch.randperm(self.n_samples, device=device), 0
@@ -792,7 +856,7 @@ class Chunk:
             src_rgb=self.pad[s], src_nrm=self.nrm[s], src_depth=self.depth[s], src_mask=self.mask[s],
             src_pos=self.pos[s], src_rot=self.rot[s], src_bary=self.bary[ids][:, :K], src_valid=self.valid[ids][:, :K],
             tgt_rgb=self.rgb[t], tgt_nrm=self.nrm[t], tgt_depth=self.depth[t], tgt_mask=self.mask[t],
-            tgt_pos=self.pos[t], tgt_rot=self.rot[t], nrm_cam=self.nrm_cam[ids])
+            tgt_pos=self.pos[t], tgt_rot=self.rot[t], nrm_cam=self.nrm_cam[ids], tgt_h=self.h[ids])
 
     def batch(self, B, K):
         return self.gather(self.sample_ids(B), K)
@@ -959,6 +1023,8 @@ def prepare_batch(b, device):
     g["src_pos"], g["src_rot"] = b["src_pos"].to(device), b["src_rot"].to(device)
     g["tgt_pos"], g["tgt_rot"] = b["tgt_pos"].to(device), b["tgt_rot"].to(device)
     g["src_bary"], g["src_valid"] = b["src_bary"].to(device), b["src_valid"].to(device)
+    if "tgt_h" in b:                                   # per-sample tight crop half-extent (only --multires uses it)
+        g["tgt_h"] = b["tgt_h"].to(device).float()
     g["src_rgb"] = b["src_rgb"].to(device).float() / 255.0
     g["src_depth"] = b["src_depth"].to(device).float()
     g["src_mask"] = b["src_mask"].to(device).float()
@@ -985,7 +1051,9 @@ def prepare_batch(b, device):
 
 
 @torch.no_grad()
-def warp_sources(g, K, geom, vis_tol):
+def warp_sources_v1(g, K, geom, vis_tol):
+    """Legacy single-camera warp, kept as the reference for the regression check in --mode selftest.
+    Use warp_sources / warp_sources_cam below."""
     B = g["src_rgb"].shape[0]
     H, W = geom.H, geom.W
     HW, N = H * W, B * K
@@ -1046,6 +1114,148 @@ def warp_sources(g, K, geom, vis_tol):
     )
 
 
+# -----------------------------------------------------------------------------
+# Resolution-independent target camera. A camera is (res, h): a res x res pixel grid whose frame spans +-h in
+# tangent space (h = tan(fov/2) is the full frame, a smaller h is a tight crop). The SOURCE views always stay
+# full-frame at --resolution. warp_sources(g, K, geom, vis_tol) is the old same-camera call, unchanged for callers.
+# -----------------------------------------------------------------------------
+class Cam:
+    def __init__(self, res, device):
+        self.res = res
+        ys, xs = torch.meshgrid(torch.arange(res), torch.arange(res), indexing="ij")
+        self.xn = ((xs.float() + 0.5) / res * 2 - 1).reshape(-1).to(device)      # x right, [-1, 1]
+        self.yn = (1 - (ys.float() + 0.5) / res * 2).reshape(-1).to(device)      # y up,    [-1, 1]
+
+    def rays(self, h):
+        """h: float or [B] tensor -> [B,3,HW] camera-space points at z-depth 1 (the camera looks down -z)."""
+        if not torch.is_tensor(h):
+            h = torch.full((1,), float(h), device=self.xn.device)      # a fill kernel: safe inside CUDA-graph capture
+        h = h.reshape(-1, 1).float()
+        return torch.stack([self.xn * h, self.yn * h, -torch.ones_like(self.xn).expand(h.shape[0], -1)], 1)
+
+
+def _cam_of(geom):
+    """The Cam equivalent of a legacy Geom (cached on it, so it is built before any CUDA-graph capture)."""
+    if getattr(geom, "_cam", None) is None:
+        geom._cam = Cam(geom.H, geom.rays.device)
+    return geom._cam
+
+
+def splat_cam(cs, ct, depth, valid, R_s, p_s, R_t, p_t, h_s, h_t):
+    """Z-buffered forward splat of source depth (cs camera, half-extent h_s) into the target camera (ct, h_t[N])."""
+    N, Ht = depth.shape[0], ct.res
+    cam_s = cs.rays(h_s) * depth.reshape(N, 1, -1)
+    Rt_T = R_t.transpose(1, 2)
+    cam_t = (Rt_T @ R_s) @ cam_s + Rt_T @ (p_s - p_t).unsqueeze(-1)
+    dt = -cam_t[:, 2]
+    ok = valid.reshape(N, -1) & (dt > 1e-3)
+    dts = dt.clamp_min(1e-3)
+    ix = (Ht / 2 * (1 + cam_t[:, 0] / (dts * h_t[:, None]))).floor().long()
+    iy = (Ht / 2 * (1 - cam_t[:, 1] / (dts * h_t[:, None]))).floor().long()
+    ok = ok & (ix >= 0) & (ix < Ht) & (iy >= 0) & (iy < Ht)
+    idx = iy.clamp(0, Ht - 1) * Ht + ix.clamp(0, Ht - 1)
+    src = torch.where(ok, dt, torch.full_like(dt, float("inf")))
+    buf = torch.full((N, Ht * Ht), float("inf"), device=depth.device, dtype=depth.dtype)
+    buf.scatter_reduce_(1, idx, src, reduce="amin", include_self=True)
+    return buf.view(N, Ht, Ht)
+
+
+@torch.no_grad()
+def warp_sources_cam(g, K, cs, ct, h_s, h_t, vis_tol, hole_iters=2):
+    """cs: source Cam (full frame, half-extent h_s = float); ct: target Cam at ANY resolution; h_t: [B] target
+    half-extents (tangent units). hole_iters: close_holes passes; raise it when the target is denser than the sources."""
+    B = g["src_rgb"].shape[0]
+    Hs, Ht = cs.res, ct.res
+    HWt, N = Ht * Ht, B * K
+    sd, sm = g["src_depth"][:, :K], g["src_mask"][:, :K]
+    sv = g["src_valid"][:, :K]
+    sp, sR = g["src_pos"][:, :K], g["src_rot"][:, :K]
+    tp, tR = g["tgt_pos"], g["tgt_rot"]
+    bary = g["src_bary"][:, :K]
+
+    # 1. forward splat -> fused target depth
+    px_ok = (sd > 0) & (sm > 0.5) & sv[:, :, None, None]
+    d = splat_cam(cs, ct, sd.reshape(N, Hs, Hs), px_ok.reshape(N, Hs, Hs), sR.reshape(N, 3, 3), sp.reshape(N, 3),
+                  tR.repeat_interleave(K, 0), tp.repeat_interleave(K, 0), h_s, h_t.repeat_interleave(K))
+    d = close_holes(d.unsqueeze(1), hole_iters).view(B, K, Ht, Ht).amin(1)       # [B,Ht,Ht]
+    valid_t = torch.isfinite(d)
+    d0 = torch.where(valid_t, d, torch.zeros_like(d))
+
+    # 2. backward sample every source at the target surface points
+    ray = ct.rays(h_t)                                                         # [B,3,HWt]
+    world = tR @ (ray * d0.reshape(B, 1, -1)) + tp.unsqueeze(-1)
+    rel = world[:, None] - sp.unsqueeze(-1)
+    cam_s = torch.einsum("bkji,bkjn->bkin", sR, rel)
+    zs = -cam_s[:, :, 2]
+    zsc = zs.clamp_min(1e-3)
+    u = Hs / 2 * (1 + cam_s[:, :, 0] / (zsc * h_s))
+    v = Hs / 2 * (1 - cam_s[:, :, 1] / (zsc * h_s))
+    inb = (u >= 0) & (u < Hs) & (v >= 0) & (v < Hs) & (zs > 1e-3)
+    grid = torch.stack([2 * u / Hs - 1, 2 * v / Hs - 1], -1).view(N, Ht, Ht, 2)
+    packed = torch.cat([g["src_rgb"][:, :K], g["src_nrm"][:, :K], sm.unsqueeze(2)], 2).reshape(N, 7, Hs, Hs)
+    samp = F.grid_sample(packed, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    dsamp = F.grid_sample(sd.reshape(N, 1, Hs, Hs), grid, mode="nearest", padding_mode="zeros",
+                          align_corners=False).view(B, K, HWt)
+    samp = samp.view(B, K, 7, HWt)
+    wrgb, wnrm, wmask = samp[:, :, 0:3], samp[:, :, 3:6], samp[:, :, 6:7]
+    dz = zs - dsamp
+    have = inb & (dsamp > 0) & valid_t.view(B, 1, HWt)
+    vis = (have & (dz.abs() < vis_tol) & sv[:, :, None]).float()
+    dz_c = torch.where(have, (dz / vis_tol).clamp(-2, 2), torch.zeros_like(dz))
+
+    v_t = F.normalize(tp[:, None, :, None] - world[:, None], dim=2, eps=1e-6)
+    v_s = F.normalize(sp.unsqueeze(-1) - world[:, None], dim=2, eps=1e-6)
+    cos_t = (wnrm * v_t).sum(2).clamp(-1, 1)
+    cos_s = (wnrm * v_s).sum(2).clamp(-1, 1)
+    dir_s = F.normalize(sp, dim=-1)
+    dir_t = F.normalize(tp, dim=-1)
+    ang = torch.acos((dir_s * dir_t[:, None]).sum(-1).clamp(-1, 1)) / 0.5            # [B,K]
+    one = torch.ones(B, K, 1, HWt, device=d.device)
+    vt = valid_t.view(B, 1, 1, HWt).float()
+    feats = torch.cat([wrgb, wnrm, vis.unsqueeze(2), wmask, dz_c.unsqueeze(2),
+                       bary[:, :, None, None] * one, ang[:, :, None, None] * one,
+                       cos_t.unsqueeze(2), cos_s.unsqueeze(2)], 2) * vt
+    ray_w = tR @ (ray / ray.norm(dim=1, keepdim=True))
+    glob = torch.cat([d0.view(B, 1, HWt) / 3.0, valid_t.view(B, 1, HWt).float(), ray_w], 1)
+    return dict(
+        feats=feats.view(B, K, N_VIEW_CH, Ht, Ht), glob=glob.view(B, N_GLOB_CH, Ht, Ht),
+        wrgb=wrgb.reshape(B, K, 3, Ht, Ht), wnrm=wnrm.reshape(B, K, 3, Ht, Ht),
+        vis=vis.view(B, K, 1, Ht, Ht), d0=d0.view(B, 1, Ht, Ht), valid_t=valid_t.view(B, 1, Ht, Ht),
+        vv=sv.float(), bary=bary,
+    )
+
+
+def warp_sources(g, K, geom, vis_tol):
+    """Source and target share one camera (training default, evaluation, the viewers, the TRT reference dump)."""
+    B = g["src_rgb"].shape[0]
+    h = (geom.H / 2.0) / geom.f
+    cam = _cam_of(geom)
+    return warp_sources_cam(g, K, cam, cam, h, torch.full((B,), h, device=geom.rays.device), vis_tol)
+
+
+def crop_resize(x, rel, res, ss, nearest=False):
+    """x [B,C,H,W] full frame; the window is the central fraction rel[B] of it -> [B,C,res,res]. Box-filtered by
+    sampling res*ss points bilinearly and averaging ss x ss (ss=1 for nearest)."""
+    B, n = x.shape[0], res * ss
+    c = ((torch.arange(n, device=x.device, dtype=torch.float32) + 0.5) / n) * 2 - 1
+    gx = (c[None, None, :] * rel[:, None, None]).expand(B, n, n)
+    gy = (c[None, :, None] * rel[:, None, None]).expand(B, n, n)
+    y = F.grid_sample(x, torch.stack([gx, gy], -1), mode="nearest" if nearest else "bilinear",
+                      padding_mode="border", align_corners=False)
+    return y if nearest else F.avg_pool2d(y, ss)
+
+
+def retarget(g, r, h_t, h_full, ss):
+    """Crop + resize the ground-truth target of a prepared batch to the target camera (res r, half-extent h_t[B])."""
+    rel = h_t / h_full
+    g["tgt_rgb"] = crop_resize(g["tgt_rgb"], rel, r, ss)
+    g["tgt_mask"] = (crop_resize(g["tgt_mask"].unsqueeze(1), rel, r, ss) > 0.5).float().squeeze(1)
+    g["tgt_depth"] = crop_resize(g["tgt_depth"].unsqueeze(1), rel, r, 1, nearest=True).squeeze(1)
+    n = crop_resize(g["tgt_nrm"], rel, r, ss)
+    g["tgt_nrm"] = F.normalize(n, dim=1, eps=1e-6) * g["tgt_mask"].unsqueeze(1)
+    return g
+
+
 # =============================================================================
 # Model
 # =============================================================================
@@ -1094,7 +1304,7 @@ class ImpostorNet(nn.Module):
     def forward(self, w):
         feats, vv = w["feats"], w["vv"]
         B, K, _, H, W = feats.shape
-        assert H % 8 == 0 and W % 8 == 0, "resolution must be divisible by 8"
+        # any H, W works: the decoder resizes its features to the size of the skip tensor (see `up`)
         f = self.enc(feats.flatten(0, 1)).view(B, K, -1, H, W)
         m = vv[:, :, None, None, None]
         mean = (f * m).sum(1) / m.sum(1).clamp_min(1.0)
@@ -1245,6 +1455,36 @@ def evaluate(model, loader, geom, cfg, device, K, max_batches, amp, save_path=No
     return {k: float(torch.cat(v).mean()) for k, v in acc.items() if v}
 
 
+@torch.no_grad()
+def evaluate_crop(model, loader, geom, cfg, device, max_batches, amp, r):
+    """Validation at target resolution r with the tight per-asset crop (what a scene renderer would request)."""
+    model.eval()
+    h_full, cs, ct = (geom.H / 2.0) / geom.f, _cam_of(geom), Cam(r, device)
+    ss = math.ceil(cfg.resolution / r)
+    acc = {k: [] for k in ("psnr_fg", "iou", "depth_l1", "normal_deg")}
+    for bi, b in enumerate(loader):
+        if bi >= max_batches:
+            break
+        g = prepare_batch(b, device)
+        h_t = g["tgt_h"]
+        g = retarget(g, r, h_t, h_full, ss)
+        iters = max(2, math.ceil(2 * r * h_full / (cfg.resolution * float(h_t.min()))))
+        w = warp_sources_cam(g, 3, cs, ct, h_full, h_t, cfg.vis_tol, hole_iters=iters)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            out = model(w)
+        M = g["tgt_mask"].unsqueeze(1)
+        alpha = torch.sigmoid(out["alpha_logit"])
+        acc["psnr_fg"].append(psnr(out["rgb"], g["tgt_rgb"], M).cpu())
+        acc["iou"].append(iou(alpha, M).cpu())
+        Md = M * (g["tgt_depth"].unsqueeze(1) > 0).float()
+        acc["depth_l1"].append((((out["depth"] - g["tgt_depth"].unsqueeze(1)).abs() * Md).flatten(1).sum(1)
+                                / Md.flatten(1).sum(1).clamp_min(1)).cpu())
+        cos = (out["nrm"] * g["tgt_nrm"]).sum(1, keepdim=True).clamp(-1, 1)
+        acc["normal_deg"].append(((torch.rad2deg(torch.acos(cos)) * M).flatten(1).sum(1) / M.flatten(1).sum(1).clamp_min(1)).cpu())
+    model.train()
+    return {k: float(torch.cat(v).mean()) for k, v in acc.items() if v}
+
+
 # =============================================================================
 # Synthetic data (selftest / bench): analytic sphere, texture = f(world position)
 # =============================================================================
@@ -1297,7 +1537,7 @@ def synthetic_batch(B, K, res, f, seed=0, spread_deg=15.0):
             tgt_rgb=torch.from_numpy(enc_rgb(tg[2])), tgt_nrm=torch.from_numpy(enc_nrm(tg[3])),
             tgt_depth=torch.from_numpy(tg[4].astype(np.float16)), tgt_mask=torch.from_numpy(tg[5].astype(np.uint8)),
             tgt_pos=torch.from_numpy(tg[0]).float(), tgt_rot=torch.from_numpy(tg[1]).float(),
-            nrm_cam=torch.tensor(False)))
+            nrm_cam=torch.tensor(False), tgt_h=torch.tensor((res / 2) / f, dtype=torch.float32)))
     return {k: torch.stack([it[k] for it in items]) for k in items[0]}
 
 
@@ -1335,6 +1575,75 @@ def cosine_lr(step, cfg):
         return cfg.lr * (step + 1) / cfg.warmup
     t = (step - cfg.warmup) / max(1, cfg.steps - cfg.warmup)
     return cfg.lr * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
+
+
+class FiniteFlag:
+    """Reads a 0-d bool CUDA tensor on the host through a *blocking* CUDA event. `bool(tensor)` makes the CPU
+    spin-wait on the GPU at 100% of a core (the cause of the single-core heat); event.synchronize() on a
+    blocking-sync event sleeps in the driver instead, and the result is identical."""
+
+    def __init__(self, dev):
+        self.cuda = dev.type == "cuda"
+        if self.cuda:
+            self.host = torch.zeros(1, dtype=torch.bool).pin_memory()
+            self.ev = torch.cuda.Event(blocking=True)
+
+    def __call__(self, t):
+        if not self.cuda:
+            return bool(t)
+        self.host.copy_(t.reshape(1), non_blocking=True)
+        self.ev.record()
+        self.ev.synchronize()
+        return bool(self.host[0])
+
+
+def set_lr(opt, v):
+    """Set the learning rate; in place when it is a CUDA tensor (needed for CUDA graphs)."""
+    for pg in opt.param_groups:
+        if torch.is_tensor(pg["lr"]):
+            pg["lr"].fill_(v)
+        else:
+            pg["lr"] = v
+
+
+def make_optimizer(model, cfg, dev, graph):
+    """AdamW. With graph=True a capturable one whose lr is a CUDA tensor. Returns (optimizer, graph_ok)."""
+    kw = dict(betas=(0.9, 0.99), weight_decay=cfg.wd)
+    if graph:
+        last = None
+        for extra in ({"fused": True}, {"foreach": True}):
+            try:
+                lr_t = torch.tensor(float(cfg.lr), device=dev)
+                return torch.optim.AdamW(model.parameters(), lr=lr_t, capturable=True, **kw, **extra), True
+            except Exception as e:  # noqa
+                last = e
+        print(f"[warn] a capturable AdamW is not available ({type(last).__name__}: {last}); --cuda_graph disabled")
+    return torch.optim.AdamW(model.parameters(), lr=cfg.lr, **kw, fused=dev.type == "cuda"), False
+
+
+def norm_graph_lr(opt, dev):
+    """After opt.load_state_dict (a checkpoint may hold a float lr / capturable=False): make it capturable again."""
+    for pg in opt.param_groups:
+        pg["lr"] = torch.tensor(float(pg["lr"]), device=dev)
+        pg["capturable"] = True
+
+
+def cuda_graph_blockers(cfg, dev):
+    if dev.type != "cuda":
+        return "needs a CUDA device"
+    if cfg.accum != 1:
+        return "needs --accum 1"
+    if cfg.k_max != 3:
+        return "needs --k_max 3 (static shapes)"
+    if cfg.view_dropout > 0:
+        return "needs --view_dropout 0"
+    if cfg.compile:
+        return "cannot be combined with --compile"
+    if getattr(cfg, "multires", False):
+        return "cannot be combined with --multires (static shapes)"
+    if cfg.data_mode == "loader":
+        return "needs --data_mode gpu or gpuzstd"
+    return ""
 
 
 def pick_k(cfg, step_rng):
@@ -1381,6 +1690,27 @@ def run_selftest(cfg):
     print("[selftest] geometry:", "PASS" if ok else "FAIL (check camera math)")
     if not ok:
         print("[error] selftest: geometry check failed (check camera math)")
+    # the Cam-based warp must reproduce the legacy single-camera warp, and a tight low-res target must work
+    w1 = warp_sources_v1(g, 3, geom, cfg.vis_tol)
+    d_feat = (w["feats"] - w1["feats"]).abs().mean().item()
+    reg_ok = d_feat < 5e-3
+    print(f"[selftest] Cam warp vs legacy warp: mean |dfeat|={d_feat:.2e}  ", "PASS" if reg_ok else "FAIL")
+    r2, B2 = res // 2, g["tgt_rgb"].shape[0]
+    h_full = (geom.H / 2.0) / geom.f
+    h_t = torch.full((B2,), 0.36, device=dev)          # the test sphere (radius 0.8 at distance 2.5) spans +-0.338
+    g2 = retarget(prepare_batch(b, dev), r2, h_t, h_full, math.ceil(res / r2))
+    w2 = warp_sources_cam(g2, 3, _cam_of(geom), Cam(r2, dev), h_full, h_t, cfg.vis_tol)
+    M2 = g2["tgt_mask"].unsqueeze(1)
+    wt2 = w2["bary"][:, :, None, None, None] * w2["vis"]
+    has2 = (wt2.sum(1) > 1e-6).float()
+    blend2 = (wt2 * w2["wrgb"]).sum(1) / wt2.sum(1).clamp_min(1e-6)
+    p2 = psnr(blend2, g2["tgt_rgb"], M2 * has2).mean().item()
+    d2 = ((w2["d0"] - g2["tgt_depth"].unsqueeze(1)).abs() * M2 * w2["valid_t"]).sum() / (M2 * w2["valid_t"]).sum()
+    c2 = (has2 * M2).sum() / M2.sum()
+    mr_ok = p2 > 22 and d2.item() < 0.05 and c2.item() > 0.8
+    print(f"[selftest] tight crop {r2}px (h=0.36 of {h_full:.3f}): warp-blend PSNR(covered fg)={p2:.1f} dB | "
+          f"depth L1={d2.item():.4f} R | coverage={c2.item():.2f}  ", "PASS" if mr_ok else "FAIL")
+    ok = ok and reg_ok and mr_ok
     model = ImpostorNet(base=cfg.base_ch).to(dev)
     print(f"[selftest] model params: {count_params(model):.2f} M")
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
@@ -1509,9 +1839,20 @@ def run_train(cfg):
     val_a = [usable[i] for i in order[:nval]]
     tr_a = [usable[i] for i in order[nval:]]
     print(f"[data] train assets={len(tr_a)}  val assets={[a.name for a in val_a]}")
-    streamer = chunk = None
-    if cfg.data_mode == "gpu":
-        streamer = ChunkStreamer(tr_a, cfg, dev)
+    streamer = chunk = store = None
+    if cfg.data_mode in ("gpu", "gpuzstd"):
+        if cfg.data_mode == "gpu":
+            streamer = ChunkStreamer(tr_a, cfg, dev)
+        else:
+            if dev.type != "cuda":
+                fail("--data_mode gpuzstd needs a CUDA device")
+            if not cfg.cache_dir:
+                fail("--data_mode gpuzstd needs --cache_dir (the folder written by convert_gpu_cache.py)")
+            from gpu_zstd_data import GpuZstdStore
+            try:
+                store = GpuZstdStore([AssetPlan(a, cfg) for a in tr_a], cfg, dev, norm_path(cfg.cache_dir))
+            except RuntimeError as e:
+                fail(str(e))
         val_plans = [AssetPlan(a, cfg) for a in val_a]
         val_chunk = Chunk(val_plans, [decode_asset(plan_args(p, cfg)) for p in val_plans], cfg, dev,
                           stride=cfg.val_stride)
@@ -1526,10 +1867,27 @@ def run_train(cfg):
         print(f"[data] train samples/epoch={len(ds_tr)}  val samples={len(ds_va)}")
 
     geom = Geom(cfg.resolution, focal_px(cfg.resolution, math.radians(cfg.fov_deg) if cfg.fov_deg else fov_default()), dev)
+    h_full = (geom.H / 2.0) / geom.f
+    ratios = np.array([a.half_ext / h_full for a in tr_a])
+    print(f"[data] tight crop half-extent / full frame: min {ratios.min():.2f} mean {ratios.mean():.2f} max {ratios.max():.2f}"
+          f"  (mean pixel fraction kept {np.mean(ratios ** 2):.2f})")
+    res_set = cams = h_min = None
+    if cfg.multires:
+        res_set = sorted({int(x) for x in cfg.res_set.split(",") if x.strip()})
+        if not res_set or min(res_set) < 16 or max(res_set) > cfg.resolution:
+            fail(f"--res_set must hold values between 16 and --resolution ({cfg.resolution}), got {cfg.res_set!r}")
+        cams, h_min = {r: Cam(r, dev) for r in res_set}, float(ratios.min() * h_full)
+        print(f"[data] multires: target resolutions {res_set}, tight crops, p_loose={cfg.p_loose}")
     model = ImpostorNet(base=cfg.base_ch).to(dev)
     ema = EMA(model, cfg.ema)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.99), weight_decay=cfg.wd,
-                            fused=dev.type == "cuda")
+    use_graph = cfg.cuda_graph
+    if use_graph:
+        why = cuda_graph_blockers(cfg, dev)
+        if why:
+            print(f"[warn] --cuda_graph disabled: {why}")
+            use_graph = False
+    opt, graph_ok = make_optimizer(model, cfg, dev, use_graph)
+    use_graph = use_graph and graph_ok
     lpips_fn = make_lpips(cfg, dev)
     print(f"[model] {count_params(model):.2f} M params  amp={amp}  batch={cfg.batch_size}x{cfg.accum}")
     fwd = torch.compile(model) if cfg.compile else model
@@ -1546,6 +1904,8 @@ def run_train(cfg):
                     streamer.close()
                 fail(f"cannot resume from {ck_path}: {type(e).__name__}: {e}")
             step, best = ck["step"], ck.get("best", best)
+            if use_graph:
+                norm_graph_lr(opt, dev)
             print(f"[log] resuming from {ck_path}: continuing after step {step}")
         else:
             print("[log] --resume was given but there is no checkpoint; starting at step 0")
@@ -1576,49 +1936,98 @@ def run_train(cfg):
     rng = np.random.default_rng(cfg.seed + step)
     model.train()
     t0, n_img, run = time.time(), 0, {}
+    th0 = time.thread_time()                              # CPU time of THIS thread: shows how busy the trainer thread is
     skipped, sec_per_step = 0, NAN
+    finite_flag = FiniteFlag(dev)
+    step_hist, sleep_note = deque(maxlen=64), False
     dash = {name: NAN for name, _ in DASH_WIDGETS}        # latest value of every dashboard widget (carried forward)
     tc.update_hero_text(f"Resuming at step {step}/{cfg.steps}..." if step else "Starting training...")
-    it = iter(dl_tr) if streamer is None else None
+    it = iter(dl_tr) if (streamer is None and store is None) else None
     chunk_used, chunk_len = 0, 0
     if streamer is not None:
         chunk = streamer.next_chunk()
         chunk_len = cfg.chunk_steps or max(1, chunk.n_samples // (cfg.batch_size * cfg.accum))
+
+    def get_batch(K):
+        nonlocal it
+        if store is not None:
+            return store.batch(cfg.batch_size, K)
+        if streamer is not None:
+            return chunk.batch(cfg.batch_size, K)
+        try:
+            return next(it)
+        except StopIteration:
+            it = iter(dl_tr)
+            return next(it)
+
+    graphed = None
+    if use_graph:
+        try:
+            from cuda_graph_step import GraphedStep
+            t_cap = time.time()
+            graphed = GraphedStep(model, ema, opt, cfg, geom, dev, lpips_fn, amp,
+                                  (prepare_batch, warp_sources, compute_losses), get_batch(cfg.k_max))
+            print(f"[graph] CUDA graphs captured in {time.time() - t_cap:.1f}s (step = 2 graph launches + 1 blocking sync)")
+        except Exception as e:  # noqa - fall back to the normal loop, never lose the run
+            print(f"[warn] CUDA graph capture failed ({type(e).__name__}: {e}); using the normal loop")
+            opt.zero_grad(set_to_none=True)
+            graphed = None
+    print(f"[train] loop: {'CUDA graphs' if graphed is not None else 'eager'}, finite-gradient check via blocking event, "
+          f"step_sleep_ms={cfg.step_sleep_ms} (max {cfg.max_sleep_frac:.0%} of the step time)")
     try:
         while step < cfg.steps and not pause_requested.is_set():
-            for pg in opt.param_groups:
-                pg["lr"] = cosine_lr(step, cfg)
-            for _ in range(cfg.accum):
-                K = pick_k(cfg, rng)
-                if streamer is not None:
-                    b = chunk.batch(cfg.batch_size, K)
-                else:
-                    try:
-                        b = next(it)
-                    except StopIteration:
-                        it = iter(dl_tr); b = next(it)
-                g = prepare_batch(b, dev)
-                apply_view_dropout(g, K, cfg.view_dropout, rng)
-                w = warp_sources(g, K, geom, cfg.vis_tol)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-                    o = fwd(w)
-                L, _ = compute_losses(o, g, cfg, lpips_fn)
-                (L["total"] / cfg.accum).backward()
-                n_img += g["tgt_rgb"].shape[0]
-                for k, v in L.items():
-                    run[k] = run.get(k, 0.0) + v.detach() / (cfg.accum * cfg.log_every)   # stays on GPU, no per-step sync
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
-            if torch.isfinite(gn):
-                opt.step()
+            t_step0 = time.perf_counter()
+            set_lr(opt, cosine_lr(step, cfg))
+            if graphed is not None:
+                finite = graphed.step(get_batch(cfg.k_max))      # 2 graph launches, 1 blocking (sleeping) sync
+                n_img += cfg.batch_size
             else:
+                for _ in range(cfg.accum):
+                    K = pick_k(cfg, rng)
+                    b = get_batch(K)
+                    g = prepare_batch(b, dev)
+                    apply_view_dropout(g, K, cfg.view_dropout, rng)
+                    if cfg.multires:
+                        r = int(rng.choice(res_set))
+                        nb = g["tgt_h"].shape[0]
+                        loose = (torch.rand(nb, device=dev) < cfg.p_loose).float() * torch.rand(nb, device=dev)
+                        h_t = g["tgt_h"] + loose * (h_full - g["tgt_h"])
+                        g = retarget(g, r, h_t, h_full, math.ceil(cfg.resolution / r))
+                        w = warp_sources_cam(g, K, _cam_of(geom), cams[r], h_full, h_t, cfg.vis_tol,
+                                             hole_iters=max(2, math.ceil(2 * r * h_full / (cfg.resolution * h_min))))
+                    else:
+                        w = warp_sources(g, K, geom, cfg.vis_tol)
+                    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                        o = fwd(w)
+                    L, _ = compute_losses(o, g, cfg, lpips_fn)
+                    (L["total"] / cfg.accum).backward()
+                    n_img += g["tgt_rgb"].shape[0]
+                    for k, v in L.items():
+                        run[k] = run.get(k, 0.0) + v.detach() / (cfg.accum * cfg.log_every)   # stays on GPU, no per-step sync
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
+                finite = finite_flag(torch.isfinite(gn))         # blocking event: the thread sleeps instead of spinning
+                if finite:
+                    opt.step()
+                opt.zero_grad(set_to_none=True)
+                ema.update(model)
+            if not finite:
                 skipped += 1
                 if skipped <= 5 or skipped % 50 == 0:
                     print(f"[error] step {step + 1}: non-finite gradient norm, optimizer step skipped ({skipped} so far)")
-            opt.zero_grad(set_to_none=True)
-            ema.update(model)
             step += 1
+            step_hist.append(time.perf_counter() - t_step0)
             if cfg.step_sleep_ms > 0:
-                time.sleep(cfg.step_sleep_ms / 1000.0)
+                sleep_s = cfg.step_sleep_ms / 1000.0
+                if len(step_hist) >= 10:
+                    median_step = sorted(step_hist)[len(step_hist) // 2]
+                    cap = cfg.max_sleep_frac * median_step
+                    if cap < sleep_s:
+                        if not sleep_note:
+                            print(f"[train] --step_sleep_ms {cfg.step_sleep_ms:g} clamped to {cap * 1000:.1f} ms "
+                                  f"({cfg.max_sleep_frac:.0%} of the {median_step * 1000:.0f} ms median step; see --max_sleep_frac)")
+                            sleep_note = True
+                        sleep_s = cap
+                time.sleep(sleep_s)
             if streamer is not None and streamer.chunked:
                 chunk_used += 1
                 if chunk_used >= chunk_len:
@@ -1627,13 +2036,15 @@ def run_train(cfg):
                     chunk_len = cfg.chunk_steps or max(1, chunk.n_samples // (cfg.batch_size * cfg.accum))
             row = None                                   # what goes to the SQLite log / dashboard after this step
             if step % cfg.log_every == 0:
-                run = {k: float(v) for k, v in run.items()}        # the one sync per log window
+                run = graphed.read_run() if graphed is not None else {k: float(v) for k, v in run.items()}   # the one sync per log window
                 window = max(time.time() - t0, 1e-9)
-                ips, cur_lr = n_img / window, opt.param_groups[0]["lr"]
+                main_cpu = 100.0 * (time.thread_time() - th0) / window      # trainer-thread CPU use (spinning counts)
+                ips, cur_lr = n_img / window, float(opt.param_groups[0]["lr"])
                 mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.type == "cuda" else 0
                 sec_per_step = window / cfg.log_every
                 print(f"[train] step {step:6d} " + " ".join(f"{k}={v:.4f}" for k, v in run.items())
-                      + f" | lr={cur_lr:.2e} {ips:.1f} img/s vram={mem:.2f}G")
+                      + f" | lr={cur_lr:.2e} {ips:.1f} img/s vram={mem:.2f}G | {sec_per_step * 1000:.0f} ms/step, "
+                      f"trainer-thread CPU {main_cpu:.0f}%")
                 row = dict(train_step=step, loss=run.get("total", NAN), lr=cur_lr, img_per_s=ips, vram_gb=mem)
                 for k in ("comp", "fg", "alpha", "depth", "normal", "grad", "lpips"):
                     row[k] = run.get(k, NAN)
@@ -1641,9 +2052,14 @@ def run_train(cfg):
                 if not math.isfinite(last_loss):
                     print(f"[error] step {step}: the loss is {last_loss}; training has probably diverged")
                 run, t0, n_img = {}, time.time(), 0
+                th0 = time.thread_time()
             if step % cfg.val_every == 0 or step == cfg.steps:
                 m = evaluate(ema.model, dl_va, geom, cfg, dev, 3, cfg.val_batches, amp, out / "samples" / f"step{step:06d}.png")
                 print(f"[val] step {step} " + " ".join(f"{k}={v:.3f}" for k, v in m.items()))
+                if cfg.multires:
+                    r_val = min(res_set, key=lambda x: abs(x - 128))
+                    mc = evaluate_crop(ema.model, dl_va, geom, cfg, dev, cfg.val_batches, amp, r_val)
+                    print(f"[val] step {step} tight-crop@{r_val} " + " ".join(f"{k}={v:.3f}" for k, v in mc.items()))
                 row = row if row is not None else dict(train_step=step)
                 row.update(val_psnr_fg=m["psnr_fg"], val_psnr=m["psnr"], val_iou=m["iou"], val_depth_l1=m["depth_l1"],
                            val_normal_deg=m["normal_deg"], val_blend_psnr_fg=m["base_blend_psnr_fg"])
@@ -1701,8 +2117,13 @@ def main():
               "see STANDALONE in the module docstring")
     cfg.data_root, cfg.out_dir = norm_path(cfg.data_root), norm_path(cfg.out_dir)
     if os.name == "posix" and cfg.data_root.startswith("/mnt/") and cfg.mode in ("train", "validate"):
-        print("[warn] data_root is on a Windows drive (/mnt/...): file reads go through the slow 9p bridge. "
-              "Copy the renders to the WSL ext4 filesystem (e.g. ~/data/renders) and pass --data_root.")
+        if cfg.mode == "train" and cfg.data_mode == "gpuzstd":
+            print("[data] data_root is on a Windows drive (/mnt/...): with --data_mode gpuzstd only the pose files, "
+                  "the calibration (copy <out_dir>/calib_cache to avoid recalibrating over 9p) and the validation "
+                  "assets are read from it, so this is fine.")
+        else:
+            print("[warn] data_root is on a Windows drive (/mnt/...): file reads go through the slow 9p bridge. "
+                  "Copy the renders to the WSL ext4 filesystem (e.g. ~/data/renders) and pass --data_root.")
     if cfg.resolution % 8:
         fail("--resolution must be divisible by 8")
     try:

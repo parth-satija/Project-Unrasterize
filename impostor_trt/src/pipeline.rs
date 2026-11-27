@@ -1,0 +1,802 @@
+//! GPU pipeline: asset store in VRAM, warp kernels, TensorRT network, compose kernel, CUDA graph, pinned read-back.
+//!
+//! One frame = [clear z-buffer, splat x K, close holes (n passes), close+min, warp/feature gather, TensorRT, compose].
+//! All of it is captured in ONE CUDA graph; per frame the CPU only uploads 160 bytes of parameters, launches the graph and
+//! queues the device-to-host copy of the finished image. All device buffers are allocated once (sized for the largest asset
+//! and the largest target resolution), so an asset switch never invalidates the graph.
+//!
+//! Source views are always the full frame at `src_res`. The TARGET camera has its own resolution (`res`; one TensorRT engine
+//! per resolution, or ONE dynamic-shape engine for all of them: `Meta::dynamic`) and, per frame, its own field of view
+//! (`FrameParams::ht`): the
+//! classic same-camera case is res == src_res and ht == h_full; `--multires` checkpoints run tight crops at any resolution.
+//! Switching resolution only re-binds the engine and re-captures the graph; the buffers are shared.
+use crate::asset::{HostAsset, NCH};
+use crate::geom::Selection;
+use crate::trt::Engine;
+use anyhow::{anyhow, bail, Context, Result};
+use cudarc::driver::{result, sys, CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub mod scene_gpu;
+
+pub const NPARAMS: usize = 40;
+const KERNELS: &str = include_str!("kernels.cu");
+/// Largest output image (3x2 tiles of up to 1024^2 pixels).
+pub const MAX_TILE_PX: usize = 3 * 2 * 1024 * 1024;
+/// Upper bound for hole-closing passes (tight crops of small objects need more than the classic 2).
+const MAX_HOLE_ITERS: usize = 16;
+
+/// <engine>.meta.json written next to the ONNX by tools/export_onnx.py
+#[derive(Deserialize, Clone, Debug)]
+pub struct Meta {
+    /// target (network) resolution of THIS engine
+    pub res: usize,
+    /// resolution of the source views / baked assets (0 in older files = same as `res`)
+    #[serde(default)]
+    pub src_res: usize,
+    pub fov_rad: f64,
+    pub vis_tol: f64,
+    pub k: usize,
+    pub bg: [f64; 3],
+    /// model family: "impostor" (ImpostorNet) or "texgeo" (texture + geometry decoders). Older files: impostor.
+    #[serde(default = "default_arch")]
+    pub arch: String,
+    /// the engine has a 4th output `depth` (texgeo); without it the viewer shows the warp's depth instead
+    #[serde(default)]
+    pub has_depth: bool,
+    #[serde(default)]
+    pub signature_dim: usize,
+    #[serde(default)]
+    pub multires: bool,
+    #[serde(default)]
+    pub res_set: Vec<usize>,
+    #[serde(default)]
+    pub split: HashMap<String, String>,
+    #[serde(default)]
+    pub ckpt: String,
+    #[serde(default)]
+    pub weights: String,
+    #[serde(default)]
+    pub precision: String,
+    #[serde(default)]
+    pub step: Option<i64>,
+    #[serde(default)]
+    pub best_val_psnr: Option<f64>,
+    /// ONE engine serves every target resolution from `res_min` to `res_max` (multiples of 8): built from a --dynamic ONNX.
+    /// `res` is then the size it was traced at (= `res_max`).
+    #[serde(default)]
+    pub dynamic: bool,
+    #[serde(default)]
+    pub res_min: usize,
+    #[serde(default)]
+    pub res_max: usize,
+}
+
+fn default_arch() -> String {
+    "impostor".into()
+}
+
+impl Meta {
+    pub fn path_for(engine: &Path) -> PathBuf {
+        engine.with_extension("meta.json")
+    }
+    pub fn arch_label(&self) -> &'static str {
+        if self.arch == "texgeo" { "Texture + Geometry" } else { "Impostor U-Net" }
+    }
+    pub fn load(engine: &Path) -> Result<Self> {
+        let p = Self::path_for(engine);
+        let b = std::fs::read(&p).with_context(|| format!("missing {} (written by tools/export_onnx.py; keep it next to the engine)", p.display()))?;
+        Ok(serde_json::from_slice(&b)?)
+    }
+    pub fn src_res(&self) -> usize {
+        if self.src_res == 0 { self.res } else { self.src_res }
+    }
+    /// (resolution, engine file) pairs this engine file serves. The first entry is `res`; a dynamic engine serves every
+    /// multiple of 8 between `res_min` and `res_max`, all through the same file (it is loaded once and shared).
+    pub fn expand(&self, engine: &Path) -> Vec<(usize, PathBuf)> {
+        let mut v = vec![(self.res, engine.to_path_buf())];
+        if self.dynamic {
+            let hi = if self.res_max == 0 { self.res } else { self.res_max };
+            let mut r = (self.res_min.max(16) + 7) / 8 * 8;
+            while r <= hi {
+                if r != self.res {
+                    v.push((r, engine.to_path_buf()));
+                }
+                r += 8;
+            }
+        }
+        v
+    }
+    /// tan(fov/2): half-extent of the full source frame in tangent units
+    pub fn h_full(&self) -> f64 {
+        (self.fov_rad / 2.0).tan()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DispCfg {
+    pub cols: u32,
+    pub rows: u32,
+    pub tile: u32,
+    pub smooth: bool,
+}
+impl DispCfg {
+    pub fn size(&self) -> (u32, u32) {
+        (self.cols * self.tile, self.rows * self.tile)
+    }
+    /// Largest tile edge that fits the output buffer for this panel layout.
+    pub fn max_tile(cols: u32, rows: u32) -> u32 {
+        (((MAX_TILE_PX / (cols * rows).max(1) as usize) as f64).sqrt() as u32).min(1536)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameParams {
+    pub tpos: [f32; 3],
+    pub trot: [f32; 9],
+    pub sel: Selection,
+    pub view_t: i32,
+    pub chan: i32,
+    pub src: i32,
+    /// target camera half-extent in tangent units (tan(fov/2) = the full source frame)
+    pub ht: f32,
+    /// ht / h_full: central fraction of the full source frame the target camera spans
+    pub rel: f32,
+}
+impl FrameParams {
+    pub fn to_array(&self) -> [f32; NPARAMS] {
+        let mut p = [0f32; NPARAMS];
+        p[0..3].copy_from_slice(&self.tpos);
+        p[3..12].copy_from_slice(&self.trot);
+        for k in 0..6 {
+            p[12 + k] = self.sel.idx[k] as f32;
+            p[18 + k] = self.sel.bary[k];
+            p[24 + k] = if self.sel.valid[k] { 1.0 } else { 0.0 };
+        }
+        p[30] = self.view_t as f32;
+        p[31] = self.chan as f32;
+        p[32] = self.src as f32;
+        p[33] = self.ht;
+        p[34] = self.rel;
+        p
+    }
+}
+
+/// Page-locked host memory (plain, NOT write-combined: the CPU reads the frames back from it).
+struct Pinned<T> {
+    ptr: *mut T,
+    len: usize,
+}
+impl<T> Pinned<T> {
+    fn new(len: usize) -> Result<Self> {
+        let p = unsafe { result::malloc_host(len * std::mem::size_of::<T>(), 0)? };
+        Ok(Self { ptr: p as *mut T, len })
+    }
+    fn as_slice(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+impl<T> Drop for Pinned<T> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = result::free_host(self.ptr as *mut c_void);
+        }
+    }
+}
+
+struct Slot {
+    params: Pinned<f32>,
+    out: Pinned<u32>,
+    ev_start: CudaEvent,
+    ev_end: CudaEvent,
+    ev_done: CudaEvent,
+}
+
+struct Ptrs {
+    raw: u64, nrm16: u64, depth16: u64, vpos: u64, vrot: u64, params: u64,
+    zbuf: u64, zbuf2: u64, d0: u64, feats: u64, glob: u64, wrgb: u64, wnrm: u64, vv: u64,
+    o_rgb: u64, o_nrm: u64, o_alpha: u64, o_depth: u64, disp: u64,
+}
+
+fn dp<T>(s: &CudaSlice<T>, st: &CudaStream) -> u64 {
+    let (p, _g) = s.device_ptr(st);
+    p
+}
+
+fn cfg1d(n: usize, y: usize) -> LaunchConfig {
+    LaunchConfig { grid_dim: (((n + 255) / 256) as u32, y as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// One TensorRT engine for one target resolution; loaded on first use. A dynamic engine is shared by all its slots (same file).
+struct EngineSlot {
+    path: PathBuf,
+    eng: Option<Rc<Engine>>,
+}
+
+/// `have` = tensor dims of the engine (-1 = dynamic), `want` = what the runner needs
+fn dims_match(have: &[i64], want: &[i64]) -> bool {
+    have.len() == want.len() && have.iter().zip(want).all(|(h, w)| *h == -1 || h == w)
+}
+
+#[allow(dead_code)] // device buffers are held only to keep them alive; kernels use the cached raw pointers
+pub struct Pipeline {
+    pub ctx: Arc<CudaContext>,
+    pub stream: Arc<CudaStream>,
+    /// current target (network) resolution
+    pub res: usize,
+    /// resolution of the source views / assets
+    pub src_res: usize,
+    pub k: usize,
+    vis_tol: f32,
+    /// source focal length in pixels: (src_res / 2) / tan(fov / 2)
+    focal_s: f32,
+    h_full: f32,
+    bg: [f32; 3],
+    f_prep: CudaFunction,
+    f_fill: CudaFunction,
+    f_splat: CudaFunction,
+    f_close: CudaFunction,
+    f_closemin: CudaFunction,
+    f_warp: CudaFunction,
+    f_compose: CudaFunction,
+    f_d0half: CudaFunction,
+    engines: HashMap<usize, EngineSlot>,
+    hole_iters: usize,
+    finalized: bool,
+    /// (min, max) when one dynamic engine serves every target resolution
+    dyn_range: Option<(usize, usize)>,
+    /// scene mode re-bound the dynamic engine's shapes: the orbit viewer's CUDA graph must be captured again before its next replay
+    graph_stale: bool,
+    // device buffers (kept alive here; raw pointers cached in `p`); target-side ones are sized for src_res
+    raw: CudaSlice<u8>,
+    nrm16: CudaSlice<u16>,
+    depth16: CudaSlice<u16>,
+    vpos: CudaSlice<f32>,
+    vrot: CudaSlice<f32>,
+    params: CudaSlice<f32>,
+    zbuf: CudaSlice<u32>,
+    zbuf2: CudaSlice<u32>,
+    d0: CudaSlice<f32>,
+    feats: CudaSlice<u16>,
+    glob: CudaSlice<u16>,
+    wrgb: CudaSlice<u16>,
+    wnrm: CudaSlice<u16>,
+    vv: CudaSlice<u16>,
+    o_rgb: CudaSlice<u16>,
+    o_nrm: CudaSlice<u16>,
+    o_alpha: CudaSlice<u16>,
+    o_depth: CudaSlice<u16>,
+    disp: CudaSlice<u32>,
+    p: Ptrs,
+    max_views: usize,
+    pub n_views: usize,
+    pub disp_cfg: DispCfg,
+    max_disp_px: usize,
+    use_graph: bool,
+    graph: Option<CudaGraph>,
+    slots: Vec<Slot>,
+    /// scene mode (first-person world of placed assets): resident assets, scene buffers, kernels
+    scene: scene_gpu::SceneGpu,
+}
+
+pub struct FrameOut<'a> {
+    pub pixels: &'a [u32],
+    pub gpu_ms: f32,
+}
+
+fn compile(ctx: &Arc<CudaContext>) -> Result<Arc<cudarc::driver::CudaModule>> {
+    let (maj, min) = ctx.compute_capability()?;
+    let mut tried = Vec::new();
+    for cand in [format!("compute_{maj}{min}"), "compute_90".to_string(), "compute_80".to_string()] {
+        let arch: &'static str = Box::leak(cand.clone().into_boxed_str());
+        match compile_ptx_with_opts(KERNELS, CompileOptions { arch: Some(arch), ..Default::default() }) {
+            Ok(ptx) => return Ok(ctx.load_module(ptx)?),
+            Err(e) => tried.push(format!("{cand}: {e:?}")),
+        }
+    }
+    bail!("NVRTC failed to compile kernels.cu:\n{}", tried.join("\n"))
+}
+
+impl Pipeline {
+    /// `engines`: (target resolution, engine file) for every resolution that may be used; they are loaded lazily, only
+    /// `initial_res` immediately. Every engine must belong to the same checkpoint (same K, source resolution, camera).
+    pub fn new(meta: &Meta, engines: &[(usize, PathBuf)], initial_res: usize, max_views: usize, use_graph: bool) -> Result<Self> {
+        let src_res = meta.src_res();
+        let k = meta.k;
+        if !engines.iter().any(|(r, _)| *r == initial_res) {
+            bail!("no engine for the initial target resolution {initial_res}px");
+        }
+        if let Some((r, _)) = engines.iter().find(|(r, _)| *r > src_res || *r == 0) {
+            bail!("engine resolution {r}px is larger than the source resolution {src_res}px");
+        }
+        let ctx = CudaContext::new(0).map_err(|e| anyhow!("cannot init CUDA: {e:?}"))?;
+        // Single-stream program: skip cudarc's cross-stream event bookkeeping (also required for graph capture).
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream()?;
+        let (maj, min) = ctx.compute_capability()?;
+        println!("[gpu] {} (sm_{maj}{min}, {:.1} GiB)", ctx.name()?, ctx.total_mem()? as f64 / 1073741824.0);
+
+        let module = compile(&ctx)?;
+        let f = |n: &str| module.load_function(n).map_err(|e| anyhow!("kernel {n}: {e:?}"));
+        let (f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose) =
+            (f("k_prep_views")?, f("k_fill_u32")?, f("k_splat")?, f("k_close")?, f("k_close_min")?, f("k_warp")?, f("k_compose")?);
+        let f_d0half = f("k_d0_to_half")?;
+        let scene = scene_gpu::SceneGpu::new(&stream, &module)?;
+
+        let hw_s = src_res * src_res;
+        let hw = hw_s; // target-side buffers are sized for the largest possible target
+        let st = &stream;
+        let raw = st.alloc_zeros::<u8>(max_views * NCH * hw_s)?;
+        let nrm16 = st.alloc_zeros::<u16>(max_views * 3 * hw_s)?;
+        let depth16 = st.alloc_zeros::<u16>(max_views * hw_s)?;
+        let vpos = st.alloc_zeros::<f32>(max_views * 3)?;
+        let vrot = st.alloc_zeros::<f32>(max_views * 9)?;
+        let params = st.alloc_zeros::<f32>(NPARAMS)?;
+        let zbuf = st.alloc_zeros::<u32>(k * hw)?;
+        let zbuf2 = st.alloc_zeros::<u32>(k * hw)?;
+        let d0 = st.alloc_zeros::<f32>(hw)?;
+        let feats = st.alloc_zeros::<u16>(k * 13 * hw)?;
+        let glob = st.alloc_zeros::<u16>(5 * hw)?;
+        let wrgb = st.alloc_zeros::<u16>(k * 3 * hw)?;
+        let wnrm = st.alloc_zeros::<u16>(k * 3 * hw)?;
+        let vv = st.alloc_zeros::<u16>(k)?;
+        let o_rgb = st.alloc_zeros::<u16>(3 * hw)?;
+        let o_nrm = st.alloc_zeros::<u16>(3 * hw)?;
+        let o_alpha = st.alloc_zeros::<u16>(hw)?;
+        let o_depth = st.alloc_zeros::<u16>(hw)?;
+        let disp = st.alloc_zeros::<u32>(MAX_TILE_PX)?;
+        let p = Ptrs {
+            raw: dp(&raw, st), nrm16: dp(&nrm16, st), depth16: dp(&depth16, st), vpos: dp(&vpos, st), vrot: dp(&vrot, st),
+            params: dp(&params, st), zbuf: dp(&zbuf, st), zbuf2: dp(&zbuf2, st), d0: dp(&d0, st), feats: dp(&feats, st),
+            glob: dp(&glob, st), wrgb: dp(&wrgb, st), wnrm: dp(&wnrm, st), vv: dp(&vv, st), o_rgb: dp(&o_rgb, st),
+            o_nrm: dp(&o_nrm, st), o_alpha: dp(&o_alpha, st), o_depth: dp(&o_depth, st), disp: dp(&disp, st),
+        };
+
+        let disp_cfg = DispCfg { cols: 1, rows: 1, tile: (initial_res as u32 * 3).min(DispCfg::max_tile(1, 1)), smooth: true };
+        let mut slots = Vec::new();
+        for _ in 0..2 {
+            slots.push(Slot {
+                params: Pinned::new(NPARAMS)?,
+                out: Pinned::new(MAX_TILE_PX)?,
+                ev_start: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?,
+                ev_end: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?,
+                ev_done: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
+            });
+        }
+        let h_full = meta.h_full();
+        let mut me = Self {
+            ctx, stream, res: initial_res, src_res, k, vis_tol: meta.vis_tol as f32,
+            focal_s: ((src_res as f64 / 2.0) / h_full) as f32,
+            h_full: h_full as f32,
+            bg: [meta.bg[0] as f32, meta.bg[1] as f32, meta.bg[2] as f32],
+            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half,
+            engines: engines.iter().map(|(r, p)| (*r, EngineSlot { path: p.clone(), eng: None })).collect(),
+            hole_iters: 2, finalized: false,
+            dyn_range: if meta.dynamic && meta.res_max > 0 { Some((meta.res_min.max(16), meta.res_max)) } else { None },
+            graph_stale: false,
+            raw, nrm16, depth16, vpos, vrot, params, zbuf, zbuf2, d0, feats, glob, wrgb, wnrm, vv, o_rgb, o_nrm, o_alpha, o_depth, disp, p,
+            max_views, n_views: 0, disp_cfg, max_disp_px: MAX_TILE_PX, use_graph, graph: None, slots, scene,
+        };
+        me.ensure_engine(initial_res)?;
+        Ok(me)
+    }
+
+    fn cu(&self) -> sys::CUstream {
+        self.stream.cu_stream()
+    }
+
+    /// Target resolutions that have an engine registered, ascending.
+    pub fn engine_resolutions(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.engines.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Registers another engine (e.g. one that was just built) for target resolution `res`.
+    pub fn add_engine(&mut self, res: usize, path: PathBuf) -> Result<()> {
+        if res == 0 || res > self.src_res {
+            bail!("engine resolution {res}px is outside 1..={}px", self.src_res);
+        }
+        match self.engines.get_mut(&res) {
+            Some(s) if s.path == path => {}
+            Some(s) => *s = EngineSlot { path, eng: None }, // replaced (rebuilt) engine
+            None => {
+                self.engines.insert(res, EngineSlot { path, eng: None });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn h_full(&self) -> f32 {
+        self.h_full
+    }
+    /// `Some((min, max))` when ONE dynamic engine serves every target resolution in that range (multiples of 8).
+    pub fn dyn_range(&self) -> Option<(usize, usize)> {
+        self.dyn_range
+    }
+    pub fn hole_iters(&self) -> usize {
+        self.hole_iters
+    }
+
+    /// Loads the engine for `res` (if not loaded yet), checks its tensor shapes and binds the shared buffers.
+    fn ensure_engine(&mut self, res: usize) -> Result<()> {
+        let slot = self.engines.get(&res).ok_or_else(|| anyhow!("no engine registered for target resolution {res}px (have {:?})", self.engine_resolutions()))?;
+        if slot.eng.is_some() {
+            return Ok(());
+        }
+        // a dynamic engine serves every resolution: reuse it when another slot already loaded the same file
+        let shared = self.engines.values().filter(|s| s.path == slot.path).find_map(|s| s.eng.clone());
+        let fresh = shared.is_none();
+        let engine: Rc<Engine> = match shared {
+            Some(e) => e,
+            None => Rc::new(Engine::load(&slot.path)?),
+        };
+        if engine.dynamic && (res < engine.res_range.0 || res > engine.res_range.1 || res % 8 != 0) {
+            bail!("engine {} is dynamic for {}..={}px (multiples of 8); {res}px is outside that", slot.path.display(), engine.res_range.0, engine.res_range.1);
+        }
+        let (r, kk) = (res as i64, self.k as i64);
+        let want = |name: &str, dims: &[i64]| -> Result<()> {
+            let d = engine.find(name)?;
+            if !dims_match(&d.dims, dims) || d.dtype != 1 {
+                bail!("engine {} tensor '{name}' is {:?} dtype {} but the runner needs {:?} fp16 for {res}px / K={}; re-export it", slot.path.display(), d.dims, d.dtype, dims, self.k);
+            }
+            Ok(())
+        };
+        want("feats", &[1, kk, 13, r, r])?;
+        want("glob", &[1, 5, r, r])?;
+        want("vv", &[1, kk])?;
+        want("wrgb", &[1, kk, 3, r, r])?;
+        want("wnrm", &[1, kk, 3, r, r])?;
+        want("rgb", &[1, 3, r, r])?;
+        want("nrm", &[1, 3, r, r])?;
+        want("alpha_logit", &[1, 1, r, r])?;
+        if engine.has_depth {
+            want("depth", &[1, 1, r, r])?;
+        }
+        let p = &self.p;
+        for (n, ptr) in [("feats", p.feats), ("glob", p.glob), ("vv", p.vv), ("wrgb", p.wrgb), ("wnrm", p.wnrm), ("rgb", p.o_rgb), ("nrm", p.o_nrm), ("alpha_logit", p.o_alpha)] {
+            engine.set_addr(n, ptr)?;
+        }
+        if engine.has_depth {
+            engine.set_addr("depth", p.o_depth)?;
+        }
+        if fresh {
+            println!("[engine] loaded {} ({}, depth from {})", slot.path.display(), if engine.dynamic { format!("dynamic {}..={}px", engine.res_range.0, engine.res_range.1) } else { format!("{res}px") }, if engine.has_depth { "the network" } else { "the warp" });
+        }
+        if let Some(s) = self.engines.get_mut(&res) {
+            s.eng = Some(engine);
+        }
+        Ok(())
+    }
+
+    fn engine(&self) -> Result<&Engine> {
+        self.engines.get(&self.res).and_then(|s| s.eng.as_deref()).ok_or_else(|| anyhow!("no engine loaded for {}px", self.res))
+    }
+
+    /// Uploads an asset into the fixed device buffers and derives world-space normals / fp16 depth.
+    pub fn load_asset(&mut self, a: &HostAsset) -> Result<()> {
+        if a.n > self.max_views {
+            bail!("asset {} has {} views but buffers were sized for {}", a.name, a.n, self.max_views);
+        }
+        if a.res != self.src_res {
+            bail!("asset resolution {} != source resolution {} of the engine", a.res, self.src_res);
+        }
+        self.ctx.bind_to_thread()?;
+        let vpos: Vec<f32> = a.pos.iter().flat_map(|p| p.iter().map(|&x| x as f32)).collect();
+        let vrot: Vec<f32> = a.rot.iter().flat_map(|r| r.iter().map(|&x| x as f32)).collect();
+        unsafe {
+            result::memcpy_htod_async(self.p.raw, &a.raw, self.cu())?;
+            result::memcpy_htod_async(self.p.vpos, &vpos, self.cu())?;
+            result::memcpy_htod_async(self.p.vrot, &vrot, self.cu())?;
+        }
+        self.stream.synchronize()?;
+        let hw = self.src_res * self.src_res;
+        let (n, hwi, cam) = (a.n as i32, hw as i32, a.normal_cam as i32);
+        let mut b = self.stream.launch_builder(&self.f_prep);
+        b.arg(&self.p.raw).arg(&self.p.vrot).arg(&self.p.nrm16).arg(&self.p.depth16).arg(&n).arg(&hwi).arg(&cam);
+        unsafe { b.launch(cfg1d(hw, a.n))? };
+        self.stream.synchronize()?;
+        self.n_views = a.n;
+        Ok(())
+    }
+
+    /// The whole frame, stage by stage. `mark` is called after every stage (used by the profiler; no-op otherwise).
+    fn run_stages(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        self.run_net_stages(mark)?;
+        self.run_compose(mark)
+    }
+
+    /// clear, splat, close, warp, network: everything up to the raw network outputs in `o_*` (scene mode stops here).
+    fn run_net_stages(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        let (hw_t, hw_s, k) = (self.res * self.res, self.src_res * self.src_res, self.k);
+        let (wt, ws) = (self.res as i32, self.src_res as i32);
+        let (p, st) = (&self.p, &self.stream);
+        let (kk, f, tol) = (k as i32, self.focal_s, self.vis_tol);
+        let inf = 0x7F80_0000u32;
+        let nz = (k * hw_t) as i32;
+        {
+            let mut b = st.launch_builder(&self.f_fill);
+            b.arg(&p.zbuf).arg(&inf).arg(&nz);
+            unsafe { b.launch(cfg1d(k * hw_t, 1))? };
+        }
+        mark("clear")?;
+        {
+            let mut b = st.launch_builder(&self.f_splat);
+            b.arg(&p.depth16).arg(&p.vpos).arg(&p.vrot).arg(&p.params).arg(&p.zbuf).arg(&kk).arg(&ws).arg(&wt).arg(&f);
+            unsafe { b.launch(cfg1d(hw_s, k))? };
+        }
+        mark("splat")?;
+        // hole closing: (iters - 1) ping-pong passes, then the last pass fused with the min over the K views
+        let mut cur = p.zbuf;
+        let mut other = p.zbuf2;
+        for _ in 1..self.hole_iters.max(2) {
+            let mut b = st.launch_builder(&self.f_close);
+            b.arg(&cur).arg(&other).arg(&kk).arg(&wt).arg(&wt);
+            unsafe { b.launch(cfg1d(hw_t, k))? };
+            std::mem::swap(&mut cur, &mut other);
+        }
+        {
+            let mut b = st.launch_builder(&self.f_closemin);
+            b.arg(&cur).arg(&p.d0).arg(&kk).arg(&wt).arg(&wt);
+            unsafe { b.launch(cfg1d(hw_t, 1))? };
+        }
+        mark("close")?;
+        {
+            let mut b = st.launch_builder(&self.f_warp);
+            b.arg(&p.raw).arg(&p.nrm16).arg(&p.depth16).arg(&p.vpos).arg(&p.vrot).arg(&p.params).arg(&p.d0)
+                .arg(&p.feats).arg(&p.glob).arg(&p.wrgb).arg(&p.wnrm).arg(&p.vv)
+                .arg(&kk).arg(&ws).arg(&wt).arg(&f).arg(&tol);
+            unsafe { b.launch(cfg1d(hw_t, 1))? };
+        }
+        mark("warp")?;
+        let eng = self.engine()?;
+        eng.bind_res(self.res)?; // dynamic engine: bind the target resolution (host-side, no-op when unchanged)
+        eng.enqueue(self.cu() as *mut c_void)?;
+        if !eng.has_depth {
+            // no depth output in this engine: the warp's fused depth feeds the depth view
+            let n = hw_t as i32;
+            let mut b = st.launch_builder(&self.f_d0half);
+            b.arg(&p.d0).arg(&p.o_depth).arg(&n);
+            unsafe { b.launch(cfg1d(hw_t, 1))? };
+        }
+        mark("network")?;
+        Ok(())
+    }
+
+    fn run_compose(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        let (wt, ws) = (self.res as i32, self.src_res as i32);
+        let (p, st) = (&self.p, &self.stream);
+        {
+            let d = self.disp_cfg;
+            let (ow, oh) = d.size();
+            let (tile, cols, rows, sm) = (d.tile as i32, d.cols as i32, d.rows as i32, d.smooth as i32);
+            let [b0, b1, b2] = self.bg;
+            let mut b = st.launch_builder(&self.f_compose);
+            b.arg(&p.o_rgb).arg(&p.o_nrm).arg(&p.o_alpha).arg(&p.o_depth).arg(&p.raw).arg(&p.nrm16).arg(&p.depth16).arg(&p.params).arg(&p.disp)
+                .arg(&ws).arg(&wt).arg(&tile).arg(&cols).arg(&rows).arg(&sm).arg(&b0).arg(&b1).arg(&b2);
+            let cfg = LaunchConfig { grid_dim: ((ow + 15) / 16, (oh + 15) / 16, 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg)? };
+        }
+        mark("compose")
+    }
+
+    fn upload_params_now(&self, fp: &FrameParams) -> Result<()> {
+        self.ctx.bind_to_thread()?;
+        let a = fp.to_array();
+        unsafe { result::memcpy_htod_async(self.p.params, &a[..], self.cu())? };
+        Ok(())
+    }
+
+    /// Runs the frame once eagerly (TensorRT initialises lazily on its first enqueue), then captures the CUDA graph.
+    pub fn finalize(&mut self, fp: &FrameParams) -> Result<()> {
+        self.upload_params_now(fp)?;
+        self.run_stages(&mut |_| Ok(()))?;
+        self.stream.synchronize()?;
+        self.finalized = true;
+        self.recapture()
+    }
+
+    fn recapture(&mut self) -> Result<()> {
+        self.stream.synchronize()?;
+        self.graph = None;
+        if self.engine().map_or(false, |e| e.dynamic) {
+            // the dynamic shapes may have been re-bound since the last run (scene mode, another resolution): bind them again and
+            // run one eager frame so the capture below sees a settled engine
+            self.run_stages(&mut |_| Ok(()))?;
+            self.stream.synchronize()?;
+        }
+        if !self.use_graph {
+            return Ok(());
+        }
+        self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let r = self.run_stages(&mut |_| Ok(()));
+        let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        r?;
+        self.graph = g?;
+        if self.graph.is_none() {
+            bail!("CUDA graph capture produced no graph");
+        }
+        Ok(())
+    }
+
+    /// Selects the target resolution (engine) and the number of hole-closing passes. Re-captures the graph when anything
+    /// changed (a few ms); a not-yet-loaded engine is loaded and warmed up first (TensorRT initialises on its first run).
+    pub fn set_target(&mut self, res: usize, hole_iters: usize, fp: &FrameParams) -> Result<()> {
+        let iters = hole_iters.clamp(2, MAX_HOLE_ITERS);
+        let loaded = self.engines.get(&res).map_or(false, |s| s.eng.is_some());
+        if res == self.res && iters == self.hole_iters && loaded {
+            return Ok(());
+        }
+        self.stream.synchronize()?;
+        self.ensure_engine(res)?;
+        self.res = res;
+        self.hole_iters = iters;
+        self.upload_params_now(fp)?;
+        self.run_stages(&mut |_| Ok(()))?; // eager run: initialises a fresh engine and fills the buffers
+        self.stream.synchronize()?;
+        if self.finalized {
+            self.recapture()?;
+        }
+        Ok(())
+    }
+
+    /// Changes panel layout / tile size / smoothing (re-captures the graph; cheap, rare).
+    pub fn set_display(&mut self, cfg: DispCfg) -> Result<()> {
+        let (w, h) = cfg.size();
+        if (w * h) as usize > self.max_disp_px {
+            bail!("display {w}x{h} exceeds the output buffer");
+        }
+        if cfg == self.disp_cfg {
+            return Ok(());
+        }
+        self.disp_cfg = cfg;
+        if self.finalized {
+            self.recapture()?;
+        }
+        Ok(())
+    }
+
+    pub fn use_graph(&self) -> bool {
+        self.graph.is_some()
+    }
+
+    /// Queues one frame into slot `slot` (0/1). The slot must have been waited on (or never used).
+    pub fn submit(&mut self, fp: &FrameParams, slot: usize) -> Result<()> {
+        self.ctx.bind_to_thread()?;
+        if self.graph_stale {
+            // scene mode changed the dynamic engine's shapes since the graph was captured: capture it again
+            self.graph_stale = false;
+            self.upload_params_now(fp)?;
+            self.recapture()?;
+        }
+        let (w, h) = self.disp_cfg.size();
+        let npix = (w * h) as usize;
+        let cu = self.cu();
+        let s = &mut self.slots[slot];
+        s.params.as_mut_slice().copy_from_slice(&fp.to_array());
+        unsafe {
+            result::memcpy_htod_async(self.p.params, s.params.as_slice(), cu)?;
+        }
+        s.ev_start.record(&self.stream)?;
+        if let Some(g) = &self.graph {
+            g.launch()?;
+        } else {
+            self.run_stages(&mut |_| Ok(()))?;
+        }
+        let s = &mut self.slots[slot];
+        s.ev_end.record(&self.stream)?;
+        unsafe {
+            result::memcpy_dtoh_async(&mut s.out.as_mut_slice()[..npix], self.p.disp, cu)?;
+        }
+        s.ev_done.record(&self.stream)?;
+        Ok(())
+    }
+
+    /// Blocks until the slot's frame has been copied to host memory; `npix` = pixels of the frame that was submitted.
+    pub fn wait_n(&self, slot: usize, npix: usize) -> Result<FrameOut<'_>> {
+        let s = &self.slots[slot];
+        s.ev_done.synchronize()?;
+        let gpu_ms = s.ev_start.elapsed_ms(&s.ev_end)?;
+        Ok(FrameOut { pixels: &s.out.as_slice()[..npix.min(MAX_TILE_PX)], gpu_ms })
+    }
+
+    /// Like `wait_n` for the current display layout.
+    pub fn wait(&self, slot: usize) -> Result<FrameOut<'_>> {
+        let (w, h) = self.disp_cfg.size();
+        self.wait_n(slot, (w * h) as usize)
+    }
+
+    /// Profiling: per-stage GPU milliseconds averaged over `iters` eager (non-graph) frames.
+    pub fn profile_stages(&mut self, fp: &FrameParams, iters: usize) -> Result<Vec<(&'static str, f32)>> {
+        self.upload_params_now(fp)?;
+        self.stream.synchronize()?;
+        let mut acc: Vec<(&'static str, f32)> = Vec::new();
+        for it in 0..iters + 3 {
+            let mut evs: Vec<(&'static str, CudaEvent)> = Vec::new();
+            let first = self.ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            first.record(&self.stream)?;
+            let ctx = self.ctx.clone();
+            let stream = self.stream.clone();
+            self.run_stages(&mut |name| {
+                let e = ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                e.record(&stream)?;
+                evs.push((name, e));
+                Ok(())
+            })?;
+            self.stream.synchronize()?;
+            if it < 3 {
+                continue;
+            }
+            let mut prev = &first;
+            for (i, (name, e)) in evs.iter().enumerate() {
+                let ms = prev.elapsed_ms(e)?;
+                if acc.len() <= i {
+                    acc.push((name, 0.0));
+                }
+                acc[i].1 += ms / iters as f32;
+                prev = e;
+            }
+        }
+        Ok(acc)
+    }
+
+    // ---- debugging / parity check ---------------------------------------------------------------------------
+    /// One eager frame, synchronised (no graph, no read-back slot).
+    pub fn run_once(&mut self, fp: &FrameParams) -> Result<()> {
+        self.upload_params_now(fp)?;
+        self.run_stages(&mut |_| Ok(()))?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+    // The device buffers are sized for the largest target; only the first `count` elements belong to the current target.
+    fn dl<T: cudarc::driver::DeviceRepr + Clone + Default + Unpin>(&self, s: &CudaSlice<T>, count: usize) -> Result<Vec<T>> {
+        let mut v = self.stream.clone_dtoh(s)?;
+        v.truncate(count);
+        Ok(v)
+    }
+    pub fn dl_feats(&self) -> Result<Vec<u16>> {
+        self.dl(&self.feats, self.k * 13 * self.res * self.res)
+    }
+    pub fn dl_glob(&self) -> Result<Vec<u16>> {
+        self.dl(&self.glob, 5 * self.res * self.res)
+    }
+    pub fn dl_rgb(&self) -> Result<Vec<u16>> {
+        self.dl(&self.o_rgb, 3 * self.res * self.res)
+    }
+    pub fn dl_alpha_logit(&self) -> Result<Vec<u16>> {
+        self.dl(&self.o_alpha, self.res * self.res)
+    }
+    pub fn dl_nrm(&self) -> Result<Vec<u16>> {
+        self.dl(&self.o_nrm, 3 * self.res * self.res)
+    }
+    /// network depth if the engine has that output, else the warp's depth (see `net_depth`)
+    pub fn dl_depth(&self) -> Result<Vec<u16>> {
+        self.dl(&self.o_depth, self.res * self.res)
+    }
+    /// the loaded engine of the current resolution produces depth itself (texture/geometry models)
+    pub fn net_depth(&self) -> bool {
+        self.engines.get(&self.res).and_then(|s| s.eng.as_ref()).map_or(false, |e| e.has_depth)
+    }
+    pub fn bg(&self) -> [f32; 3] {
+        self.bg
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // finish in-flight work before the engines / buffers go away (the GUI drops a pipeline when you open another model)
+        let _ = self.ctx.bind_to_thread();
+        let _ = self.stream.synchronize();
+        self.graph = None;
+        self.engines.clear();
+    }
+}

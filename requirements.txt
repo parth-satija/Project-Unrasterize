@@ -5,3 +5,6 @@ numpy
 scipy
 torch
 torchvision
+blosc2==4.14.1  # impostor cache; pinned because the API changes quickly, needs Python >= 3.11
+zstandard==0.25.0  # GPU-decoded cache (convert_gpu_cache.py, --data_mode gpuzstd)
+nvidia-nvcomp-cu12==6.0.0.12  # GPU zstd decoding: Python bindings (pulls nvidia-libnvcomp-cu12, the native library); version has 4 numbers; the nvCOMP 5.x/6.x APIs are both handled

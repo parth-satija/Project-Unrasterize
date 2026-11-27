@@ -1,0 +1,113 @@
+Date : 2026-11-27 22:21:54
+Directory : d:\project
+Total : 65 files,  20385 codes, 3103 comments, 2091 blanks, all 25579 lines
+
+Languages
++------------------+------------+------------+------------+------------+------------+
+| language         | files      | code       | comment    | blank      | total      |
++------------------+------------+------------+------------+------------+------------+
+| Python           |         25 |      8,622 |      2,678 |      1,197 |     12,497 |
+| Rust             |         15 |      5,369 |        330 |        381 |      6,080 |
+| TOML             |          2 |      3,375 |          4 |        372 |      3,751 |
+| log              |          8 |      1,191 |          0 |          8 |      1,199 |
+| JSON             |          9 |        821 |          0 |          0 |        821 |
+| CUDA C++         |          1 |        575 |         68 |         58 |        701 |
+| C++              |          1 |        267 |         23 |         32 |        322 |
+| Markdown         |          2 |        151 |          0 |         41 |        192 |
+| pip requirements |          1 |         10 |          0 |          1 |         11 |
+| JSON Lines       |          1 |          4 |          0 |          1 |          5 |
++------------------+------------+------------+------------+------------+------------+
+
+Directories
++----------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| path                                                                             | files      | code       | comment    | blank      | total      |
++----------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| .                                                                                |         65 |     20,385 |      3,103 |      2,091 |     25,579 |
+| . (Files)                                                                        |         23 |      8,182 |      2,370 |      1,157 |     11,709 |
+| impostor_trt                                                                     |         42 |     12,203 |        733 |        934 |     13,870 |
+| impostor_trt (Files)                                                             |          5 |      3,577 |         13 |        415 |      4,005 |
+| impostor_trt\csrc                                                                |          1 |        267 |         23 |         32 |        322 |
+| impostor_trt\engines                                                             |         16 |      1,987 |          0 |          8 |      1,995 |
+| impostor_trt\engines (Files)                                                     |          2 |        160 |          0 |          0 |        160 |
+| impostor_trt\engines\bisect                                                      |          8 |      1,191 |          0 |          8 |      1,199 |
+| impostor_trt\engines\models__s10k_a60_r1                                         |          1 |        111 |          0 |          0 |        111 |
+| impostor_trt\engines\models__s50k_a60_r2                                         |          3 |        315 |          0 |          0 |        315 |
+| impostor_trt\engines\models__u_s50k_a60_r1                                       |          2 |        210 |          0 |          0 |        210 |
+| impostor_trt\src                                                                 |         15 |      5,898 |        389 |        433 |      6,720 |
+| impostor_trt\src (Files)                                                         |         13 |      5,265 |        345 |        397 |      6,007 |
+| impostor_trt\src\gui                                                             |          1 |        421 |         20 |         23 |        464 |
+| impostor_trt\src\pipeline                                                        |          1 |        212 |         24 |         13 |        249 |
+| impostor_trt\tools                                                               |          5 |        474 |        308 |         46 |        828 |
++----------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+
+Files
++----------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+
+| filename                                                                         | language         | code       | comment    | blank      | total      |
++----------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+
+| d:\project\bench_cache.py                                                        | Python           |        292 |         42 |         43 |        377 |
+| d:\project\bench_gpu_decode.py                                                   | Python           |        269 |         37 |         45 |        351 |
+| d:\project\blender_render_asset.py                                               | Python           |        705 |        439 |        145 |      1,289 |
+| d:\project\convert_gpu_cache.py                                                  | Python           |        120 |         57 |          5 |        182 |
+| d:\project\cuda_graph_step.py                                                    | Python           |         89 |         26 |         13 |        128 |
+| d:\project\diagnose_render.py                                                    | Python           |         53 |         16 |         15 |         84 |
+| d:\project\gpu_zstd_data.py                                                      | Python           |        190 |         28 |         31 |        249 |
+| d:\project\gzc_format.py                                                         | Python           |         72 |         20 |         16 |        108 |
+| d:\project\impostor_cache.py                                                     | Python           |         80 |         28 |         27 |        135 |
+| d:\project\impostor_trt\Cargo.lock                                               | TOML             |      3,350 |          2 |        368 |      3,720 |
+| d:\project\impostor_trt\Cargo.toml                                               | TOML             |         25 |          2 |          4 |         31 |
+| d:\project\impostor_trt\README.md                                                | Markdown         |        131 |          0 |         37 |        168 |
+| d:\project\impostor_trt\build.rs                                                 | Rust             |         46 |          9 |          6 |         61 |
+| d:\project\impostor_trt\csrc\trt_shim.cpp                                        | C++              |        267 |         23 |         32 |        322 |
+| d:\project\impostor_trt\engines\bisect\cut_100.log                               | log              |        153 |          0 |          1 |        154 |
+| d:\project\impostor_trt\engines\bisect\cut_111.log                               | log              |        153 |          0 |          1 |        154 |
+| d:\project\impostor_trt\engines\bisect\cut_117.log                               | log              |        153 |          0 |          1 |        154 |
+| d:\project\impostor_trt\engines\bisect\cut_120.log                               | log              |        153 |          0 |          1 |        154 |
+| d:\project\impostor_trt\engines\bisect\cut_121.log                               | log              |        153 |          0 |          1 |        154 |
+| d:\project\impostor_trt\engines\bisect\cut_122.log                               | log              |        142 |          0 |          1 |        143 |
+| d:\project\impostor_trt\engines\bisect\cut_144.log                               | log              |        142 |          0 |          1 |        143 |
+| d:\project\impostor_trt\engines\bisect\cut_188.log                               | log              |        142 |          0 |          1 |        143 |
+| d:\project\impostor_trt\engines\impostor_k3_fp16.meta.json                       | JSON             |         80 |          0 |          0 |         80 |
+| d:\project\impostor_trt\engines\impostor_k3_fp32.meta.json                       | JSON             |         80 |          0 |          0 |         80 |
+| d:\project\impostor_trt\engines\models__s10k_a60_r1\ema_k3_fp16_r256.meta.json   | JSON             |        111 |          0 |          0 |        111 |
+| d:\project\impostor_trt\engines\models__s50k_a60_r2\ema_k3_fp16_r128.meta.json   | JSON             |        105 |          0 |          0 |        105 |
+| d:\project\impostor_trt\engines\models__s50k_a60_r2\ema_k3_fp16_r256.meta.json   | JSON             |        108 |          0 |          0 |        108 |
+| d:\project\impostor_trt\engines\models__s50k_a60_r2\ema_k3_fp32_r256.meta.json   | JSON             |        102 |          0 |          0 |        102 |
+| d:\project\impostor_trt\engines\models__u_s50k_a60_r1\ema_k3_fp16_r256.meta.json | JSON             |        108 |          0 |          0 |        108 |
+| d:\project\impostor_trt\engines\models__u_s50k_a60_r1\ema_k3_fp32_r256.meta.json | JSON             |        102 |          0 |          0 |        102 |
+| d:\project\impostor_trt\impostor_gui.json                                        | JSON             |         25 |          0 |          0 |         25 |
+| d:\project\impostor_trt\src\asset.rs                                             | Rust             |        238 |         18 |         17 |        273 |
+| d:\project\impostor_trt\src\geom.rs                                              | Rust             |        232 |         13 |         16 |        261 |
+| d:\project\impostor_trt\src\gui.rs                                               | Rust             |      1,337 |         38 |         79 |      1,454 |
+| d:\project\impostor_trt\src\gui\scene_ui.rs                                      | Rust             |        421 |         20 |         23 |        464 |
+| d:\project\impostor_trt\src\kernels.cu                                           | CUDA C++         |        575 |         68 |         58 |        701 |
+| d:\project\impostor_trt\src\main.rs                                              | Rust             |        158 |         16 |         13 |        187 |
+| d:\project\impostor_trt\src\pipeline.rs                                          | Rust             |        641 |         54 |         43 |        738 |
+| d:\project\impostor_trt\src\pipeline\scene_gpu.rs                                | Rust             |        212 |         24 |         13 |        249 |
+| d:\project\impostor_trt\src\prep.rs                                              | Rust             |        461 |         20 |         44 |        525 |
+| d:\project\impostor_trt\src\scene.rs                                             | Rust             |        587 |         51 |         42 |        680 |
+| d:\project\impostor_trt\src\session.rs                                           | Rust             |        416 |         37 |         39 |        492 |
+| d:\project\impostor_trt\src\settings.rs                                          | Rust             |        100 |         10 |          7 |        117 |
+| d:\project\impostor_trt\src\tools.rs                                             | Rust             |        181 |          6 |         10 |        197 |
+| d:\project\impostor_trt\src\trt.rs                                               | Rust             |        112 |          8 |         18 |        138 |
+| d:\project\impostor_trt\src\viewer.rs                                            | Rust             |        227 |          6 |         11 |        244 |
+| d:\project\impostor_trt\tools\archs.py                                           | Python           |        119 |         36 |         15 |        170 |
+| d:\project\impostor_trt\tools\bisect_trt.py                                      | Python           |         53 |         47 |          3 |        103 |
+| d:\project\impostor_trt\tools\dump_reference.py                                  | Python           |          7 |         89 |          2 |         98 |
+| d:\project\impostor_trt\tools\export_onnx.py                                     | Python           |        289 |         33 |         24 |        346 |
+| d:\project\impostor_trt\tools\inspect_ckpt.py                                    | Python           |          6 |        103 |          2 |        111 |
+| d:\project\objaverse_curator.py                                                  | Python           |        707 |         99 |        115 |        921 |
+| d:\project\project_memory.md                                                     | Markdown         |         20 |          0 |          4 |         24 |
+| d:\project\render_rotation.py                                                    | Python           |        114 |         72 |         36 |        222 |
+| d:\project\repair_renders.py                                                     | Python           |        141 |         44 |         16 |        201 |
+| d:\project\requirements.txt                                                      | pip requirements |         10 |          0 |          1 |         11 |
+| d:\project\test_neural_impostor.py                                               | Python           |        633 |         76 |         74 |        783 |
+| d:\project\train_neural_impostor.py                                              | Python           |      1,680 |        250 |        212 |      2,142 |
+| d:\project\train_neural_texture_geometry.py                                      | Python           |        701 |         98 |         74 |        873 |
+| d:\project\train_neural_texture_geometry_legacy.py                               | Python           |      1,214 |        858 |        208 |      2,280 |
+| d:\project\training_dashboard.jsonl                                              | JSON Lines       |          4 |          0 |          1 |          5 |
+| d:\project\trig_calculator.py                                                    | Python           |        107 |         19 |         19 |        145 |
+| d:\project\view_impostor_3d.py                                                   | Python           |        837 |        145 |         23 |      1,005 |
+| d:\project\view_montage.py                                                       | Python           |         72 |          8 |         17 |         97 |
+| d:\project\view_normal_montage.py                                                | Python           |         72 |          8 |         17 |         97 |
+| Total                                                                            |                  |     20,385 |      3,103 |      2,091 |     25,579 |
++----------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+

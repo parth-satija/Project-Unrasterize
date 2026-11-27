@@ -1,0 +1,539 @@
+//! A viewing session: one model (K + a set of target-resolution engines) rendering one asset, plus all camera / display
+//! state and the frame pipelining. It knows nothing about windows; `viewer.rs` (winit) and `gui.rs` (egui) drive it.
+//!
+//! Frame pipelining: frame N is submitted to the GPU, then frame N-1 (already finished or finishing) is returned to the
+//! caller. CPU and GPU overlap; `flush()` returns the last submitted frame once nothing changes any more.
+//!
+//! Multires models: the target camera is a tight, per-asset crop (`HostAsset::half_ext`, tangent units) rendered at a
+//! selectable resolution. `CropMode` / `loosen` pick the crop, `set_target_res` the resolution.
+use crate::asset::{self, HostAsset};
+use crate::geom::{azel_to_dir, camera_axes, dot, scale, V3};
+use crate::pipeline::{DispCfg, FrameParams, Meta, Pipeline};
+use crate::scene::{BuildParams, Item, SceneState};
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const DIST_TRAIN: f64 = 2.5;
+pub const EL_MAX: f64 = 88.0;
+pub const DIST_MIN: f64 = 1.6;
+pub const DIST_MAX: f64 = 4.0;
+/// scene mode keeps the decoded views of at most this many different assets in VRAM
+pub const MAX_RESIDENT: usize = 8;
+/// resolution steps of the scene LOD for a dynamic engine (any multiple of 8 would work, but few steps mean few shape changes
+/// per frame and a small set to pre-warm)
+const LOD_STEPS: [usize; 9] = [32, 48, 64, 96, 128, 192, 256, 384, 512];
+
+#[derive(Clone, Debug)]
+pub struct DataDirs {
+    pub cache_dir: PathBuf,
+    pub data_root: PathBuf,
+    pub calib_dir: PathBuf,
+}
+
+/// How the target camera of a multires model is cropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CropMode {
+    /// the per-asset tight crop the model was trained on
+    Tight,
+    /// tight crop scaled with the dolly distance, so the object keeps filling the frame when you zoom
+    Fit,
+    /// the full source frame (what a normal model always renders)
+    Full,
+}
+
+impl CropMode {
+    pub const ALL: [CropMode; 3] = [CropMode::Tight, CropMode::Fit, CropMode::Full];
+    pub fn label(self) -> &'static str {
+        match self {
+            CropMode::Tight => "Tight",
+            CropMode::Fit => "Fit to zoom",
+            CropMode::Full => "Full frame",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            CropMode::Tight => CropMode::Fit,
+            CropMode::Fit => CropMode::Full,
+            CropMode::Full => CropMode::Tight,
+        }
+    }
+}
+
+struct Info {
+    view: i64,
+    offset: f64,
+    sources: Vec<i64>,
+}
+
+struct Pending {
+    slot: usize,
+    w: u32,
+    h: u32,
+    info: Info,
+}
+
+/// A finished frame, packed 0x00RRGGBB.
+pub struct Shown {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u32>,
+}
+
+/// Panel layout for a channel / source selection: (columns, rows).
+/// Channel modes: 0 rgb, 1 normals, 2 rgb|normals, 3 depth, 4 rgb|normals|depth.
+pub fn layout(chan: i32, src: i32) -> (u32, u32) {
+    let nch = match chan {
+        2 => 2,
+        4 => 3,
+        _ => 1,
+    };
+    let nsrc = match src {
+        2 => 2,
+        3 => 3,
+        _ => 1,
+    };
+    if nsrc == 1 {
+        (nch, 1)
+    } else {
+        (nsrc, nch)
+    }
+}
+
+pub fn wrap(az: f64) -> f64 {
+    (az + 180.0).rem_euclid(360.0) - 180.0
+}
+
+pub struct Session {
+    pub meta: Meta,
+    pub dirs: DataDirs,
+    pub pipe: Pipeline,
+    pub names: Vec<String>,
+    pub asset_idx: usize,
+    pub host: HostAsset,
+    /// the model is a multires model: tight crops and a selectable target resolution
+    pub multires: bool,
+    // camera
+    pub az: f64,
+    pub el: f64,
+    pub dist: f64,
+    pub auto_orbit: bool,
+    // display (change through the setters: they re-layout the GPU output)
+    pub chan: i32,
+    pub src: i32,
+    pub snap: bool,
+    pub hold: bool,
+    pub smooth: bool,
+    pub tile: u32,
+    pub crop: CropMode,
+    /// 0 = the crop mode as is, 1 = full frame
+    pub loosen: f32,
+    pub dirty: bool,
+    // stats
+    pub fps: f64,
+    pub gpu_ms: f32,
+    pub last_info: String,
+    /// scene mode: first-person world of placed neural assets (see scene.rs)
+    pub world: SceneState,
+    pub scene_mode: bool,
+    /// scene mode: every object picks its own network resolution from its size on screen (multires models only)
+    pub lod: bool,
+    /// network pixels per screen pixel of an object's sprite (1 = sharp 1:1; lower = faster and softer)
+    pub lod_scale: f32,
+    pending: Option<Pending>,
+    next_slot: usize,
+    last_tick: Instant,
+    last_frame: Instant,
+}
+
+fn max_views(cache_dir: &Path, names: &[String]) -> Result<usize> {
+    let mut m = 0;
+    for n in names {
+        m = m.max(asset::peek_views(&cache_dir.join(format!("{n}.gzc")))?);
+    }
+    Ok(m)
+}
+
+impl Session {
+    /// `engines`: (target resolution, engine file) pairs; `initial_res` must be one of them.
+    pub fn new(meta: Meta, engines: Vec<(usize, PathBuf)>, initial_res: usize, dirs: DataDirs, start_asset: Option<String>, tile: u32, use_graph: bool) -> Result<Self> {
+        let names = asset::list_assets(&dirs.cache_dir)?;
+        let mv = max_views(&dirs.cache_dir, &names)?;
+        let mut pipe = Pipeline::new(&meta, &engines, initial_res, mv, use_graph)?;
+        let start = start_asset
+            .or_else(|| names.iter().find(|n| meta.split.get(*n).map(|s| s == "VAL").unwrap_or(false)).cloned())
+            .unwrap_or_else(|| names[0].clone());
+        let asset_idx = names.iter().position(|n| *n == start).with_context(|| format!("asset {start:?} not in cache; have {names:?}"))?;
+        let host = asset::load_asset(&start, &dirs.cache_dir, &dirs.data_root, &dirs.calib_dir, meta.src_res(), meta.fov_rad)?;
+        pipe.load_asset(&host)?;
+        let multires = meta.multires;
+        let now = Instant::now();
+        let mut s = Session {
+            multires, meta, dirs, pipe, names, asset_idx, host,
+            az: 35.0, el: 20.0, dist: DIST_TRAIN, auto_orbit: false,
+            chan: 0, src: 0, snap: false, hold: true, smooth: true, tile: tile.max(64),
+            crop: CropMode::Tight, loosen: 0.0, dirty: true,
+            fps: 0.0, gpu_ms: 0.0, last_info: String::new(), world: SceneState::new(), scene_mode: false, lod: true, lod_scale: 1.0,
+            pending: None, next_slot: 0, last_tick: now, last_frame: now,
+        };
+        let c = s.disp_cfg();
+        s.pipe.set_display(c)?;
+        let (fp, _) = s.make_frame()?;
+        s.pipe.finalize(&fp)?;
+        println!(
+            "[session] CUDA graph: {} | target {}px | {} | {} | depth from {}",
+            if s.pipe.use_graph() { "on" } else { "off" },
+            s.pipe.res,
+            if s.multires { "multires model" } else { "standard model" },
+            s.meta.arch_label(),
+            if s.pipe.net_depth() { "the network" } else { "the warp" }
+        );
+        Ok(s)
+    }
+
+    pub fn disp_cfg(&self) -> DispCfg {
+        let (cols, rows) = layout(self.chan, self.src);
+        DispCfg { cols, rows, tile: self.tile.clamp(64, DispCfg::max_tile(cols, rows)), smooth: self.smooth }
+    }
+
+    /// Target camera half-extent (tangent units) for the current crop settings.
+    pub fn target_h(&self) -> f64 {
+        let h_full = self.meta.h_full();
+        if !self.multires {
+            return h_full;
+        }
+        let tight = self.host.half_ext.clamp(1e-3, h_full);
+        let dist = if self.snap { DIST_TRAIN } else { self.dist.clamp(DIST_MIN, DIST_MAX) };
+        let base = match self.crop {
+            CropMode::Tight => tight,
+            CropMode::Fit => (tight * DIST_TRAIN / dist).min(h_full),
+            CropMode::Full => h_full,
+        };
+        (base + self.loosen as f64 * (h_full - base)).clamp(1e-3, h_full)
+    }
+
+    /// Hole-closing passes needed so the source splats still cover the target grid (same rule as training:
+    /// ceil(2 * r * h_full / (src_res * h)), at least the classic 2).
+    fn iters_for(&self, res: usize, ht: f64) -> usize {
+        let n = (2.0 * res as f64 * self.meta.h_full() / (self.pipe.src_res as f64 * ht)).ceil();
+        (n as usize).clamp(2, 12)
+    }
+
+    fn make_frame(&mut self) -> Result<(FrameParams, Info)> {
+        let k = self.meta.k;
+        let el = self.el.clamp(-EL_MAX, EL_MAX);
+        let dist = self.dist.clamp(DIST_MIN, DIST_MAX);
+        let mut q = azel_to_dir(self.az, el);
+        let a = &mut self.host;
+        let t = (0..a.n).max_by(|&i, &j| dot(a.dirs[i], q).partial_cmp(&dot(a.dirs[j], q)).unwrap()).unwrap();
+        let (sel, tpos, trot): (_, V3, [f64; 9]);
+        if self.snap {
+            q = a.dirs[t];
+            sel = if self.hold { a.loo_select(t, k)? } else { a.sel.select(q, k) };
+            tpos = a.pos[t];
+            trot = a.rot[t];
+        } else {
+            sel = a.sel.select(q, k);
+            tpos = scale(q, dist);
+            trot = camera_axes(scale(q, -1.0));
+        }
+        let offset = dot(a.dirs[t], q).clamp(-1.0, 1.0).acos().to_degrees();
+        let sources = (0..6).filter(|&i| sel.valid[i]).map(|i| a.ids[sel.idx[i]]).collect();
+        let (h_full, ht) = (self.meta.h_full(), self.target_h());
+        let fp = FrameParams {
+            tpos: [tpos[0] as f32, tpos[1] as f32, tpos[2] as f32],
+            trot: trot.map(|x| x as f32),
+            sel,
+            view_t: t as i32,
+            chan: self.chan,
+            src: self.src,
+            ht: ht as f32,
+            rel: (ht / h_full) as f32,
+        };
+        let a = &self.host;
+        let info = Info { view: a.ids[t], offset, sources };
+        let want = self.iters_for(self.pipe.res, ht);
+        if want != self.pipe.hole_iters() {
+            let res = self.pipe.res;
+            self.pipe.set_target(res, want, &fp)?;
+        }
+        Ok((fp, info))
+    }
+
+    fn present(&mut self, p: Pending) -> Result<Shown> {
+        let out = self.pipe.wait_n(p.slot, (p.w * p.h) as usize)?;
+        self.gpu_ms = self.gpu_ms * 0.9 + out.gpu_ms * 0.1;
+        let pixels = out.pixels.to_vec();
+        self.last_info = format!(
+            "view {} ({:.1}° off{}) src {:?}",
+            p.info.view,
+            p.info.offset,
+            if self.snap { if self.hold { ", held out" } else { ", snapped" } } else { "" },
+            p.info.sources
+        );
+        Ok(Shown { w: p.w, h: p.h, pixels })
+    }
+
+    /// Returns the last submitted frame that has not been shown yet (call when nothing changes any more).
+    pub fn flush(&mut self) -> Result<Option<Shown>> {
+        match self.pending.take() {
+            Some(p) => Ok(Some(self.present(p)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Submits one frame. Returns the frame to show: the previous one (pipelined) or, with `sync`, the one just submitted.
+    pub fn render(&mut self, sync: bool) -> Result<Option<Shown>> {
+        let t0 = Instant::now();
+        let dt = t0.duration_since(self.last_tick).as_secs_f64();
+        self.last_tick = t0;
+        if self.auto_orbit {
+            self.az = wrap(self.az + 40.0 * dt);
+        }
+        let (fp, info) = self.make_frame()?;
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        self.pipe.submit(&fp, slot)?;
+        let (w, h) = self.disp_cfg().size();
+        let cur = Pending { slot, w, h, info };
+        let shown = if sync {
+            let stale = self.flush()?;
+            drop(stale);
+            Some(self.present(cur)?)
+        } else {
+            match self.pending.replace(cur) {
+                Some(prev) => Some(self.present(prev)?),
+                None => None,
+            }
+        };
+        self.dirty = false;
+        let now = Instant::now();
+        let ft = now.duration_since(self.last_frame).as_secs_f64().max(1e-6);
+        self.last_frame = now;
+        self.fps = if self.fps == 0.0 { 1.0 / ft } else { self.fps * 0.95 + 0.05 / ft };
+        Ok(shown)
+    }
+
+    /// Makes `name` drawable in scene mode: decodes it and uploads it to its own VRAM buffers.
+    pub fn ensure_resident(&mut self, name: &str) -> Result<()> {
+        if self.world.hosts.contains_key(name) && self.pipe.has_resident(name) {
+            return Ok(());
+        }
+        let _ = self.flush()?;
+        if self.world.hosts.len() >= MAX_RESIDENT {
+            // free assets nothing uses
+            let mut used: Vec<String> = self.world.names_used();
+            if let Item::Asset(n) = &self.world.item {
+                used.push(n.clone());
+            }
+            let unused: Vec<String> = self.world.hosts.keys().filter(|k| !used.contains(k)).cloned().collect();
+            for n in unused {
+                self.pipe.drop_resident(&n);
+                self.world.hosts.remove(&n);
+            }
+            if self.world.hosts.len() >= MAX_RESIDENT {
+                bail!("scene mode keeps at most {MAX_RESIDENT} different assets in memory; remove all placed copies of one first");
+            }
+        }
+        let mut a = asset::load_asset(name, &self.dirs.cache_dir, &self.dirs.data_root, &self.dirs.calib_dir, self.meta.src_res(), self.meta.fov_rad)?;
+        self.pipe.add_resident(&a)?;
+        a.raw = Vec::new(); // the pixels live on the GPU now
+        self.world.hosts.insert(name.to_string(), a);
+        Ok(())
+    }
+
+    pub fn enter_scene(&mut self) -> Result<()> {
+        let _ = self.flush()?;
+        let cur = self.host.name.clone();
+        self.ensure_resident(&cur)?;
+        let rs = self.scene_ladder();
+        if rs.len() > 1 {
+            // initialise every resolution the LOD may pick now, not in the middle of the first frames
+            self.pipe.warm_resolutions(&rs)?;
+        }
+        if matches!(&self.world.item, Item::Asset(n) if n.is_empty()) {
+            self.world.select(Item::Asset(cur));
+        }
+        self.scene_mode = true;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn exit_scene(&mut self) -> Result<()> {
+        let _ = self.flush()?;
+        self.scene_mode = false;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Resolution steps usable by the scene LOD / the T key, ascending: a ladder inside the range of a dynamic engine, otherwise
+    /// the resolutions that have an engine.
+    fn ladder(&self) -> Vec<usize> {
+        match self.pipe.dyn_range() {
+            Some((lo, hi)) => {
+                let mut v: Vec<usize> = LOD_STEPS.iter().copied().filter(|r| *r >= lo && *r <= hi).collect();
+                if !v.contains(&hi) {
+                    v.push(hi);
+                }
+                v
+            }
+            None => self.pipe.engine_resolutions(),
+        }
+    }
+
+    /// Resolutions the scene may give its objects (ascending). Just the current one when LOD is off or the model was not trained
+    /// at several resolutions.
+    pub fn scene_ladder(&self) -> Vec<usize> {
+        if !self.multires || !self.lod {
+            return vec![self.pipe.res];
+        }
+        self.ladder()
+    }
+
+    /// Renders one first-person scene frame of `w` x `h` pixels (pipelined like `render`).
+    pub fn render_scene(&mut self, w: u32, h: u32) -> Result<Option<Shown>> {
+        let bp = BuildParams {
+            w, h, h_full: self.meta.h_full(), k: self.meta.k, multires: self.multires, res: self.pipe.res, src_res: self.pipe.src_res,
+            res_list: self.scene_ladder(), lod_scale: self.lod_scale as f64,
+        };
+        let frame = self.world.build_frame(&bp);
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        self.pipe.render_scene(&frame, slot)?;
+        let cur = Pending { slot, w, h, info: Info { view: -1, offset: 0.0, sources: Vec::new() } };
+        let shown = match self.pending.replace(cur) {
+            Some(prev) => Some(self.present(prev)?),
+            None => None,
+        };
+        let mut hist: BTreeMap<usize, usize> = BTreeMap::new();
+        for o in &frame.objs {
+            *hist.entry(o.res).or_insert(0) += 1;
+        }
+        let lod = hist.iter().map(|(r, n)| format!("{n}x{r}")).collect::<Vec<_>>().join(" ");
+        self.last_info = format!("{} objects drawn [{}px], {} light blocks", frame.objs.len(), lod, self.world.scene.lights.len());
+        self.dirty = false;
+        let now = Instant::now();
+        let ft = now.duration_since(self.last_frame).as_secs_f64().max(1e-6);
+        self.last_frame = now;
+        self.fps = if self.fps == 0.0 { 1.0 / ft } else { self.fps * 0.95 + 0.05 / ft };
+        Ok(shown)
+    }
+
+    /// Call when the animation clock should restart (e.g. auto-orbit toggled on).
+    pub fn reset_clock(&mut self) {
+        self.last_tick = Instant::now();
+    }
+
+    pub fn relayout(&mut self) -> Result<()> {
+        let c = self.disp_cfg();
+        self.pipe.set_display(c)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn switch_asset(&mut self, delta: isize) -> Result<()> {
+        let n = self.names.len() as isize;
+        self.set_asset(((self.asset_idx as isize + delta).rem_euclid(n)) as usize)
+    }
+
+    pub fn set_asset(&mut self, idx: usize) -> Result<()> {
+        let _ = self.flush()?;
+        self.asset_idx = idx.min(self.names.len() - 1);
+        self.host = asset::load_asset(&self.names[self.asset_idx], &self.dirs.cache_dir, &self.dirs.data_root, &self.dirs.calib_dir, self.meta.src_res(), self.meta.fov_rad)?;
+        self.pipe.load_asset(&self.host)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_chan(&mut self, c: i32) -> Result<()> {
+        self.chan = c;
+        self.relayout()
+    }
+
+    pub fn set_src(&mut self, s: i32) -> Result<()> {
+        self.src = s;
+        if s != 0 && !self.snap {
+            self.set_snap(true);
+        }
+        self.relayout()
+    }
+
+    pub fn set_tile(&mut self, tile: u32) -> Result<()> {
+        if tile != self.tile {
+            let _ = self.flush()?;
+            self.tile = tile;
+            self.relayout()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_smooth(&mut self, on: bool) -> Result<()> {
+        self.smooth = on;
+        self.relayout()
+    }
+
+    pub fn set_snap(&mut self, on: bool) {
+        if !on && self.snap {
+            // leave the camera where the snapped view was
+            let q = azel_to_dir(self.az, self.el.clamp(-EL_MAX, EL_MAX));
+            let t = (0..self.host.n).max_by(|&i, &j| dot(self.host.dirs[i], q).partial_cmp(&dot(self.host.dirs[j], q)).unwrap()).unwrap();
+            let d = self.host.dirs[t];
+            self.az = d[1].atan2(d[0]).to_degrees();
+            self.el = d[2].clamp(-1.0, 1.0).asin().to_degrees();
+        }
+        self.snap = on;
+        self.dirty = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.az = 35.0;
+        self.el = 20.0;
+        self.dist = DIST_TRAIN;
+        self.dirty = true;
+    }
+
+    /// Switches the target resolution (another engine). Cheap after the engine has been loaded once.
+    pub fn set_target_res(&mut self, res: usize) -> Result<()> {
+        if res == self.pipe.res {
+            return Ok(());
+        }
+        let _ = self.flush()?;
+        let (fp, _) = self.make_frame()?;
+        let iters = self.iters_for(res, self.target_h());
+        self.pipe.set_target(res, iters, &fp)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Target resolutions that have an engine, ascending.
+    pub fn resolutions(&self) -> Vec<usize> {
+        self.pipe.engine_resolutions()
+    }
+
+    /// Next engine resolution after the current one (wraps).
+    pub fn cycle_res(&mut self) -> Result<()> {
+        let rs = self.ladder();
+        let cur = self.pipe.res;
+        // from a size that is not a step (dynamic slider): go to the next larger step
+        let next = rs.iter().copied().find(|r| *r > cur).or_else(|| rs.first().copied());
+        if let Some(r) = next {
+            self.set_target_res(r)?;
+        }
+        Ok(())
+    }
+
+    pub fn split_label(&self) -> &str {
+        self.meta.split.get(&self.host.name).map(|s| s.as_str()).unwrap_or("?")
+    }
+
+    /// One-line status (window title / overlay).
+    pub fn status(&self) -> String {
+        let crop = if self.multires { format!(" | {}px {} {:.0}%", self.pipe.res, self.crop.label(), self.target_h() / self.meta.h_full() * 100.0) } else { String::new() };
+        format!(
+            "{} [{}] | az {:.0} el {:.0} d {:.2}R | {:.0} fps | gpu {:.2} ms | {} | {} K={}{} {}",
+            self.host.name, self.split_label(), self.az, self.el, self.dist, self.fps, self.gpu_ms, self.last_info, self.meta.arch, self.meta.k, crop,
+            if self.pipe.use_graph() { "graph" } else { "eager" }
+        )
+    }
+}

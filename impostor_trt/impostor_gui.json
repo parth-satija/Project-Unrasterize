@@ -1,0 +1,28 @@
+{
+  "python": "python",
+  "use_wsl": false,
+  "wsl_distro": "",
+  "python_wsl": "python3",
+  "ckpt": "D:\\project\\models\\s50k_a60_r2.pt",
+  "weights": "ema",
+  "precision": "fp16",
+  "k": 3,
+  "opt_level": 5,
+  "workspace_mb": 4096,
+  "cache_dir": "D:\\project\\gpu_cache",
+  "data_root": "D:\\project\\assets2",
+  "calib_dir": "D:\\project\\runs\\impostor\\calib_cache",
+  "engines_dir": "D:\\project\\impostor_trt\\engines",
+  "use_graph": true,
+  "smooth": false,
+  "auto_tile": false,
+  "tile": 544,
+  "wanted_res": [
+    256
+  ],
+  "dynamic_res": true,
+  "dynamic_min": 32,
+  "scene_scale": 0.62,
+  "scene_file": "D:\\project\\impostor_trt\\scene.json",
+  "vsync": false
+}

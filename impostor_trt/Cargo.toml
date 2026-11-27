@@ -1,0 +1,30 @@
+[package]
+name = "impostor_trt"
+version = "0.1.0"
+edition = "2021"
+description = "Rust + TensorRT runner for the neural impostor (replacement for view_impostor_3d.py)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# Driver API + NVRTC, loaded at run time (no CUDA toolkit needed to *compile* the Rust side).
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
+# Desktop GUI (checkpoint -> ONNX -> TensorRT engine -> viewer, all in one window). Only the OpenGL backend is needed.
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+half = "2"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+softbuffer = "0.4"
+winit = "0.30"
+zstd = "0.13"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false

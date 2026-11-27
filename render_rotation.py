@@ -41,7 +41,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from train_neural_texture_geometry import Compositor, TrainConfig
+from train_neural_texture_geometry_legacy import Compositor, TrainConfig
 
 
 def _load_vec_json(path: Path, dim: int) -> torch.Tensor:

@@ -8,7 +8,8 @@ view writes:
 
     view_XX_rgb.png       RGB render
     view_XX_normal.png    world-space surface normals, encoded as RGB
-    view_XX_depth.npy     depth buffer, float32, shape (H, W)
+    view_XX_depth.npy     z-depth buffer, float32, shape (H, W), origin top-left like the
+                           PNGs; every background pixel is exactly 1e10 (BG_DEPTH_VALUE)
     view_XX_mask.png      binary foreground mask, 8-bit, 0=background/255=object
                            (see FOREGROUND MASK below)
     view_XX_pose.json     {"vec": [16 floats], "seven_points_px": [14 floats]}
@@ -23,6 +24,18 @@ the object's silhouette and 0.0 everywhere else, thresholded at 0.5 and
 written as an 8-bit PNG. This mask is what the training script uses to
 stop the model from spending capacity modelling the background (see
 train_neural_texture_geometry.py's masked losses).
+With EEVEE (which has no Object Index pass) the mask is derived from the depth
+pass instead: foreground = depth strictly in front of camera_distance +
+FG_DEPTH_MARGIN * radius. Mask and depth then agree pixel for pixel, which
+convert_gpu_cache's validator (depth/mask mismatch, foreground fraction) needs.
+
+ROW ORDER: EXR scanlines are stored top-to-bottom and OpenEXR returns them in
+file order, so the arrays already have their origin at the top-left, like the
+PNGs and like the projection in compute_seven_points(). Earlier versions
+flipped every pass vertically (a bottom-left-origin assumption), leaving rgb /
+normal / depth / mask upside down relative to the camera pose, which broke the
+cross-view reprojection check for every asset. detect_row_flip() now verifies
+the order against the real camera on the first view of each asset.
 
 This produces exactly the directory layout expected by
 MultiViewAssetDataset in train_neural_texture_geometry.py. The train/val
@@ -115,6 +128,21 @@ import bpy
 import bmesh
 from mathutils import Vector, Matrix
 
+# Depth written for every background pixel. The training code treats anything
+# >= 1e5 as "no surface". The raw depth pass does NOT provide this by itself:
+# Cycles writes ~1e10 but EEVEE fills the background with the far clip plane
+# (~1000), which looks like a perfectly valid depth. exr_to_npy_file() therefore
+# rewrites every non-foreground pixel to this value.
+BG_DEPTH_VALUE = 1e10
+
+# Foreground depth limit = camera_distance + FG_DEPTH_MARGIN * radius. Every
+# vertex lies within `radius` of the origin, so nothing of the asset can be
+# deeper than camera_distance + radius; the extra 25% only absorbs rounding.
+# The limit is deliberately tight against the far clip plane: an anti-aliased
+# edge pixel mixes object depth with ~1000 of background depth, ends up far above
+# it, and is dropped instead of becoming a "flying pixel" with a wrong depth.
+FG_DEPTH_MARGIN = 1.25
+
 
 # ---------------------------------------------------------------------------
 # CLI (Blender passes its own args before "--", so we split manually)
@@ -166,6 +194,10 @@ def parse_args():
     parser.add_argument("--eevee_raytracing", action="store_true",
                          help="EEVEE only: enable screen-space raytracing for softer "
                               "ambient occlusion / bounce light closer to Cycles (slower).")
+    parser.add_argument("--row_order", choices=["auto", "top_down", "bottom_up"], default="auto",
+                         help="Row order of the EXR passes as OpenEXR returns them. 'auto' (default) "
+                              "checks it against the real camera on the first view of every asset "
+                              "(see detect_row_flip); the other two force it.")
     return parser.parse_args(argv)
 
 
@@ -864,8 +896,23 @@ def _find_channel(names, *suffixes):
     return None
 
 
-def exr_to_npy_file(exr_path: Path, npy_path: Path):
-    """Depth: single-channel."""
+def _orient(arr, flip_rows: bool):
+    """EXR rows come back top-down (origin top-left, like a PNG) -- see the ROW
+    ORDER note in the module docstring -- so by default this returns `arr`
+    untouched. Only flips (axis 0, works for (H, W) and (H, W, C)) when
+    detect_row_flip() / --row_order says this Blender build writes bottom-up."""
+    return arr[::-1] if flip_rows else arr
+
+
+def exr_to_npy_file(exr_path: Path, npy_path: Path, fg_depth_max: float, flip_rows: bool = False):
+    """Depth: single-channel -> float32 (H, W), origin top-left, background = 1e10.
+
+    Only pixels with 0 < depth < fg_depth_max (= camera distance + margin *
+    radius, the farthest the asset can possibly be) count as foreground; every
+    other pixel (EEVEE's far-clip fill of ~1000, Cycles' 1e10, inf, nan, and
+    anti-aliased edge pixels whose depth is a blend with the background) is set
+    to BG_DEPTH_VALUE. This is what makes the mask, the foreground fraction and
+    the cross-view reprojection check meaningful downstream."""
     channels, w, h = _read_exr_channels(exr_path)
     names = list(channels.keys())
     sample = channels[names[0]]
@@ -874,20 +921,25 @@ def exr_to_npy_file(exr_path: Path, npy_path: Path):
     else:
         name = _find_channel(names, "V", "Z", "R", "X") or names[0]
         depth = channels[name]
-    depth = depth[::-1, :]  # flip to origin top-left
+    depth = _orient(np.asarray(depth, dtype=np.float32), flip_rows)
+    with np.errstate(invalid="ignore"):
+        fg = np.isfinite(depth) & (depth > 0.0) & (depth < fg_depth_max)
+    depth = np.where(fg, depth, np.float32(BG_DEPTH_VALUE)).astype(np.float32)
     np.save(str(npy_path), depth)
     return depth
 
 
 def depth_to_mask_png_file(depth, png_path: Path):
-    """EEVEE path: foreground = any pixel with a real (finite, < 1e8) depth;
-    the Z pass holds ~1e10 (or inf) over the background."""
+    """EEVEE path: foreground = any pixel with a real depth. `depth` is the
+    array returned by exr_to_npy_file(), where every background pixel has
+    already been set to BG_DEPTH_VALUE (1e10), so this is exactly its
+    foreground (the raw EEVEE pass can't be used: its background is ~1000)."""
     from PIL import Image
     fg = np.isfinite(depth) & (depth < 1e8)
     Image.fromarray(fg.astype("uint8") * 255, mode="L").save(png_path)
 
 
-def exr_to_mask_png_file(exr_path: Path, png_path: Path):
+def exr_to_mask_png_file(exr_path: Path, png_path: Path, depth=None, flip_rows: bool = False):
     """
     Foreground mask: single-channel IndexOB pass -> thresholded (>0.5, since
     pass_index=1 on every asset object gives an exact 0.0/1.0 split with no
@@ -902,12 +954,18 @@ def exr_to_mask_png_file(exr_path: Path, png_path: Path):
     else:
         name = _find_channel(names, "V", "X", "R") or names[0]
         arr = channels[name]
-    arr = arr[::-1, :]  # flip to origin top-left
-    mask_u8 = ((arr > 0.5).astype("uint8")) * 255
+    arr = _orient(arr, flip_rows)
+    fg = arr > 0.5
+    if depth is not None:
+        # Cycles path: keep mask and depth identical. Where the index pass says
+        # "object" but the (cleaned) depth says background (anti-aliased edges),
+        # trust the depth -- the validator flags mask pixels without a depth.
+        fg &= depth < 1e8
+    mask_u8 = fg.astype("uint8") * 255
     Image.fromarray(mask_u8, mode="L").save(png_path)
 
 
-def exr_to_png_file(exr_path: Path, png_path: Path, remap_from=None):
+def exr_to_png_file(exr_path: Path, png_path: Path, remap_from=None, flip_rows: bool = False):
     """
     RGB / Normal: assembles the first 3 channels (by common naming
     convention -- R/G/B or X/Y/Z), optionally remaps them from an
@@ -927,7 +985,7 @@ def exr_to_png_file(exr_path: Path, png_path: Path, remap_from=None):
         c1 = _find_channel(names, "G", "Y") or names[1 % len(names)]
         c2 = _find_channel(names, "B", "Z") or names[2 % len(names)]
         arr = np.stack([channels[c0], channels[c1], channels[c2]], axis=-1)
-    arr = arr[::-1, :, :]  # flip to origin top-left
+    arr = _orient(arr, flip_rows)
     if remap_from is not None:
         lo, hi = remap_from
         arr = (arr - lo) / (hi - lo)
@@ -939,6 +997,84 @@ def exr_to_png_file(exr_path: Path, png_path: Path, remap_from=None):
 # ---------------------------------------------------------------------------
 # Main render loop
 # ---------------------------------------------------------------------------
+
+def sample_world_vertices(objects, n: int = 600, seed: int = 0):
+    """Up to `n` evaluated (post-modifier) world-space vertex positions, as an
+    (N, 3) float64 array. Used by detect_row_flip() as ground-truth points."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    chunks = []
+    for obj in objects:
+        eval_obj = obj.evaluated_get(depsgraph)
+        try:
+            mesh = eval_obj.to_mesh()
+        except RuntimeError:
+            mesh = None
+        if mesh is None:
+            continue
+        if len(mesh.vertices):
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+            mesh.vertices.foreach_get("co", co)
+            m = np.array(eval_obj.matrix_world, dtype=np.float64)
+            chunks.append(co.reshape(-1, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3])
+        eval_obj.to_mesh_clear()
+    if not chunks:
+        return np.zeros((0, 3))
+    pts = np.concatenate(chunks)
+    if len(pts) > n:
+        pts = pts[np.random.default_rng(seed).choice(len(pts), n, replace=False)]
+    return pts
+
+
+def detect_row_flip(depth_exr: Path, cam_obj, scene, verts_world) -> bool:
+    """True if the rows of the depth EXR, as OpenEXR returns them, are
+    bottom-up; False if they are top-down (the expected case, see the ROW ORDER
+    note in the module docstring).
+
+    Projects real mesh vertices through the real camera with Blender's own
+    world_to_camera_view (x right, y UP, z = depth along the view axis) and
+    checks which row order reproduces the depth image at the pixels they land
+    on. A vertex that is visible matches the depth image only under the correct
+    order; occluded ones match under neither. Falls back to False (top-down)
+    whenever the evidence is not clear, and never raises."""
+    try:
+        from bpy_extras.object_utils import world_to_camera_view
+        channels, w, h = _read_exr_channels(depth_exr)
+        names = list(channels.keys())
+        sample = channels[names[0]]
+        if sample.ndim == 3:
+            dep = sample[..., 0]
+        else:
+            dep = channels[_find_channel(names, "V", "Z", "R", "X") or names[0]]
+        dep = np.asarray(dep, dtype=np.float64)
+        cols, rows, zs = [], [], []
+        for p in verts_world:
+            co = world_to_camera_view(scene, cam_obj, Vector((float(p[0]), float(p[1]), float(p[2]))))
+            if co.z > 0.0 and 0.0 <= co.x < 1.0 and 0.0 <= co.y < 1.0:
+                cols.append(min(int(co.x * w), w - 1))
+                rows.append(min(int((1.0 - co.y) * h), h - 1))   # top-down row of this vertex
+                zs.append(co.z)
+        if len(zs) < 30:
+            print(f"[blender_render_asset] row-order check: only {len(zs)} usable vertices, "
+                  f"assuming top-down rows")
+            return False
+        cols, rows, zs = np.array(cols), np.array(rows), np.array(zs)
+        tol = 0.05   # a pixel spans ~0.01 world units at this camera distance; slopes add a bit
+        s_top = float(np.mean(np.abs(dep[rows, cols] - zs) < tol))
+        s_bot = float(np.mean(np.abs(dep[h - 1 - rows, cols] - zs) < tol))
+        flip = s_bot > 2.0 * s_top + 0.1
+        print(f"[blender_render_asset] row-order check: depth matches {s_top:.2f} (top-down) vs "
+              f"{s_bot:.2f} (bottom-up) over {len(zs)} vertices -> "
+              f"{'FLIPPING rows' if flip else 'rows are top-down, no flip'}")
+        if max(s_top, s_bot) < 0.1:
+            print("[blender_render_asset] WARNING: row-order check found almost no matching "
+                  "vertices in either order; keeping top-down. If convert_gpu_cache still "
+                  "reports high reprojection error, re-render this asset with --row_order bottom_up.")
+        return flip
+    except Exception as exc:
+        print(f"[blender_render_asset] WARNING: row-order check failed ({type(exc).__name__}: {exc}); "
+              f"assuming top-down rows")
+        return False
+
 
 def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str = None):
     """Renders exactly one asset (imported from `mesh_path` or `blend_file`)
@@ -986,6 +1122,12 @@ def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str
     gizmo_length = radius * 0.6
     camera_distance = radius * args.camera_distance_factor
     fitted_fov = fit_camera_to_radius(cam_obj, radius, camera_distance)
+    # Nothing of the asset can be deeper than this along the view axis; everything
+    # beyond it in the depth pass is background (see exr_to_npy_file).
+    fg_depth_max = camera_distance + FG_DEPTH_MARGIN * radius
+    # None = decide on the first view with detect_row_flip (--row_order auto).
+    flip_rows = {"auto": None, "top_down": False, "bottom_up": True}[args.row_order]
+    check_verts = sample_world_vertices(objects) if flip_rows is None else None
     print(f"[blender_render_asset] camera FOV fitted to {math.degrees(fitted_fov):.1f} deg "
           f"(radius={radius:.4f}, camera_distance={camera_distance:.4f}) so the object "
           f"stays fully in frame across all views.")
@@ -1036,30 +1178,45 @@ def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str
         # Each pass currently lands as an intermediate .exr (see
         # setup_render_settings()'s note on why format is left at the
         # default) -- find each one and convert to the final expected file.
+        # All four are located first so the row order can be settled (once per
+        # asset, from the depth pass) before ANY pass of this view is converted.
         rgb_exr = _finalize_output_file(out_dir, f"{stem}_rgb_", out_dir / f"{stem}_rgb_tmp.exr")
-        if rgb_exr is not None:
-            exr_to_png_file(rgb_exr, out_dir / f"{stem}_rgb.png")
-            rgb_exr.unlink(missing_ok=True)
-
         normal_exr = _finalize_output_file(out_dir, f"{stem}_normal_",
                                             out_dir / f"{stem}_normal_tmp.exr")
-        if normal_exr is not None:
-            exr_to_png_file(normal_exr, out_dir / f"{stem}_normal.png", remap_from=(-1.0, 1.0))
-            normal_exr.unlink(missing_ok=True)
-
         depth_exr = _finalize_output_file(out_dir, f"{stem}_depth_",
                                            out_dir / f"{stem}_depth_tmp.exr")
-        if depth_exr is not None:
-            depth_arr = exr_to_npy_file(depth_exr, out_dir / f"{stem}_depth.npy")
-            if mask_out is None:
-                depth_to_mask_png_file(depth_arr, out_dir / f"{stem}_mask.png")
-            depth_exr.unlink(missing_ok=True)
-
         mask_exr = (_finalize_output_file(out_dir, f"{stem}_mask_",
                                            out_dir / f"{stem}_mask_tmp.exr")
                     if mask_out is not None else None)
+
+        if flip_rows is None:
+            flip_rows = (detect_row_flip(depth_exr, cam_obj, scene, check_verts)
+                         if depth_exr is not None else False)
+
+        if rgb_exr is not None:
+            exr_to_png_file(rgb_exr, out_dir / f"{stem}_rgb.png", flip_rows=flip_rows)
+            rgb_exr.unlink(missing_ok=True)
+
+        if normal_exr is not None:
+            exr_to_png_file(normal_exr, out_dir / f"{stem}_normal.png",
+                            remap_from=(-1.0, 1.0), flip_rows=flip_rows)
+            normal_exr.unlink(missing_ok=True)
+
+        depth_arr = None
+        if depth_exr is not None:
+            depth_arr = exr_to_npy_file(depth_exr, out_dir / f"{stem}_depth.npy",
+                                        fg_depth_max, flip_rows=flip_rows)
+            if mask_out is None:
+                depth_to_mask_png_file(depth_arr, out_dir / f"{stem}_mask.png")
+            depth_exr.unlink(missing_ok=True)
+            if i == 0:
+                print(f"[blender_render_asset] {stem}: foreground fraction "
+                      f"{float((depth_arr < 1e8).mean()):.3f}, foreground depth limit "
+                      f"{fg_depth_max:.3f}, flip_rows={flip_rows}")
+
         if mask_exr is not None:
-            exr_to_mask_png_file(mask_exr, out_dir / f"{stem}_mask.png")
+            exr_to_mask_png_file(mask_exr, out_dir / f"{stem}_mask.png",
+                                 depth=depth_arr, flip_rows=flip_rows)
             mask_exr.unlink(missing_ok=True)
 
         seven_points = compute_seven_points(cam_obj, scene, center, gizmo_length)

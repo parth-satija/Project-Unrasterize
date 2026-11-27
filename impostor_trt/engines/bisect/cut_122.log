@@ -1,0 +1,142 @@
+&&&& RUNNING TensorRT.trtexec [TensorRT v101601] [b11] # D:\TensorRT-10.16.1.11.Windows.amd64.cuda-12.9\TensorRT-10.16.1.11\bin\trtexec.exe --onnx=D:\project\impostor_trt\engines\bisect\cut_122.onnx --skipInference --saveEngine=D:\project\impostor_trt\engines\bisect\probe.engine --stronglyTyped
+[11/24/2026-11:42:15] [I] === Model Options ===
+[11/24/2026-11:42:15] [I] Format: ONNX
+[11/24/2026-11:42:15] [I] Model: D:\project\impostor_trt\engines\bisect\cut_122.onnx
+[11/24/2026-11:42:15] [I] Output:
+[11/24/2026-11:42:15] [I] === Build Options ===
+[11/24/2026-11:42:15] [I] Memory Pools: workspace: default, dlaSRAM: default, dlaLocalDRAM: default, dlaGlobalDRAM: default, tacticSharedMem: default
+[11/24/2026-11:42:15] [I] avgTiming: 8
+[11/24/2026-11:42:15] [I] Precision: Strongly Typed
+[11/24/2026-11:42:15] [I] LayerPrecisions: 
+[11/24/2026-11:42:15] [I] Layer Device Types: 
+[11/24/2026-11:42:15] [I] Decomposable Attentions: 
+[11/24/2026-11:42:15] [I] Calibration: 
+[11/24/2026-11:42:15] [I] Refit: Disabled
+[11/24/2026-11:42:15] [I] Strip weights: Disabled
+[11/24/2026-11:42:15] [I] Version Compatible: Disabled
+[11/24/2026-11:42:15] [I] ONNX Plugin InstanceNorm: Disabled
+[11/24/2026-11:42:15] [I] ONNX kENABLE_UINT8_AND_ASYMMETRIC_QUANTIZATION_DLA flag: Disabled
+[11/24/2026-11:42:15] [I] ONNX kREPORT_CAPABILITY_DLA flag: Disabled
+[11/24/2026-11:42:15] [I] ONNX kADJUST_FOR_DLA flag: Disabled
+[11/24/2026-11:42:15] [I] ONNX kENABLE_PLUGIN_OVERRIDE flag: Disabled
+[11/24/2026-11:42:15] [I] TensorRT runtime: full
+[11/24/2026-11:42:15] [I] Lean DLL Path: 
+[11/24/2026-11:42:15] [I] Tempfile Controls: { in_memory: allow, temporary: allow }
+[11/24/2026-11:42:15] [I] Exclude Lean Runtime: Disabled
+[11/24/2026-11:42:15] [I] Sparsity: Disabled
+[11/24/2026-11:42:15] [I] Safe mode: Disabled
+[11/24/2026-11:42:15] [I] Build DLA standalone loadable: Disabled
+[11/24/2026-11:42:15] [I] Allow GPU fallback for DLA: Disabled
+[11/24/2026-11:42:15] [I] DirectIO mode: Disabled
+[11/24/2026-11:42:15] [I] Restricted mode: Disabled
+[11/24/2026-11:42:15] [I] Skip inference: Enabled
+[11/24/2026-11:42:15] [I] Save engine: D:\project\impostor_trt\engines\bisect\probe.engine
+[11/24/2026-11:42:15] [I] Load engine: 
+[11/24/2026-11:42:15] [I] Profiling verbosity: 0
+[11/24/2026-11:42:15] [I] Tactic sources: Using default tactic sources
+[11/24/2026-11:42:15] [I] timingCacheMode: local
+[11/24/2026-11:42:15] [I] timingCacheFile: 
+[11/24/2026-11:42:15] [I] Enable Compilation Cache: Enabled
+[11/24/2026-11:42:15] [I] Enable Monitor Memory: Disabled
+[11/24/2026-11:42:15] [I] CPU Only Mode: Disabled
+[11/24/2026-11:42:15] [I] errorOnTimingCacheMiss: Disabled
+[11/24/2026-11:42:15] [I] Preview Features: Use default preview flags.
+[11/24/2026-11:42:15] [I] MaxAuxStreams: -1
+[11/24/2026-11:42:15] [I] BuilderOptimizationLevel: -1
+[11/24/2026-11:42:15] [I] MaxTactics: -1
+[11/24/2026-11:42:15] [I] Calibration Profile Index: 0
+[11/24/2026-11:42:15] [I] Weight Streaming: Disabled
+[11/24/2026-11:42:15] [I] Runtime Platform: Same As Build
+[11/24/2026-11:42:15] [I] Debug Tensors: 
+[11/24/2026-11:42:15] [I] Distributive Independence: Disabled
+[11/24/2026-11:42:15] [I] Mark Unfused Tensors As Debug Tensors: Disabled
+[11/24/2026-11:42:15] [I] Input(s)s format: fp32:CHW
+[11/24/2026-11:42:15] [I] Output(s)s format: fp32:CHW
+[11/24/2026-11:42:15] [I] Input build shapes: model
+[11/24/2026-11:42:15] [I] Input calibration shapes: model
+[11/24/2026-11:42:15] [I] === System Options ===
+[11/24/2026-11:42:15] [I] Device: 0
+[11/24/2026-11:42:15] [I] DLACore: 
+[11/24/2026-11:42:15] [I] Loaded static plugins:
+[11/24/2026-11:42:15] [I] setPluginsToSerialize:
+[11/24/2026-11:42:15] [I] dynamicPlugins:
+[11/24/2026-11:42:15] [I] ignoreParsedPluginLibs: 0
+[11/24/2026-11:42:15] [I] 
+[11/24/2026-11:42:15] [I] === Inference Options ===
+[11/24/2026-11:42:15] [I] Batch: Explicit
+[11/24/2026-11:42:15] [I] Input inference shapes: model
+[11/24/2026-11:42:15] [I] Iterations: 10
+[11/24/2026-11:42:15] [I] Duration: 3s (+ 200ms warm up)
+[11/24/2026-11:42:15] [I] Sleep time: 0ms
+[11/24/2026-11:42:15] [I] Idle time: 0ms
+[11/24/2026-11:42:15] [I] Inference Streams: 1
+[11/24/2026-11:42:15] [I] ExposeDMA: Disabled
+[11/24/2026-11:42:15] [I] Data transfers: Enabled
+[11/24/2026-11:42:15] [I] Spin-wait: Disabled
+[11/24/2026-11:42:15] [I] Multithreading: Disabled
+[11/24/2026-11:42:15] [I] CUDA Graph: Disabled
+[11/24/2026-11:42:15] [I] Separate profiling: Disabled
+[11/24/2026-11:42:15] [I] Time Deserialize: Disabled
+[11/24/2026-11:42:15] [I] Time Refit: Disabled
+[11/24/2026-11:42:15] [I] NVTX verbosity: 0
+[11/24/2026-11:42:15] [I] Persistent Cache Ratio: 0
+[11/24/2026-11:42:15] [I] Optimization Profile Index: 0
+[11/24/2026-11:42:15] [I] Weight Streaming Budget: 100.000000%
+[11/24/2026-11:42:15] [I] Inputs:
+[11/24/2026-11:42:15] [I] Debug Tensor Save Destinations:
+[11/24/2026-11:42:15] [I] Dump All Debug Tensor in Formats: 
+[11/24/2026-11:42:15] [I] === Reporting Options ===
+[11/24/2026-11:42:15] [I] Verbose: Disabled
+[11/24/2026-11:42:15] [I] Averages: 10 inferences
+[11/24/2026-11:42:15] [I] Percentiles: 90,95,99
+[11/24/2026-11:42:15] [I] Dump refittable layers:Disabled
+[11/24/2026-11:42:15] [I] Dump output: Disabled
+[11/24/2026-11:42:15] [I] Profile: Disabled
+[11/24/2026-11:42:15] [I] Export timing to JSON file: 
+[11/24/2026-11:42:15] [I] Export output to JSON file: 
+[11/24/2026-11:42:15] [I] Export profile to JSON file: 
+[11/24/2026-11:42:15] [I] 
+[11/24/2026-11:42:15] [I] === Device Information ===
+[11/24/2026-11:42:15] [I] Available Devices: 
+[11/24/2026-11:42:15] [I]   Device 0: "NVIDIA GeForce RTX 5070 Laptop GPU" UUID: GPU-c806959a-f46e-0179-bdf8-06de1ea024ff
+[11/24/2026-11:42:15] [I] Selected Device: NVIDIA GeForce RTX 5070 Laptop GPU
+[11/24/2026-11:42:15] [I] Selected Device ID: 0
+[11/24/2026-11:42:15] [I] Selected Device UUID: GPU-c806959a-f46e-0179-bdf8-06de1ea024ff
+[11/24/2026-11:42:15] [I] Compute Capability: 12.0
+[11/24/2026-11:42:15] [I] SMs: 36
+[11/24/2026-11:42:15] [I] Device Global Memory: 8150 MiB
+[11/24/2026-11:42:15] [I] Shared Memory per SM: 100 KiB
+[11/24/2026-11:42:15] [I] Memory Bus Width: 128 bits (ECC disabled)
+[11/24/2026-11:42:15] [I] Application Compute Clock Rate: 2.025 GHz
+[11/24/2026-11:42:15] [I] Application Memory Clock Rate: 12.001 GHz
+[11/24/2026-11:42:15] [I] 
+[11/24/2026-11:42:15] [I] Note: The application clock rates do not reflect the actual clock rates that the GPU is currently running at.
+[11/24/2026-11:42:15] [I] 
+[11/24/2026-11:42:15] [I] TensorRT version: 10.16.1
+[11/24/2026-11:42:15] [I] Loading standard plugins
+[11/24/2026-11:42:15] [I] [TRT] [MemUsageChange] Init CUDA: CPU +3, GPU +0, now: CPU 16919, GPU 1137 (MiB)
+[11/24/2026-11:42:16] [I] Start parsing network model.
+[11/24/2026-11:42:16] [I] [TRT] ----------------------------------------------------------------
+[11/24/2026-11:42:16] [I] [TRT] Input filename:   D:\project\impostor_trt\engines\bisect\cut_122.onnx
+[11/24/2026-11:42:16] [I] [TRT] ONNX IR version:  0.0.8
+[11/24/2026-11:42:16] [I] [TRT] Opset version:    17
+[11/24/2026-11:42:16] [I] [TRT] Producer name:    onnx.utils.extract_model
+[11/24/2026-11:42:16] [I] [TRT] Producer version: 
+[11/24/2026-11:42:16] [I] [TRT] Domain:           
+[11/24/2026-11:42:16] [I] [TRT] Model version:    0
+[11/24/2026-11:42:16] [I] [TRT] Doc string:       
+[11/24/2026-11:42:16] [I] [TRT] ----------------------------------------------------------------
+[11/24/2026-11:42:16] [I] Finished parsing network model. Parse time: 0.0061395
+[11/24/2026-11:42:16] [I] [TRT] [MemUsageChange] Init builder kernel library: CPU +786, GPU +4, now: CPU 18088, GPU 1141 (MiB)
+[11/24/2026-11:42:19] [I] [TRT] Local timing cache in use. Profiling results in this builder pass will not be stored.
+[11/24/2026-11:42:19] [I] [TRT] Compiler backend is used during engine build.
+[11/24/2026-11:42:24] [I] Created engine with size: 0 MiB
+[11/24/2026-11:42:24] [I] Engine built in 8.43157 sec.
+[11/24/2026-11:42:16] [W] [TRT] Unused Input: wrgb
+[11/24/2026-11:42:16] [W] [TRT] Unused Input: wnrm
+[11/24/2026-11:42:19] [W] [TRT] [RemoveDeadLayers] Input Tensor wrgb is unused or used only at compile-time, but is not being removed.
+[11/24/2026-11:42:19] [W] [TRT] [RemoveDeadLayers] Input Tensor wnrm is unused or used only at compile-time, but is not being removed.
+Internal Error: MyelinCheckException: C:\nvidia\gpgpu\MachineLearning\myelin\src\compiler\kernel_gen\cuda_codegen\nvrtc_compile.cpp:1122: CHECK(success) failed. NVRTC Compilation failure
+[11/24/2026-11:42:24] [E] Error[9]: Error Code: 9: Skipping tactic 0x0000000000000000 due to exception [myelin_graph.h:1250: attachExceptionMsgToGraph] MyelinCheckException: C:\nvidia\gpgpu\MachineLearning\myelin\src\compiler\kernel_gen\cuda_codegen\nvrtc_compile.cpp:1122: CHECK(success) failed. NVRTC Compilation failure In nvinfer1::builder::MyelinGraphTranslatorBase::compileGraph at C:\_src\optimizer\myelin\codeGenerator.cpp:1783
+[11/24/2026-11:42:24] [E] Error[10]: IBuilder::buildSerializedNetworkToStream: Error Code 10: Internal Error (Could not find any implementation for node {ForeignNode[/net/Unsqueeze_2.../net/u0/c/Conv]}. In nvinfer1::builder::cgraph::LeafCNode::computeCosts at C:\_src\optimizer\common\tactic\optimizer.cpp:4265)
+[11/24/2026-11:42:24] [E] Assertion failure: false && "Attempting to access an empty engine!"
