@@ -104,11 +104,16 @@ pub fn check(pipe: &mut Pipeline, a: &mut HostAsset, dir: &Path) -> Result<()> {
     let (mut a1, mut a2): (Vec<_>, Vec<_>) = (mine.idx[..k].to_vec(), sel.idx[..k].to_vec());
     a1.sort();
     a2.sort();
-    println!("[check] view selection: rust {:?} vs python {:?} -> {}", &mine.idx[..k], &sel.idx[..k], if a1 == a2 { "same views" } else { "DIFFERENT (check hull / poses)" });
+    if !pipe.is_signature() {
+        println!("[check] view selection: rust {:?} vs python {:?} -> {}", &mine.idx[..k], &sel.idx[..k], if a1 == a2 { "same views" } else { "DIFFERENT (check hull / poses)" });
+    }
     fp.sel = sel; // isolate the warp + network from the selector
     pipe.run_once(&fp)?;
 
     let up = |v: Vec<u16>| -> Vec<f32> { v.into_iter().map(|h| f16::from_bits(h).to_f32()).collect() };
+    if pipe.is_signature() {
+        println!("[check] signature model: no warp. Comparing the network outputs for the baked signature of {} and the GPU-built viewpoint vector", a.name);
+    } else {
     let (shape, rf) = read_npy(&dir.join("feats.npy"))?;
     let feats = up(pipe.dl_feats()?);
     if rf.len() != feats.len() {
@@ -135,6 +140,7 @@ pub fn check(pipe: &mut Pipeline, a: &mut HostAsset, dir: &Path) -> Result<()> {
     let glob = up(pipe.dl_glob()?);
     let gm = glob.iter().zip(&rg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("[check] global channels max|d| = {gm:.4}");
+    }
 
     let (_, comp_ref) = read_npy(&dir.join("comp.npy"))?;
     let rgb = up(pipe.dl_rgb()?);

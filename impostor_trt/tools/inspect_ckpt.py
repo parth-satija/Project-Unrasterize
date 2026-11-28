@@ -67,19 +67,21 @@ def main():
         return 0
     if not isinstance(ck, dict) or "ema" not in ck or "model" not in ck:
         keys = list(ck.keys())[:8] if isinstance(ck, dict) else type(ck).__name__
-        emit({"ok": False, "error": f"not a neural impostor / texture-geometry checkpoint (expected keys 'model' and 'ema', found {keys})"})
+        emit({"ok": False, "error": f"not a neural impostor / texture-geometry / signature checkpoint (expected keys 'model' and 'ema', found {keys})"})
         return 0
     sd = ck["ema"]
     arch = archs.detect_arch(sd)
     if arch is None:
-        emit({"ok": False, "error": "weights match neither ImpostorNet (in0.c.weight / h_view.weight) nor TextureGeometryNet "
-                                    "(encoder.in0.c.weight / texture.h_view.weight / geometry.h_view.weight)"})
+        emit({"ok": False, "error": "weights match none of ImpostorNet (in0.c.weight / h_view.weight), TextureGeometryNet "
+                                    "(encoder.in0.c.weight / texture.h_view.weight / geometry.h_view.weight) or the signature Compositor "
+                                    "(encoder.to_signature.weight / texture_decoder.fc.weight / geometry_engine.fc.weight / upscaler.to_rgbd.weight)"})
         return 0
     sh = archs.shapes_of(arch, sd)
 
     cfg = ck.get("args", {}) or {}
-    res = int(cfg.get("resolution", 256))
-    multires = bool(cfg.get("multires", False))
+    # the signature model's output resolution is a property of its layers (decoder doublings x upscaler stages), not of the stored args
+    res = int(sh["resolution"]) if arch == "signature" else int(cfg.get("resolution", 256))
+    multires = bool(cfg.get("multires", False)) and arch != "signature"
     res_set = parse_res_set(cfg.get("res_set")) if multires else []
     best = ck.get("best")
     n_params = sum(int(v.numel()) for v in sd.values() if hasattr(v, "numel"))
@@ -90,6 +92,7 @@ def main():
         "has_depth": archs.default_depth(arch),
         "signature_dim": int(sh.get("signature_dim", 0)),
         "cond_dim": int(sh.get("cond_dim", 0)),
+        "low_res": int(sh.get("low_res", 0)),
         "model_type": "multires" if multires else "standard",
         "multires": multires,
         "res_set": res_set,

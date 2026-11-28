@@ -13,6 +13,12 @@ use cudarc::driver::{result, CudaFunction, CudaModule, CudaSlice, CudaStream, La
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Scene mode draws each object as a billboard whose virtual camera distance, size and depth are derived from the warp-based models'
+/// conventions; the signature model always renders as if the camera were 2.5 R away and takes its signature per object as an engine
+/// input, which needs its own resident-signature bookkeeping and a validated sprite camera. Not done yet, so refuse instead of drawing
+/// wrongly scaled sprites.
+pub const SIG_SCENE_MSG: &str = "scene mode is not available for asset-signature models yet (use the orbit viewer)";
+
 // scene parameter block layout, mirrored in kernels.cu (SP_*)
 pub const SP_CAM_POS: usize = 0;
 pub const SP_CAM_ROT: usize = 3;
@@ -152,6 +158,9 @@ impl Pipeline {
 
     /// Uploads an asset into its own VRAM buffers (alongside the one in the orbit viewer) for scene mode.
     pub fn add_resident(&mut self, a: &HostAsset) -> Result<()> {
+        if self.sig_mode {
+            bail!(SIG_SCENE_MSG);
+        }
         if a.res != self.src_res {
             bail!("asset resolution {} != source resolution {} of the engine", a.res, self.src_res);
         }
@@ -192,6 +201,9 @@ impl Pipeline {
 
     /// Renders one first-person scene frame into output slot `slot` (read it back with `wait_n`).
     pub fn render_scene(&mut self, f: &SceneFrame, slot: usize) -> Result<()> {
+        if self.sig_mode {
+            bail!(SIG_SCENE_MSG);
+        }
         let npix = (f.w as usize) * (f.h as usize);
         if npix == 0 || npix > MAX_SCENE_PX {
             bail!("scene image {}x{} is outside 1..={} pixels", f.w, f.h, MAX_SCENE_PX);

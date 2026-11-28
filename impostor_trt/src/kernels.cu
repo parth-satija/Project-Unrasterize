@@ -98,6 +98,33 @@ __global__ void k_d0_to_half(const float* d0, u16* out, int n) {
     if (i < n) out[i] = f2h(d0[i]);
 }
 
+// Signature model (no warp): the 16-d target viewpoint the network is conditioned on, built from the frame parameters.
+// Same layout as train_neural_texture_geometry_signature.view_vector(pos, rot):
+//   [0..3) d = pos / max(|pos|, 1e-6)                         (only the direction: the dolly distance is invisible to this model)
+//   [3..6) camera x axis = column 0 of rot, [6..9) y axis = column 1, [9..12) z axis = column 2     (rot row-major: R[r*3 + c])
+//   [12] sin(elevation) = d.z   [13] cos(elevation) = sqrt(1 - d.z^2)   [14] sin(azimuth)   [15] cos(azimuth), azimuth = atan2(d.y, d.x)
+// One thread per output element (each recomputes the few scalars it needs); launched with 16 threads.
+__global__ void k_view_vec(const float* P, u16* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 16) return;
+    const float* pt = P + P_TPOS;
+    const float* R = P + P_TROT;
+    float inv = 1.0f / fmaxf(sqrtf(pt[0] * pt[0] + pt[1] * pt[1] + pt[2] * pt[2]), 1e-6f);
+    float d0 = pt[0] * inv, d1 = pt[1] * inv, d2 = pt[2] * inv;
+    float v;
+    if (i < 3) {
+        v = (i == 0) ? d0 : ((i == 1) ? d1 : d2);
+    } else if (i < 12) {
+        int axis = (i - 3) / 3, row = (i - 3) % 3;
+        v = R[row * 3 + axis];
+    } else {
+        float el_s = clampf(d2, -1.0f, 1.0f);
+        float az = atan2f(d1, d0);
+        v = (i == 12) ? el_s : ((i == 13) ? sqrtf(fmaxf(1.0f - el_s * el_s, 0.0f)) : ((i == 14) ? sinf(az) : cosf(az)));
+    }
+    out[i] = f2h(v);
+}
+
 // one thread per SOURCE pixel (grid Ws*Ws x K); the z-buffer lives in the TARGET grid (K x Wt*Wt)
 __global__ void k_splat(const u16* depth16, const float* vpos, const float* vrot, const float* P, u32* zbuf, int K,
                         int Ws, int Wt, float f_s) {

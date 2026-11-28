@@ -6,10 +6,15 @@ dump_reference.py.
   impostor : train_neural_impostor.ImpostorNet                       (U-Net, one decoder)
   texgeo   : train_neural_texture_geometry.TextureGeometryNet        (encoder -> asset signature -> texture decoder +
                                                                       geometry decoder, FiLM-conditioned on signature + view)
+  signature: train_neural_texture_geometry_signature.Compositor       (MODEL 3: only the DECODE half is exported. The encoder
+                                                                      runs once per asset in PyTorch (`--mode bake`); the engine
+                                                                      maps (signature [1,D], view [1,16]) -> G-buffer)
 
-Both consume the SAME warp tensors (feats, glob, vv, wrgb, wnrm), which the runner's CUDA kernels produce, and both return
-the same G-buffer: rgb, nrm (unit world normal), alpha_logit, depth (R units). So the runner, the engine I/O contract and
-the viewer are shared; only the network behind the ONNX file differs.
+impostor and texgeo consume the SAME warp tensors (feats, glob, vv, wrgb, wnrm), which the runner's CUDA kernels produce.
+signature has NO warp: its engine inputs are `signature` and `view` (the runner computes the 16-d viewpoint vector on the GPU,
+k_view_vec in kernels.cu, and uploads the asset's baked signature when an asset is loaded).
+All three return the same G-buffer: rgb, nrm (unit world normal), alpha_logit, depth (R units). So the compose stage, the CUDA
+graph and the viewer are shared; only the network behind the ONNX file (and what feeds it) differs.
 
 detect_arch() / shapes_of() only look at the state-dict (no training code imported), so the GUI can inspect a checkpoint
 quickly. The export helpers import the training modules lazily.
@@ -21,13 +26,17 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]            # D:\project
-ARCHS = ("impostor", "texgeo")
-ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry"}
+ARCHS = ("impostor", "texgeo", "signature")
+ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature"}
+VIEW_DIM = 16                                            # viewpoint vector of the signature model (train_..._signature.VIEW_DIM)
 
 
 # ---- recognising a checkpoint (state-dict only) ---------------------------------------------------------------------
 def detect_arch(sd):
     keys = set(sd.keys())
+    # signature FIRST: texgeo also has `encoder.to_signature.weight`; the decoder / upscaler keys below are what tell them apart
+    if {"encoder.to_signature.weight", "texture_decoder.fc.weight", "geometry_engine.fc.weight", "upscaler.to_rgbd.weight"} <= keys:
+        return "signature"
     if {"encoder.in0.c.weight", "texture.h_view.weight", "geometry.h_view.weight", "view.mlp.0.weight"} <= keys:
         return "texgeo"
     if {"in0.c.weight", "h_view.weight"} <= keys:
@@ -35,11 +44,32 @@ def detect_arch(sd):
     return None
 
 
+def _count_keys(sd, pattern):
+    import re
+    rx = re.compile(pattern)
+    return sum(1 for k in sd if rx.match(k))
+
+
 def shapes_of(arch, sd):
     """Constructor arguments recovered from the weights themselves (do not trust args stored in the checkpoint)."""
     shp = lambda k: tuple(sd[k].shape)
     if arch == "impostor":
         return dict(base=int(shp("in0.c.weight")[0]))
+    if arch == "signature":
+        # Compositor(signature_dim, low_res, high_res, decoder_ch): 8x8 seed, one FiLMUpBlock per doubling up to low_res, then
+        # one PixelShuffle stage per doubling from low_res up to the output resolution (none when low_res == resolution)
+        decoder_ch = int(shp("texture_decoder.fc.weight")[0]) // (8 * 8)
+        n_up = _count_keys(sd, r"^texture_decoder\.up_blocks\.\d+\.conv\.weight$")
+        n_ps = _count_keys(sd, r"^upscaler\.upsample_stages\.\d+\.0\.weight$")
+        low_res = 8 * 2 ** n_up
+        return dict(
+            base=decoder_ch,                                  # inspect_ckpt / the GUI call it base_ch
+            decoder_ch=decoder_ch,
+            signature_dim=int(shp("encoder.to_signature.weight")[0]),
+            low_res=low_res,
+            resolution=low_res * 2 ** n_ps,
+            view_dim=int(shp("texture_decoder.up_blocks.0.film.net.0.weight")[1]),
+        )
     return dict(
         base=int(shp("encoder.in0.c.weight")[0]),
         c=int(shp("encoder.enc.0.c.weight")[0]),
@@ -53,7 +83,7 @@ def shapes_of(arch, sd):
 def default_depth(arch):
     """Whether the exported engine carries a `depth` output by default. Impostor engines stay 3-output so that engines
     that were already built keep working; the runner derives a depth view from the warp for those."""
-    return arch == "texgeo"
+    return arch in ("texgeo", "signature")
 
 
 # ---- building the PyTorch model -------------------------------------------------------------------------------------
@@ -71,12 +101,22 @@ def texgeo_module():
     return _import("train_neural_texture_geometry")
 
 
+def signature_module():
+    return _import("train_neural_texture_geometry_signature")
+
+
 def build_net(arch, sd):
     """Instantiates the network that matches `sd` (an EMA / raw state-dict) and loads it. Returns (net, T_module)."""
     sh = shapes_of(arch, sd)
     if arch == "impostor":
         T = impostor_module()
         net = T.ImpostorNet(base=sh["base"])
+    elif arch == "signature":
+        S = signature_module()
+        T = impostor_module()
+        if sh["view_dim"] != S.VIEW_DIM:
+            raise SystemExit(f"archs: the checkpoint's viewpoint vector has {sh['view_dim']} entries but the training script uses {S.VIEW_DIM}")
+        net = S.Compositor(sh["signature_dim"], sh["low_res"], sh["resolution"], sh["decoder_ch"])
     else:
         TG = texgeo_module()
         T = impostor_module()
@@ -167,3 +207,86 @@ def patch_texgeo_for_export(net, split_u0=True, fuse_view=True):
 
     TG.blend_weights = blend_weights
     return net
+
+
+# ---- the signature model: baked per-asset signatures ----------------------------------------------------------------------
+# The runtime never runs the encoder. It needs ONE signature per asset: the mean of the encoder's per-view signatures over ALL kept
+# views (train_neural_texture_geometry_signature.run_bake, `--mode bake`). A signature is only meaningful for the checkpoint that
+# produced it, so every baked file records the training step and is rejected for a checkpoint at another step.
+def signature_candidates(ck_path, explicit=None):
+    ck_path = Path(ck_path)
+    out = []
+    if explicit:
+        out.append(Path(explicit))
+    # our own cache first (written by bake_signatures below; .json so the GUI's checkpoint scan never mistakes it for a .pt checkpoint)
+    out.append(ck_path.with_name(ck_path.stem + ".signatures.json"))
+    out.append(ck_path.parent / "asset_signatures.pt")          # what `--mode bake` writes next to the run
+    return out
+
+
+def _read_signature_file(p):
+    """-> (dict name -> list[float], step or None). Accepts the bake script's .pt and our .json."""
+    import json
+    if Path(p).suffix.lower() == ".json":
+        blob = json.load(open(p))
+        return {n: [float(x) for x in v] for n, v in blob["signatures"].items()}, blob.get("step")
+    import torch
+    blob = torch.load(str(p), map_location="cpu", weights_only=False)
+    sigs = {n: [float(x) for x in torch.as_tensor(v).flatten().tolist()] for n, v in blob["signatures"].items()}
+    return sigs, blob.get("step")
+
+
+def find_signatures(ck_path, ck, sig_dim, explicit=None):
+    """Looks for baked signatures that belong to this checkpoint. Returns (signatures or None, path or None, [why a candidate was
+    rejected]). An explicitly given file that does not fit is an error, not something to silently replace."""
+    why = []
+    for p in signature_candidates(ck_path, explicit):
+        if not Path(p).is_file():
+            if explicit and Path(p) == Path(explicit):
+                raise SystemExit(f"archs: --signatures {p} does not exist")
+            continue
+        try:
+            sigs, step = _read_signature_file(p)
+        except Exception as e:  # noqa
+            why.append(f"{p}: unreadable ({type(e).__name__}: {e})")
+            continue
+        bad = [n for n, v in sigs.items() if len(v) != sig_dim]
+        if bad:
+            why.append(f"{p}: {len(bad)} signatures are not {sig_dim}-dimensional (e.g. {bad[0]})")
+        elif step != ck.get("step"):
+            why.append(f"{p}: baked from step {step}, but this checkpoint is at step {ck.get('step')}")
+        elif not sigs:
+            why.append(f"{p}: contains no signatures")
+        else:
+            return sigs, Path(p), why
+        if explicit and Path(p) == Path(explicit):
+            raise SystemExit(f"archs: cannot use --signatures {p}: {why[-1].split(': ', 1)[1]}")
+    return None, None, why
+
+
+def bake_signatures(ck_path, data_root, calib_dir, out_json):
+    """Runs the training script's `--mode bake` for `ck_path` (EMA weights) in-process and stores the result as `out_json`.
+    Needs the renders (`data_root`) and the calibration; slow the first time (decodes every view of every usable asset)."""
+    import json
+    import shutil
+    import tempfile
+    S = signature_module()
+    tmp = Path(tempfile.mkdtemp(prefix="sig_bake_"))
+    argv = ["bake", "--mode", "bake", "--checkpoint", str(ck_path), "--data_root", str(data_root), "--out_dir", str(tmp)]
+    if calib_dir:
+        argv += ["--calib_dir", str(calib_dir)]
+    old = sys.argv
+    try:
+        sys.argv = argv
+        cfg = S.parse_args()
+    finally:
+        sys.argv = old
+    cfg.data_root, cfg.out_dir = S.norm_path(cfg.data_root), S.norm_path(cfg.out_dir)      # what S.main() does before dispatching
+    if cfg.calib_dir:
+        cfg.calib_dir = S.norm_path(cfg.calib_dir)
+    S.run_bake(cfg)
+    produced = tmp / "asset_signatures.pt"
+    sigs, step = _read_signature_file(produced)
+    json.dump(dict(dim=len(next(iter(sigs.values()))), step=step, ckpt=Path(ck_path).name, signatures=sigs), open(out_json, "w"))
+    shutil.rmtree(tmp, ignore_errors=True)
+    return sigs

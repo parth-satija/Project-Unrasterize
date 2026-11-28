@@ -147,7 +147,7 @@ pub struct CkptInfo {
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
-    /// "impostor" or "texgeo" (older inspect output has none = impostor)
+    /// "impostor", "texgeo" or "signature" (older inspect output has none = impostor)
     #[serde(default = "default_arch")]
     pub arch: String,
     #[serde(default)]
@@ -180,8 +180,16 @@ impl CkptInfo {
     pub fn is_texgeo(&self) -> bool {
         self.arch == "texgeo"
     }
+    /// Model 3: decode-only engine fed with a baked per-asset signature; fixed resolution, no warp, no K
+    pub fn is_signature(&self) -> bool {
+        self.arch == "signature"
+    }
     pub fn arch_name(&self) -> &str {
-        if self.is_texgeo() { "Texture + Geometry" } else { "Impostor U-Net" }
+        match self.arch.as_str() {
+            "texgeo" => "Texture + Geometry",
+            "signature" => "Asset Signature",
+            _ => "Impostor U-Net",
+        }
     }
     /// Target resolutions this model can be exported at (a normal model only at its training resolution).
     pub fn res_choices(&self) -> Vec<usize> {
@@ -517,7 +525,7 @@ pub fn scan_checkpoints(project: &Path) -> Vec<PathBuf> {
                 if depth < 4 && !matches!(name.as_str(), "calib_cache" | "target" | "samples" | "__pycache__" | ".git") {
                     walk(&p, depth + 1, out);
                 }
-            } else if (name.ends_with(".pt") || name.ends_with(".pth")) && !name.contains("_tmp") {
+            } else if (name.ends_with(".pt") || name.ends_with(".pth")) && !name.contains("_tmp") && !name.contains("signatures") {
                 let mt = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
                 out.push((mt, p));
             }

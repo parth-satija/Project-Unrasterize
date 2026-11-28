@@ -44,7 +44,8 @@ pub struct Meta {
     pub vis_tol: f64,
     pub k: usize,
     pub bg: [f64; 3],
-    /// model family: "impostor" (ImpostorNet) or "texgeo" (texture + geometry decoders). Older files: impostor.
+    /// model family: "impostor" (ImpostorNet), "texgeo" (texture + geometry decoders) or "signature" (Model 3: decode-only, no warp,
+    /// inputs = baked asset signature + 16-d viewpoint). Older files: impostor.
     #[serde(default = "default_arch")]
     pub arch: String,
     /// the engine has a 4th output `depth` (texgeo); without it the viewer shows the warp's depth instead
@@ -87,7 +88,19 @@ impl Meta {
         engine.with_extension("meta.json")
     }
     pub fn arch_label(&self) -> &'static str {
-        if self.arch == "texgeo" { "Texture + Geometry" } else { "Impostor U-Net" }
+        match self.arch.as_str() {
+            "texgeo" => "Texture + Geometry",
+            "signature" => "Asset Signature",
+            _ => "Impostor U-Net",
+        }
+    }
+    /// Model 3: the engine decodes (signature, viewpoint) -> G-buffer. No source views, no warp, no multires; one fixed resolution.
+    pub fn is_signature(&self) -> bool {
+        self.arch == "signature"
+    }
+    /// <engine>.signatures.json: the baked per-asset signatures of a signature model (written next to the engine's ONNX by export_onnx.py)
+    pub fn signatures_path(engine: &Path) -> PathBuf {
+        engine.with_extension("signatures.json")
     }
     pub fn load(engine: &Path) -> Result<Self> {
         let p = Self::path_for(engine);
@@ -205,6 +218,8 @@ struct Ptrs {
     raw: u64, nrm16: u64, depth16: u64, vpos: u64, vrot: u64, params: u64,
     zbuf: u64, zbuf2: u64, d0: u64, feats: u64, glob: u64, wrgb: u64, wnrm: u64, vv: u64,
     o_rgb: u64, o_nrm: u64, o_alpha: u64, o_depth: u64, disp: u64,
+    /// signature model: the current asset's signature [sig_dim] fp16 and the 16-d viewpoint vector fp16 (engine inputs)
+    sig: u64, view: u64,
 }
 
 fn dp<T>(s: &CudaSlice<T>, st: &CudaStream) -> u64 {
@@ -225,6 +240,40 @@ struct EngineSlot {
 /// `have` = tensor dims of the engine (-1 = dynamic), `want` = what the runner needs
 fn dims_match(have: &[i64], want: &[i64]) -> bool {
     have.len() == want.len() && have.iter().zip(want).all(|(h, w)| *h == -1 || h == w)
+}
+
+/// <engine>.signatures.json of a signature model: one baked signature per asset (see tools/export_onnx.py)
+#[derive(Deserialize)]
+struct SigFile {
+    dim: usize,
+    #[serde(default)]
+    signatures: HashMap<String, Vec<f32>>,
+}
+
+/// asset name -> signature as fp16 bits (the engine's input type). `want_dim` = the dimension the engine was exported for (0 = unknown).
+fn load_signatures(path: &Path, want_dim: usize) -> Result<HashMap<String, Vec<u16>>> {
+    let b = std::fs::read(path).with_context(|| {
+        format!("missing {} (written by tools/export_onnx.py next to the engine: it holds the baked per-asset signatures the signature model decodes from)", path.display())
+    })?;
+    let f: SigFile = serde_json::from_slice(&b).with_context(|| format!("cannot parse {}", path.display()))?;
+    if want_dim != 0 && f.dim != want_dim {
+        bail!("{} holds {}-dimensional signatures but the engine expects {want_dim}; re-export the model", path.display(), f.dim);
+    }
+    let mut out = HashMap::with_capacity(f.signatures.len());
+    for (name, v) in f.signatures {
+        if v.len() != f.dim {
+            bail!("{}: the signature of {name} has {} values, expected {}", path.display(), v.len(), f.dim);
+        }
+        let bits: Vec<u16> = v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+        if bits.iter().any(|&h| h & 0x7C00 == 0x7C00) {
+            bail!("{}: the signature of {name} contains NaN / inf or does not fit in fp16", path.display());
+        }
+        out.insert(name, bits);
+    }
+    if out.is_empty() {
+        bail!("{} holds no signatures", path.display());
+    }
+    Ok(out)
 }
 
 #[allow(dead_code)] // device buffers are held only to keep them alive; kernels use the cached raw pointers
@@ -249,6 +298,12 @@ pub struct Pipeline {
     f_warp: CudaFunction,
     f_compose: CudaFunction,
     f_d0half: CudaFunction,
+    f_viewvec: CudaFunction,
+    /// Model 3: no warp, the network decodes (signature, viewpoint)
+    sig_mode: bool,
+    sig_dim: usize,
+    /// asset name -> baked signature (fp16 bits), loaded from <engine>.signatures.json
+    sigs: HashMap<String, Vec<u16>>,
     engines: HashMap<usize, EngineSlot>,
     hole_iters: usize,
     finalized: bool,
@@ -271,6 +326,8 @@ pub struct Pipeline {
     wrgb: CudaSlice<u16>,
     wnrm: CudaSlice<u16>,
     vv: CudaSlice<u16>,
+    sig: CudaSlice<u16>,
+    view: CudaSlice<u16>,
     o_rgb: CudaSlice<u16>,
     o_nrm: CudaSlice<u16>,
     o_alpha: CudaSlice<u16>,
@@ -318,6 +375,19 @@ impl Pipeline {
         if let Some((r, _)) = engines.iter().find(|(r, _)| *r > src_res || *r == 0) {
             bail!("engine resolution {r}px is larger than the source resolution {src_res}px");
         }
+        let sig_mode = meta.is_signature();
+        let (sigs, sig_dim) = if sig_mode {
+            if let Some((r, _)) = engines.iter().find(|(r, _)| *r != src_res) {
+                bail!("the signature model decodes at {src_res}px only (fixed output resolution); got an engine for {r}px");
+            }
+            let sp = Meta::signatures_path(&engines[0].1);
+            let sigs = load_signatures(&sp, meta.signature_dim)?;
+            let dim = sigs.values().next().map_or(0, |v| v.len());
+            println!("[signatures] {} baked asset signatures x {dim} from {}", sigs.len(), sp.display());
+            (sigs, dim)
+        } else {
+            (HashMap::new(), 0)
+        };
         let ctx = CudaContext::new(0).map_err(|e| anyhow!("cannot init CUDA: {e:?}"))?;
         // Single-stream program: skip cudarc's cross-stream event bookkeeping (also required for graph capture).
         unsafe { ctx.disable_event_tracking() };
@@ -330,6 +400,7 @@ impl Pipeline {
         let (f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose) =
             (f("k_prep_views")?, f("k_fill_u32")?, f("k_splat")?, f("k_close")?, f("k_close_min")?, f("k_warp")?, f("k_compose")?);
         let f_d0half = f("k_d0_to_half")?;
+        let f_viewvec = f("k_view_vec")?;
         let scene = scene_gpu::SceneGpu::new(&stream, &module)?;
 
         let hw_s = src_res * src_res;
@@ -349,6 +420,8 @@ impl Pipeline {
         let wrgb = st.alloc_zeros::<u16>(k * 3 * hw)?;
         let wnrm = st.alloc_zeros::<u16>(k * 3 * hw)?;
         let vv = st.alloc_zeros::<u16>(k)?;
+        let sig = st.alloc_zeros::<u16>(sig_dim.max(1))?;
+        let view = st.alloc_zeros::<u16>(16)?;
         let o_rgb = st.alloc_zeros::<u16>(3 * hw)?;
         let o_nrm = st.alloc_zeros::<u16>(3 * hw)?;
         let o_alpha = st.alloc_zeros::<u16>(hw)?;
@@ -359,6 +432,7 @@ impl Pipeline {
             params: dp(&params, st), zbuf: dp(&zbuf, st), zbuf2: dp(&zbuf2, st), d0: dp(&d0, st), feats: dp(&feats, st),
             glob: dp(&glob, st), wrgb: dp(&wrgb, st), wnrm: dp(&wnrm, st), vv: dp(&vv, st), o_rgb: dp(&o_rgb, st),
             o_nrm: dp(&o_nrm, st), o_alpha: dp(&o_alpha, st), o_depth: dp(&o_depth, st), disp: dp(&disp, st),
+            sig: dp(&sig, st), view: dp(&view, st),
         };
 
         let disp_cfg = DispCfg { cols: 1, rows: 1, tile: (initial_res as u32 * 3).min(DispCfg::max_tile(1, 1)), smooth: true };
@@ -378,12 +452,12 @@ impl Pipeline {
             focal_s: ((src_res as f64 / 2.0) / h_full) as f32,
             h_full: h_full as f32,
             bg: [meta.bg[0] as f32, meta.bg[1] as f32, meta.bg[2] as f32],
-            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half,
+            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs,
             engines: engines.iter().map(|(r, p)| (*r, EngineSlot { path: p.clone(), eng: None })).collect(),
             hole_iters: 2, finalized: false,
             dyn_range: if meta.dynamic && meta.res_max > 0 { Some((meta.res_min.max(16), meta.res_max)) } else { None },
             graph_stale: false,
-            raw, nrm16, depth16, vpos, vrot, params, zbuf, zbuf2, d0, feats, glob, wrgb, wnrm, vv, o_rgb, o_nrm, o_alpha, o_depth, disp, p,
+            raw, nrm16, depth16, vpos, vrot, params, zbuf, zbuf2, d0, feats, glob, wrgb, wnrm, vv, sig, view, o_rgb, o_nrm, o_alpha, o_depth, disp, p,
             max_views, n_views: 0, disp_cfg, max_disp_px: MAX_TILE_PX, use_graph, graph: None, slots, scene,
         };
         me.ensure_engine(initial_res)?;
@@ -419,6 +493,14 @@ impl Pipeline {
     pub fn h_full(&self) -> f32 {
         self.h_full
     }
+    /// Model 3 only knows the assets that were baked into its signature file; every other model can show any asset.
+    pub fn has_signature(&self, name: &str) -> bool {
+        !self.sig_mode || self.sigs.contains_key(name)
+    }
+    /// Model 3 (signature): decode-only engine, no warp stages
+    pub fn is_signature(&self) -> bool {
+        self.sig_mode
+    }
     /// `Some((min, max))` when ONE dynamic engine serves every target resolution in that range (multiples of 8).
     pub fn dyn_range(&self) -> Option<(usize, usize)> {
         self.dyn_range
@@ -451,11 +533,19 @@ impl Pipeline {
             }
             Ok(())
         };
-        want("feats", &[1, kk, 13, r, r])?;
-        want("glob", &[1, 5, r, r])?;
-        want("vv", &[1, kk])?;
-        want("wrgb", &[1, kk, 3, r, r])?;
-        want("wnrm", &[1, kk, 3, r, r])?;
+        if self.sig_mode {
+            if !engine.has_depth {
+                bail!("engine {} has no `depth` output; the signature model needs it (there is no warp to take depth from); re-export it", slot.path.display());
+            }
+            want("signature", &[1, self.sig_dim as i64])?;
+            want("view", &[1, 16])?;
+        } else {
+            want("feats", &[1, kk, 13, r, r])?;
+            want("glob", &[1, 5, r, r])?;
+            want("vv", &[1, kk])?;
+            want("wrgb", &[1, kk, 3, r, r])?;
+            want("wnrm", &[1, kk, 3, r, r])?;
+        }
         want("rgb", &[1, 3, r, r])?;
         want("nrm", &[1, 3, r, r])?;
         want("alpha_logit", &[1, 1, r, r])?;
@@ -463,7 +553,13 @@ impl Pipeline {
             want("depth", &[1, 1, r, r])?;
         }
         let p = &self.p;
-        for (n, ptr) in [("feats", p.feats), ("glob", p.glob), ("vv", p.vv), ("wrgb", p.wrgb), ("wnrm", p.wnrm), ("rgb", p.o_rgb), ("nrm", p.o_nrm), ("alpha_logit", p.o_alpha)] {
+        let mut binds: Vec<(&str, u64)> = vec![("rgb", p.o_rgb), ("nrm", p.o_nrm), ("alpha_logit", p.o_alpha)];
+        if self.sig_mode {
+            binds.extend([("signature", p.sig), ("view", p.view)]);
+        } else {
+            binds.extend([("feats", p.feats), ("glob", p.glob), ("vv", p.vv), ("wrgb", p.wrgb), ("wnrm", p.wnrm)]);
+        }
+        for (n, ptr) in binds {
             engine.set_addr(n, ptr)?;
         }
         if engine.has_depth {
@@ -490,6 +586,15 @@ impl Pipeline {
         if a.res != self.src_res {
             bail!("asset resolution {} != source resolution {} of the engine", a.res, self.src_res);
         }
+        // Model 3 decodes from the asset's baked signature: look it up BEFORE touching any device state, so an asset without one
+        // (e.g. flagged by the validator and skipped at bake time) fails cleanly and leaves the previous asset intact
+        let sig_bits = if self.sig_mode {
+            Some(self.sigs.get(&a.name).ok_or_else(|| {
+                anyhow!("no baked signature for asset {} (the signature model only knows assets that were baked: {} of them; assets the validator flagged are skipped. Re-export with the asset included)", a.name, self.sigs.len())
+            })?)
+        } else {
+            None
+        };
         self.ctx.bind_to_thread()?;
         let vpos: Vec<f32> = a.pos.iter().flat_map(|p| p.iter().map(|&x| x as f32)).collect();
         let vrot: Vec<f32> = a.rot.iter().flat_map(|r| r.iter().map(|&x| x as f32)).collect();
@@ -497,6 +602,9 @@ impl Pipeline {
             result::memcpy_htod_async(self.p.raw, &a.raw, self.cu())?;
             result::memcpy_htod_async(self.p.vpos, &vpos, self.cu())?;
             result::memcpy_htod_async(self.p.vrot, &vrot, self.cu())?;
+            if let Some(bits) = sig_bits {
+                result::memcpy_htod_async(self.p.sig, bits, self.cu())?;
+            }
         }
         self.stream.synchronize()?;
         let hw = self.src_res * self.src_res;
@@ -517,6 +625,21 @@ impl Pipeline {
 
     /// clear, splat, close, warp, network: everything up to the raw network outputs in `o_*` (scene mode stops here).
     fn run_net_stages(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        if self.sig_mode {
+            // Model 3: no warp. The viewpoint vector comes from the frame parameters (target position + rotation), the signature was
+            // uploaded with the asset; the engine decodes both into the same G-buffer buffers the warp-based engines write.
+            let (p, st) = (&self.p, &self.stream);
+            {
+                let mut b = st.launch_builder(&self.f_viewvec);
+                b.arg(&p.params).arg(&p.view);
+                unsafe { b.launch(cfg1d(16, 1))? };
+            }
+            mark("view")?;
+            let eng = self.engine()?;
+            eng.bind_res(self.res)?;
+            eng.enqueue(self.cu() as *mut c_void)?;
+            return mark("network");
+        }
         let (hw_t, hw_s, k) = (self.res * self.res, self.src_res * self.src_res, self.k);
         let (wt, ws) = (self.res as i32, self.src_res as i32);
         let (p, st) = (&self.p, &self.stream);

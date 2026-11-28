@@ -2,25 +2,40 @@
 r"""
 export_onnx.py - checkpoint -> ONNX (+ <name>.meta.json) for the Rust/TensorRT runner.
 
-Handles both model families (detected from the weights, see tools/archs.py):
+Handles all three model families (detected from the weights, see tools/archs.py):
     impostor : train_neural_impostor.py            (ImpostorNet)
     texgeo   : train_neural_texture_geometry.py    (TextureGeometryNet: encoder -> signature -> texture + geometry decoders)
+    signature: train_neural_texture_geometry_signature.py  (MODEL 3, Compositor: DECODE half only, see below)
 
     cd D:\project\impostor_trt
     python tools\export_onnx.py --ckpt ..\runs\impostor\ckpt_best.pt --out engines\impostor_k3_fp16.onnx
     python tools\export_onnx.py --ckpt ..\runs\texture_geometry\ckpt_best.pt --out engines\texgeo_k3_fp16.onnx
+    python tools\export_onnx.py --ckpt ..\runs\texture_geometry_signature\ckpt_best.pt --out engines\sig_fp16.onnx
     cargo run --release -- build --onnx engines\texgeo_k3_fp16.onnx --engine engines\texgeo_k3_fp16.engine
 
 (The GUI - `cargo run --release` with no arguments - runs this script and the engine build for you.)
 
-Only the learned part is exported: the (non-learned) warp runs in the runner's CUDA kernels. The graph takes five fp16
-tensors and returns three (impostor) or four (texgeo, which also returns depth):
+Only the learned part is exported: the (non-learned) warp runs in the runner's CUDA kernels. The warp-based models' graph takes five
+fp16 tensors and returns three (impostor) or four (texgeo, which also returns depth):
 
     feats [1,K,13,H,W]  per-view features (masked by target validity)       vis    = feats[:, :, 6:7]
     glob  [1,5,H,W]     depth/3, valid, world ray                           d0     = glob[:,0:1]*3,  valid_t = glob[:,1:2] > .5
     vv    [1,K]         source-valid flags
     wrgb  [1,K,3,H,W]   un-masked warped colours      wnrm [1,K,3,H,W]  un-masked warped normals
     ->  rgb [1,3,H,W], nrm [1,3,H,W] (unit), alpha_logit [1,1,H,W]   (+ depth [1,1,H,W] in R units)
+
+The SIGNATURE model has no warp. Its graph is Compositor.decode, two fp16 inputs and four outputs:
+
+    signature [1,D]     the asset's baked signature (D = signature_dim, 512 by default)
+    view      [1,16]    target viewpoint: [dir(3), cam x(3), cam y(3), cam z(3), sin/cos elevation, sin/cos azimuth]  (k_view_vec on the GPU)
+    ->  rgb [1,3,H,H], nrm [1,3,H,H] (unit), alpha_logit [1,1,H,H], depth [1,1,H,H] (R units)
+
+H is fixed at the checkpoint's output resolution (no multires, no dynamic shapes: the decoder generates one resolution). The encoder
+is never exported: it ran once per asset when the signatures were baked (`train_..._signature.py --mode bake`). The runtime needs those
+signatures, so the export also writes `<name>.signatures.json` next to the ONNX. Where they come from, in order: `--signatures FILE`,
+`<ckpt>.signatures.json` (our cache), `asset_signatures.pt` next to the checkpoint (what `--mode bake` writes). A file baked from
+a different training step than the checkpoint is rejected (the signatures would be garbage for these weights). If none fits, the export
+bakes them itself (needs `--data_root`, slow the first time) and caches the result as `<ckpt>.signatures.json`.
 
 H, W are the TARGET camera resolution. For normal checkpoints that is the training resolution. Checkpoints trained with
 `--multires` render the target camera at any resolution (multiple of 8, 16 .. training resolution) with a tight crop, and
@@ -32,8 +47,10 @@ TensorRT engines have static shapes, so export one graph per resolution:
 
 --precision fp16 (default) converts the whole network to half (TensorRT strongly-typed network, fastest);
 --precision fp32 keeps fp32 weights/maths inside (I/O stays fp16) to rule precision out when debugging.
---depth auto|yes|no   export the depth output (auto: texgeo yes, impostor no, so already built impostor engines stay valid).
+--depth auto|yes|no   export the depth output (auto: texgeo yes, impostor no, so already built impostor engines stay valid; signature always yes).
 --fuse on|off         texgeo only: evaluate the blend-logit conv's decoder half once instead of once per source view.
+--signatures FILE     signature model: baked signatures to use (default: see above)
+--data_root DIR       signature model: the renders (assets2) to bake from when no matching signatures exist (default <project>\assets2)
 --dynamic             ONE graph with symbolic H, W: the target resolution is chosen at run time (multiples of 8 from --res_min up to
                       --res / the checkpoint's source resolution). Built into one TensorRT engine with an optimisation profile
                       (`impostor_trt build --dynamic ...`, or the GUI's "one dynamic-resolution engine"). Meant for scene mode, where
@@ -151,6 +168,21 @@ class Wrap(torch.nn.Module):
         return outs + (o["depth"].half(),) if self.depth else outs
 
 
+class WrapSig(torch.nn.Module):
+    """Compositor.decode as an ONNX graph: (signature [1,D], view [1,16]) -> rgb, nrm, alpha_logit, depth. Same maths as the PyTorch
+    decode() (the encoder is not part of the graph); outputs are fp16 like every other engine in this runtime."""
+
+    def __init__(self, net, half: bool):
+        super().__init__()
+        self.net, self.half = net, half
+
+    def forward(self, signature, view):
+        if not self.half:
+            signature, view = signature.float(), view.float()
+        o = self.net.decode(signature, view)
+        return o["rgb"].half(), o["nrm"].half(), o["alpha_logit"].half(), o["depth"].half()
+
+
 def parse_res(txt, default):
     if not txt:
         return [int(default)]
@@ -240,6 +272,11 @@ def main():
                     help="export ONE graph with symbolic H, W (any multiple of 8 from --res_min to --res); see the module docstring")
     ap.add_argument("--res_min", type=int, default=32, help="--dynamic: smallest resolution (multiple of 8, >= 16)")
     ap.add_argument("--calib_dir", default=None)
+    ap.add_argument("--signatures", default=None,
+                    help="signature model: baked signatures (.json from this tool, or asset_signatures.pt from `--mode bake`); "
+                         "default: <ckpt>.signatures.json, then asset_signatures.pt next to the checkpoint, otherwise they are baked now")
+    ap.add_argument("--data_root", default=str(PROJECT / "assets2"),
+                    help="signature model: the renders to bake signatures from when no matching baked file exists")
     ap.add_argument("--no_verify", action="store_true", help="skip the (slow, CPU) ONNX Runtime comparison")
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda" if torch.cuda.is_available() else "cpu",
                     help="export device (fp16 export needs cuda; use cpu with --precision fp32 as a fallback)")
@@ -252,9 +289,26 @@ def main():
     sd = ck["model" if a.weights == "raw" else "ema"]
     arch = archs.detect_arch(sd)
     if arch is None:
-        raise SystemExit(f"export_onnx: {ck_path.name} is neither an ImpostorNet nor a TextureGeometryNet checkpoint")
-    src_res = int(cfg.get("resolution", 256))
-    multires = bool(cfg.get("multires", False))
+        raise SystemExit(f"export_onnx: {ck_path.name} is not an ImpostorNet, TextureGeometryNet or signature Compositor checkpoint")
+    sh = archs.shapes_of(arch, sd)
+    sig_model = arch == "signature"
+    if sig_model:
+        # the weights, not the stored args, say what resolution the decoder generates
+        src_res = int(sh["resolution"])
+        multires = False
+        if a.weights != "ema":
+            raise SystemExit("export_onnx: the signature model's signatures are baked with the EMA weights; export --weights ema "
+                             "(raw weights would be paired with signatures that do not belong to them)")
+        if a.dynamic:
+            raise SystemExit("export_onnx: --dynamic does not apply to the signature model (the decoder generates one fixed resolution)")
+        if a.res and parse_res(a.res, src_res) != [src_res]:
+            raise SystemExit(f"export_onnx: the signature model renders at {src_res}px only; --res {a.res} is not possible")
+        if a.k != 3:
+            print(f"[warn] K={a.k} is meaningless for the signature model (no source views are used at run time); exporting with K=3")
+            a.k = 3
+    else:
+        src_res = int(cfg.get("resolution", 256))
+        multires = bool(cfg.get("multires", False))
     res_list = parse_res(a.res, src_res)
     for r in res_list:
         if r % 8 or r < 16 or r > src_res:
@@ -273,6 +327,10 @@ def main():
     if a.k == 6 and k_max < 6:
         print(f"[warn] checkpoint was trained with k_max={k_max}; K=6 is extrapolation")
     with_depth = archs.default_depth(arch) if a.depth == "auto" else a.depth == "yes"
+    if sig_model:
+        if a.depth == "no":
+            print("[warn] --depth no is ignored: the signature engine always predicts depth (the runner has no warp to take it from)")
+        with_depth = True
     print(f"[export] {ck_path.name}: {archs.ARCH_LABEL[arch]} ({arch}), {'multires' if multires else 'standard'} model, source {src_res}px, "
           f"exporting target resolution(s) {res_list}, {a.precision}, K={a.k}, depth output {'on' if with_depth else 'off'}")
 
@@ -281,24 +339,58 @@ def main():
     if arch == "impostor":
         if a.u0 == "split":
             split_u0(net)
-    else:
+    elif arch == "texgeo":
         archs.patch_texgeo_for_export(net, split_u0=a.u0 == "split", fuse_view=a.fuse == "on")
+    # signature: Compositor.decode exports as it is (it has no concat-at-full-resolution or per-view blend to rewrite)
     half = a.precision == "fp16"
     dev = torch.device(a.device)
     net = (net.half() if half else net.float()).to(dev)
-    wrap = Wrap(net, half, with_depth).to(dev).eval()
-    sh = archs.shapes_of(arch, sd)
+    wrap = (WrapSig(net, half) if sig_model else Wrap(net, half, with_depth)).to(dev).eval()
 
     calib = Path(a.calib_dir) if a.calib_dir else next((c for c in (ck_path.parent / "calib_cache", PROJECT / "runs" / "impostor" / "calib_cache") if c.exists()), None)
     split = split_labels(calib, cfg) if calib else {}
     best = ck.get("best")
-    names_in = ["feats", "glob", "vv", "wrgb", "wnrm"]
+
+    sigs = sig_path = sig_args = None
+    if sig_model:
+        sigs, sig_path, why = archs.find_signatures(ck_path, ck, int(sh["signature_dim"]), a.signatures)
+        if sigs is None:
+            for w in why:
+                print(f"[signatures] not usable: {w}")
+            data_root = Path(a.data_root)
+            if not data_root.is_dir():
+                raise SystemExit(
+                    f"export_onnx: no baked signatures match {ck_path.name} and the renders folder {data_root} does not exist, so they cannot be "
+                    f"baked here. Run  python train_neural_texture_geometry_signature.py --mode bake --checkpoint {ck_path} "
+                    f"--data_root <assets2> --calib_dir <calib_cache>  and export again (or pass --data_root / --signatures).")
+            sig_path = ck_path.with_name(ck_path.stem + ".signatures.json")
+            print(f"[signatures] baking one signature per asset from {data_root} with the EMA weights of {ck_path.name} (once; cached as {sig_path.name})")
+            sigs = archs.bake_signatures(ck_path, data_root, calib, sig_path)
+        print(f"[signatures] {len(sigs)} asset signatures x {sh['signature_dim']} from {sig_path}")
+        # example inputs for tracing / verification: a real signature and a real camera (same convention as the Rust runner)
+        S = archs.signature_module()
+        q = np.array([1.5, 1.2, 0.9])
+        z = q / np.linalg.norm(q)
+        yv = np.array([0.0, 0.0, 1.0]) - z[2] * z
+        yv /= max(np.linalg.norm(yv), 1e-9)
+        rot = np.stack([np.cross(yv, z), yv, z], axis=1)                  # columns = camera x, y, z axes in world
+        view = S.view_vector(torch.tensor(q, dtype=torch.float32)[None], torch.tensor(rot, dtype=torch.float32)[None])
+        sig0 = torch.tensor(next(iter(sigs.values())), dtype=torch.float32).view(1, -1)
+        sig_args = (sig0.to(dev).half(), view.to(dev).half())
+
+    if sig_model:
+        names_in = ["signature", "view"]
+    else:
+        names_in = ["feats", "glob", "vv", "wrgb", "wnrm"]
     names_out = ["rgb", "nrm", "alpha_logit"] + (["depth"] if with_depth else [])
     h = lambda *s: torch.rand(*s, device=dev).half()
 
     for H in res_list:
         K = a.k
-        args = (h(1, K, 13, H, H), h(1, 5, H, H), torch.ones(1, K, device=dev).half(), h(1, K, 3, H, H), h(1, K, 3, H, H))
+        if sig_model:
+            args = sig_args
+        else:
+            args = (h(1, K, 13, H, H), h(1, 5, H, H), torch.ones(1, K, device=dev).half(), h(1, K, 3, H, H), h(1, K, 3, H, H))
         out = out_path(a.out, H, len(res_list))
         out.parent.mkdir(parents=True, exist_ok=True)
         with torch.no_grad():
@@ -322,6 +414,9 @@ def main():
                     print(f"[verify] onnxruntime vs torch  {n:12s} max|d| = {np.abs(g.astype(np.float32) - r.cpu().numpy().astype(np.float32)).max():.4f}")
             except ImportError:
                 print("[verify] skipped (pip install onnxruntime to compare the ONNX graph with PyTorch)")
+            except Exception as e:  # noqa - e.g. ONNX Runtime's CPU provider lacks an fp16 kernel; the engine build is the real test
+                print(f"[verify] skipped: onnxruntime could not run the graph ({type(e).__name__}: {str(e)[:200]}). "
+                      f"Not verified; compare with `impostor_trt check` (try --precision fp32 here to verify the graph itself)")
 
         if a.dynamic:
             check_dynamic(wrap, out, names_in, names_out, a.res_min, H, K, dev)
@@ -334,10 +429,17 @@ def main():
                     p_loose=float(cfg.get("p_loose", 0.0)) if multires else 0.0,
                     ckpt=ck_path.name, ckpt_path=str(ck_path), weights=a.weights, precision=a.precision, step=ck.get("step"),
                     best_val_psnr=float(best) if best is not None else None, split=split)
+        if sig_model:
+            meta.update(low_res=int(sh["low_res"]), view_dim=archs.VIEW_DIM, signatures=out.with_suffix(".signatures.json").name)
         mp = out.with_suffix(".meta.json")
         json.dump(meta, open(mp, "w"), indent=1)
         # the runner looks for <engine>.meta.json: it must share the stem of the .onnx / .engine
         print(f"[export] {mp}  (held-out: {sorted(n for n, s in meta['split'].items() if s == 'VAL')})")
+        if sig_model:
+            # ... and for <engine>.signatures.json (the baked per-asset signatures the runner uploads when it loads an asset)
+            sp = out.with_suffix(".signatures.json")
+            json.dump(dict(dim=int(sh["signature_dim"]), step=ck.get("step"), ckpt=ck_path.name, signatures=sigs), open(sp, "w"))
+            print(f"[export] {sp}  ({len(sigs)} asset signatures)")
     print("[export] done")
 
 

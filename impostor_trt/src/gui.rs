@@ -411,6 +411,11 @@ impl GuiApp {
                 match res {
                     Ok(info) => {
                         let choices = info.res_choices();
+                        if info.is_signature() {
+                            // no source views at run time (K is meaningless) and the baked signatures belong to the EMA weights
+                            self.settings.k = 3;
+                            self.settings.weights = "ema".into();
+                        }
                         let saved: BTreeSet<usize> = self.settings.wanted_res.iter().copied().filter(|r| choices.contains(r)).collect();
                         self.wanted = if saved.is_empty() { Self::default_wanted(&info) } else { saved };
                         if info.k_max < self.settings.k {
@@ -828,12 +833,17 @@ impl GuiApp {
 
     fn ui_ckpt_card(&mut self, ui: &mut egui::Ui, info: &CkptInfo) {
         ui.horizontal(|ui| {
-            let bg = if info.is_texgeo() { PURPLE } else { Color32::from_rgb(170, 170, 170) };
+            let bg = if info.is_texgeo() || info.is_signature() { PURPLE } else { Color32::from_rgb(170, 170, 170) };
             ui.label(RichText::new(info.arch_name().to_uppercase()).strong().color(Color32::BLACK).background_color(bg));
             if info.is_texgeo() {
                 ui.weak(format!("signature {} | FiLM {} | depth from the network", info.signature_dim, info.cond_dim));
+            } else if info.is_signature() {
+                ui.weak(format!("signature {} | decode only, no warp | depth from the network", info.signature_dim));
             }
         });
+        if info.is_signature() {
+            ui.weak("The encoder is not part of the engine: each asset's signature is baked once from its renders (needs the pose / renders folder under Data; slow the first time, then cached next to the checkpoint). Only baked assets can be shown; scene mode is not available yet.");
+        }
         ui.horizontal(|ui| {
             if info.multires {
                 ui.label(RichText::new("MULTIRES").strong().color(Color32::BLACK).background_color(ACCENT));
@@ -857,13 +867,17 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.label("Weights");
                 changed |= ui.selectable_value(&mut self.settings.weights, "ema".to_string(), "EMA").changed();
-                changed |= ui.selectable_value(&mut self.settings.weights, "raw".to_string(), "Raw").changed();
+                if !info.is_signature() {
+                    changed |= ui.selectable_value(&mut self.settings.weights, "raw".to_string(), "Raw").changed();
+                }
                 ui.label("   Precision");
                 changed |= ui.selectable_value(&mut self.settings.precision, "fp16".to_string(), "fp16").changed();
                 changed |= ui.selectable_value(&mut self.settings.precision, "fp32".to_string(), "fp32").changed();
-                ui.label("   K");
-                changed |= ui.selectable_value(&mut self.settings.k, 3, "3").changed();
-                changed |= ui.selectable_value(&mut self.settings.k, 6, "6").changed();
+                if !info.is_signature() {
+                    ui.label("   K");
+                    changed |= ui.selectable_value(&mut self.settings.k, 3, "3").changed();
+                    changed |= ui.selectable_value(&mut self.settings.k, 6, "6").changed();
+                }
             });
         });
         if changed {
@@ -1090,6 +1104,9 @@ impl GuiApp {
             egui::ComboBox::from_id_salt("asset_pick").selected_text(format!("{} [{}]", s.host.name, s.split_label())).width(ui.available_width() - 40.0).show_ui(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     for (i, n) in s.names.iter().enumerate() {
+                        if !s.pipe.has_signature(n) {
+                            continue; // a signature model only knows the assets that were baked into its signature file
+                        }
                         let split = s.meta.split.get(n).map(|x| x.as_str()).unwrap_or("?");
                         if ui.selectable_label(i == s.asset_idx, format!("{n}  [{split}]")).clicked() {
                             sel = Some(i);

@@ -8,6 +8,10 @@ dump_reference.py - freeze ONE frame of the original PyTorch pipeline so `impost
 
 Writes (float32 .npy): feats, glob (warp outputs fed to the network), rgb, nrm, alpha, comp (network outputs), plus
 meta.json with the exact camera and the source views / barycentric weights Python chose.
+
+Signature checkpoints (Model 3) have no warp: the reference is Compositor.decode(baked signature of --asset, view_vector(camera)),
+so there is no feats / glob (`check` then skips the warp tables and compares the network outputs only). The signature is the one
+the runner uploads (same baked file, see archs.find_signatures), so this isolates the exported network + the GPU view vector.
 """
 from __future__ import annotations
 
@@ -28,6 +32,43 @@ import view_impostor_3d as V   # noqa: E402  (also imports train_neural_impostor
 T = V.T
 
 
+def dump_signature(a, ck_path, ck, sd):
+    """Reference frame of the signature model (no warp): decode(baked signature, viewpoint) in the training precision (bf16 autocast)."""
+    S = archs.signature_module()
+    sh = archs.shapes_of("signature", sd)
+    sigs, sig_path, why = archs.find_signatures(ck_path, ck, sh["signature_dim"], a.signatures)
+    if sigs is None:
+        raise SystemExit("dump_reference: no baked signatures match this checkpoint (" + "; ".join(why or ["none found"]) +
+                         "). Export it once (tools\\export_onnx.py bakes and caches them) or run --mode bake.")
+    name = a.asset or sorted(sigs, key=lambda n: (len(n), n))[0]
+    if name not in sigs:
+        raise SystemExit(f"dump_reference: no signature for asset {name!r}; have {sorted(sigs, key=lambda n: (len(n), n))[:8]} ...")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net = S.Compositor(sh["signature_dim"], sh["low_res"], sh["resolution"], sh["decoder_ch"])
+    net.load_state_dict(sd)
+    net.to(dev).eval()
+    q = V.azel_to_dir(a.az, a.el)
+    trot = T.camera_axes((-q)[None])[0][0]
+    t = lambda x: torch.as_tensor(np.array(x), dtype=torch.float32, device=dev)[None]
+    view = S.view_vector(t(a.dist * q), t(trot))
+    sig = torch.tensor(sigs[name], dtype=torch.float32, device=dev)[None]
+    cfg = ck.get("args", {}) or {}
+    bg = torch.tensor(cfg.get("bg", [1.0, 1.0, 1.0]), dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+    with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+        o = net.decode(sig, view)
+    alpha = torch.sigmoid(o["alpha_logit"])
+    comp = alpha * o["rgb"] + (1.0 - alpha) * bg
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    save = lambda n, x: np.save(out / f"{n}.npy", x.detach().float().squeeze(0).cpu().numpy().astype(np.float32))
+    save("rgb", o["rgb"]); save("nrm", o["nrm"]); save("alpha", alpha); save("comp", comp); save("depth", o["depth"])
+    save("view", view); save("signature", sig)
+    json.dump(dict(asset=name, az=a.az, el=a.el, dist=a.dist, k=3, res=int(sh["resolution"]), vis_tol=0.04, arch="signature",
+                   idx=[0, 0, 0], bary=[1.0, 0.0, 0.0], valid=[True, False, False]),      # unused: there are no source views
+              open(out / "meta.json", "w"), indent=1)
+    print(f"[ref] signature model: {name} az={a.az} el={a.el} (dist {a.dist} is not an input of this model) signature from {sig_path} -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="refs/frame0")
@@ -38,6 +79,7 @@ def main():
     ap.add_argument("--k", type=int, default=3, choices=[3, 6])
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--weights", choices=["ema", "raw"], default="ema")
+    ap.add_argument("--signatures", default=None, help="signature model: baked signatures to use (default: see archs.find_signatures)")
     a = ap.parse_args()
 
     ns = argparse.Namespace(ckpt=a.ckpt, weights=a.weights, cache_dir=str(PROJECT / "gpu_cache"), data_root=str(PROJECT / "assets2"),
@@ -52,6 +94,11 @@ def main():
         _ck = torch.load(str(ck_path), map_location="cpu", weights_only=False)
         _sd = _ck["model" if a.weights == "raw" else "ema"]
         arch = archs.detect_arch(_sd) or "impostor"
+        if arch == "signature":
+            if a.weights != "ema":
+                raise SystemExit("dump_reference: signature checkpoints must use --weights ema (the signatures are baked from the EMA weights)")
+            dump_signature(a, ck_path, _ck, _sd)
+            return
         if arch == "texgeo":
             _sh = archs.shapes_of(arch, _sd)
             TG = archs.texgeo_module()

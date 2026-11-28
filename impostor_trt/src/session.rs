@@ -269,7 +269,18 @@ impl Session {
             "view {} ({:.1}° off{}) src {:?}",
             p.info.view,
             p.info.offset,
-            if self.snap { if self.hold { ", held out" } else { ", snapped" } } else { "" },
+            if self.snap {
+                if self.meta.is_signature() {
+                    // the baked signature averages ALL views, including the one shown: hold-out cannot apply to this model
+                    ", snapped, signature from all views"
+                } else if self.hold {
+                    ", held out"
+                } else {
+                    ", snapped"
+                }
+            } else {
+                ""
+            },
             p.info.sources
         );
         Ok(Shown { w: p.w, h: p.h, pixels })
@@ -344,6 +355,9 @@ impl Session {
     }
 
     pub fn enter_scene(&mut self) -> Result<()> {
+        if self.pipe.is_signature() {
+            bail!(crate::pipeline::scene_gpu::SIG_SCENE_MSG);
+        }
         let _ = self.flush()?;
         let cur = self.host.name.clone();
         self.ensure_resident(&cur)?;
@@ -434,14 +448,26 @@ impl Session {
 
     pub fn switch_asset(&mut self, delta: isize) -> Result<()> {
         let n = self.names.len() as isize;
-        self.set_asset(((self.asset_idx as isize + delta).rem_euclid(n)) as usize)
+        // step over assets a signature model has no signature for (the others are all available)
+        let mut idx = self.asset_idx as isize;
+        for _ in 0..n {
+            idx = (idx + delta).rem_euclid(n);
+            if self.pipe.has_signature(&self.names[idx as usize]) {
+                break;
+            }
+        }
+        self.set_asset(idx as usize)
     }
 
     pub fn set_asset(&mut self, idx: usize) -> Result<()> {
         let _ = self.flush()?;
-        self.asset_idx = idx.min(self.names.len() - 1);
-        self.host = asset::load_asset(&self.names[self.asset_idx], &self.dirs.cache_dir, &self.dirs.data_root, &self.dirs.calib_dir, self.meta.src_res(), self.meta.fov_rad)?;
-        self.pipe.load_asset(&self.host)?;
+        let idx = idx.min(self.names.len() - 1);
+        // load + upload first, switch the session's state only when that worked: loading can fail (a signature model has no signature
+        // for an asset that was not baked), and the GPU must keep showing the asset the session still says it is showing
+        let host = asset::load_asset(&self.names[idx], &self.dirs.cache_dir, &self.dirs.data_root, &self.dirs.calib_dir, self.meta.src_res(), self.meta.fov_rad)?;
+        self.pipe.load_asset(&host)?;
+        self.asset_idx = idx;
+        self.host = host;
         self.dirty = true;
         Ok(())
     }

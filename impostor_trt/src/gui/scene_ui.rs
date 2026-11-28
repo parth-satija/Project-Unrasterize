@@ -65,6 +65,10 @@ impl GuiApp {
                 return;
             };
             if !s.scene_mode {
+                if s.pipe.is_signature() {
+                    ui.weak(crate::pipeline::scene_gpu::SIG_SCENE_MSG);
+                    return;
+                }
                 ui.weak("Walk through a world of placed assets. Every asset is drawn by the neural impostor (warp + TensorRT) per object and per frame; light blocks light them using the network's normals.");
                 if ui.button(RichText::new("Enter scene (walk mode)").strong().size(15.0)).clicked() {
                     soft.extend(s.enter_scene().err());
