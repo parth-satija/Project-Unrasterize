@@ -712,6 +712,12 @@ __global__ void k_sprite(const float* P, const float* O, const u16* o_rgb, const
     if (asum >= 0.5f) sz[idx] = t;
 }
 
+// plain device-to-device copy of fp16 data (scene mode keeps every object's network output in its own sprite slot)
+__global__ void k_copy_u16(const u16* src, u16* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 // float RGB scene -> packed 0x00RRGGBB display image
 __global__ void k_scene_present(const float* sc, u32* out, int W, int H) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;

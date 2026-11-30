@@ -47,6 +47,13 @@ TensorRT engines have static shapes, so export one graph per resolution:
 
 --precision fp16 (default) converts the whole network to half (TensorRT strongly-typed network, fastest);
 --precision fp32 keeps fp32 weights/maths inside (I/O stays fp16) to rule precision out when debugging.
+--precision int8 post-training static quantization, written as explicit Q/DQ nodes (what a strongly-typed TensorRT network needs):
+                      the fp32 graph is exported, then onnxruntime.quantization (QDQ, symmetric int8, per-channel weights) calibrates it on real
+                      frames (--calib_frames, default 64: the original PyTorch warp on random views of the dataset; for the signature model
+                      real baked signatures x random cameras). I/O stays fp16. Conv / Gemm / MatMul nodes whose name contains an --int8_keep
+                      pattern (default h_,to_: the output heads) stay fp32. Everything that is not quantized runs fp32 in the engine, so
+                      CHECK QUALITY (`impostor_trt check`) AND SPEED (`impostor_trt bench`) against fp16 before adopting it.
+                      A static graph must be exported at the source resolution (use --dynamic for other sizes). Needs onnxruntime.
 --depth auto|yes|no   export the depth output (auto: texgeo yes, impostor no, so already built impostor engines stay valid; signature always yes).
 --fuse on|off         texgeo only: evaluate the blend-logit conv's decoder half once instead of once per source view.
 --signatures FILE     signature model: baked signatures to use (default: see above)
@@ -244,6 +251,116 @@ def check_dynamic(wrap, onnx_path, names_in, names_out, r_min, r_max, K, dev):
         print(f"[dynamic] onnxruntime vs torch at {S}px: max|d| = {worst:.4f}{'   <-- LARGE, check the graph' if worst > 0.5 else ''}")
 
 
+def collect_warp_calib(arch, ck_path, a, K, n, sh):
+    """Real (feats, glob, vv, wrgb, wnrm) frames for int8 calibration: the ORIGINAL PyTorch warp on random views of the dataset (same
+    construction as dump_reference.py). Must run BEFORE the export patches touch the network classes. Frames are at the source resolution."""
+    import view_impostor_3d as V
+    ns = argparse.Namespace(ckpt=str(ck_path), weights=a.weights, cache_dir=str(PROJECT / "gpu_cache"), data_root=str(PROJECT / "assets2"),
+                            calib_dir=a.calib_dir, k=K, fmt="png", quality=95, grid_cols=0, max_assets=12)
+    orig = T.ImpostorNet
+    if arch == "texgeo":
+        TG = archs.texgeo_module()
+        T.ImpostorNet = lambda base=32, _sh=sh: TG.TextureGeometryNet(
+            base=_sh["base"], c=_sh["c"], widths=_sh["widths"], signature_dim=_sh["signature_dim"],
+            cond_dim=_sh["cond_dim"], view_freqs=_sh["view_freqs"])
+    try:
+        r = V.Renderer(ns)
+    finally:
+        T.ImpostorNet = orig
+    rng = np.random.default_rng(0)
+    names = [x for x in r.names if r.split.get(x) != "flagged"] or list(r.names)
+    names = [names[i] for i in rng.permutation(len(names))[:8]]            # a handful of assets, several views each
+    per = max(1, -(-n // len(names)))
+    dev, frames = r.dev, []
+    for name in names:
+        r.set_asset(name)
+        asset = r.asset
+        for _ in range(per):
+            if len(frames) >= n:
+                break
+            q = V.azel_to_dir(float(rng.uniform(0, 360)), float(rng.uniform(-70, 70)))
+            idx, bary, valid = asset.sel.select(q, K)
+            trot = T.camera_axes((-q)[None])[0][0]
+            it = torch.as_tensor(idx, dtype=torch.long, device=dev)
+            t = lambda x, dt: torch.as_tensor(np.array(x), dtype=dt, device=dev)[None]
+            g = dict(src_rgb=(asset.pad[it].float() / 255.0)[None], src_nrm=asset.nrm[it].float()[None],
+                     src_depth=asset.depth[it].float()[None], src_mask=asset.mask[it].float()[None],
+                     src_pos=asset.pos[it][None], src_rot=asset.rot[it][None],
+                     src_bary=t(bary, torch.float32), src_valid=t(valid, torch.bool),
+                     tgt_pos=t(2.5 * q, torch.float32), tgt_rot=t(trot, torch.float32))
+            with torch.no_grad():
+                w = T.warp_sources(g, K, r.geom, r.vis_tol)
+            frames.append(tuple(w[k].detach().float().cpu().numpy().astype(np.float16) for k in ("feats", "glob", "vv", "wrgb", "wnrm")))
+    return frames
+
+
+def sig_calib_frames(sigs, S, n, dev=None):
+    """Calibration inputs for the signature decoder: real baked signatures x random viewpoints (same camera construction as the export)."""
+    rng = np.random.default_rng(0)
+    names = sorted(sigs)
+    frames = []
+    for i in range(n):
+        el, az = np.radians(rng.uniform(-70, 70)), np.radians(rng.uniform(0, 360))
+        z = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+        yv = np.array([0.0, 0.0, 1.0]) - z[2] * z
+        yv /= max(np.linalg.norm(yv), 1e-9)
+        rot = np.stack([np.cross(yv, z), yv, z], axis=1)
+        view = S.view_vector(torch.tensor(2.5 * z, dtype=torch.float32)[None], torch.tensor(rot, dtype=torch.float32)[None])
+        sig = np.asarray(sigs[names[i % len(names)]], dtype=np.float32).reshape(1, -1)
+        frames.append((sig.astype(np.float16), view.cpu().numpy().astype(np.float16)))
+    return frames
+
+
+def int8_quantize(fp_onnx, out_onnx, names_in, names_out, frames, method, keep):
+    """fp32 ONNX (fp16 I/O) -> QDQ int8 ONNX via onnxruntime static quantization. Returns a dict for the meta file.
+    TensorRT wants symmetric int8 activations and symmetric (per-channel) weights, with explicit Q/DQ nodes."""
+    import onnx
+    import onnxruntime as ort
+    from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static
+
+    ops = ("Conv", "Gemm", "MatMul")
+    m = onnx.load(str(fp_onnx))
+    cand = [n for n in m.graph.node if n.op_type in ops]
+    excl = [n.name for n in cand if n.name and any(p and p in n.name for p in keep)]
+    print(f"[int8] {len(cand) - len(excl)} of {len(cand)} Conv/Gemm/MatMul nodes get quantized, {len(excl)} stay fp32 (names containing {keep})")
+    if len(cand) == len(excl):
+        raise SystemExit("export_onnx: --int8_keep matches every Conv/Gemm/MatMul, nothing would be quantized")
+
+    class Reader(CalibrationDataReader):
+        def __init__(self):
+            self.it = iter([dict(zip(names_in, f)) for f in frames])
+
+        def get_next(self):
+            return next(self.it, None)
+
+    cm = dict(minmax=CalibrationMethod.MinMax, percentile=CalibrationMethod.Percentile, entropy=CalibrationMethod.Entropy)[method]
+    print(f"[int8] calibrating on {len(frames)} frames ({method}) ...")
+    quantize_static(str(fp_onnx), str(out_onnx), Reader(), quant_format=QuantFormat.QDQ, per_channel=True,
+                    activation_type=QuantType.QInt8, weight_type=QuantType.QInt8, calibrate_method=cm,
+                    op_types_to_quantize=list(ops), nodes_to_exclude=excl,
+                    extra_options={"ActivationSymmetric": True, "WeightSymmetric": True, "QuantizeBias": False})
+    mq = onnx.load(str(out_onnx))
+    nq = sum(1 for n in mq.graph.node if n.op_type == "QuantizeLinear")
+    print(f"[int8] wrote {out_onnx} ({Path(out_onnx).stat().st_size / 1e6:.1f} MB, {nq} QuantizeLinear nodes)")
+    # quantization error on real inputs: fp32 graph vs int8 graph in onnxruntime (CPU)
+    try:
+        sf = ort.InferenceSession(str(fp_onnx), providers=["CPUExecutionProvider"])
+        sq = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+        errs = {n: [] for n in names_out}
+        for f in frames[:4]:
+            feed = dict(zip(names_in, f))
+            for n, a_, b_ in zip(names_out, sf.run(None, feed), sq.run(None, feed)):
+                errs[n].append((a_.astype(np.float32), b_.astype(np.float32)))
+        for n, pairs in errs.items():
+            mse = float(np.mean([np.mean((a_ - b_) ** 2) for a_, b_ in pairs]))
+            mx = float(max(np.abs(a_ - b_).max() for a_, b_ in pairs))
+            psnr = f"  PSNR {10 * np.log10(1.0 / max(mse, 1e-12)):.1f} dB" if n == "rgb" else ""
+            print(f"[int8] int8 vs fp32  {n:12s} mean sq err {mse:.2e}  max|d| {mx:.4f}{psnr}")
+    except Exception as e:  # noqa
+        print(f"[int8] error report skipped ({type(e).__name__}: {str(e)[:160]})")
+    return dict(frames=len(frames), method=method, keep=list(keep), quantized_nodes=len(cand) - len(excl), fp32_nodes=len(excl))
+
+
 def out_path(template: str, res: int, n_res: int) -> Path:
     if "{res}" in template:
         return Path(template.replace("{res}", str(res)))
@@ -260,7 +377,10 @@ def main():
                     help="target camera resolution(s), comma separated (default: the checkpoint's training resolution). "
                          "Only --multires checkpoints are meant to run at other resolutions")
     ap.add_argument("--k", type=int, default=3, choices=[3, 6], help="source views per frame (6 needs a k_max=6 checkpoint)")
-    ap.add_argument("--precision", choices=["fp16", "fp32"], default="fp16")
+    ap.add_argument("--precision", choices=["fp16", "fp32", "int8"], default="fp16")
+    ap.add_argument("--calib_frames", type=int, default=64, help="int8: number of real calibration frames")
+    ap.add_argument("--calib_method", choices=["minmax", "percentile", "entropy"], default="percentile", help="int8: activation range estimator")
+    ap.add_argument("--int8_keep", default="h_,to_", help="int8: comma separated name patterns of Conv/Gemm/MatMul nodes kept in fp32 (default: the output heads)")
     ap.add_argument("--opset", type=int, default=17)
     ap.add_argument("--u0", choices=["split", "orig"], default="split",
                     help="split: u0 conv as conv(a)+conv(b) instead of conv(concat) (TensorRT NVRTC workaround); orig: unchanged")
@@ -334,6 +454,20 @@ def main():
     print(f"[export] {ck_path.name}: {archs.ARCH_LABEL[arch]} ({arch}), {'multires' if multires else 'standard'} model, source {src_res}px, "
           f"exporting target resolution(s) {res_list}, {a.precision}, K={a.k}, depth output {'on' if with_depth else 'off'}")
 
+    int8 = a.precision == "int8"
+    int8_frames = int8_info = None
+    if int8:
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime.quantization  # noqa: F401
+        except ImportError:
+            raise SystemExit("export_onnx: --precision int8 needs onnx and onnxruntime (pip install onnx onnxruntime)")
+        if not sig_model and not a.dynamic and any(r != src_res for r in res_list):
+            raise SystemExit(f"export_onnx: --precision int8 calibrates on full-frame warp inputs, so a static graph must be exported at the "
+                             f"source resolution ({src_res}px); use --dynamic for other sizes")
+        if not sig_model:                                  # before the export patches below change the network classes
+            int8_frames = collect_warp_calib(arch, ck_path, a, a.k, a.calib_frames, sh)
+            print(f"[int8] collected {len(int8_frames)} real calibration frames")
     net, _ = archs.build_net(arch, sd)
     net.eval()
     if arch == "impostor":
@@ -377,6 +511,9 @@ def main():
         view = S.view_vector(torch.tensor(q, dtype=torch.float32)[None], torch.tensor(rot, dtype=torch.float32)[None])
         sig0 = torch.tensor(next(iter(sigs.values())), dtype=torch.float32).view(1, -1)
         sig_args = (sig0.to(dev).half(), view.to(dev).half())
+        if int8:
+            int8_frames = sig_calib_frames(sigs, S, a.calib_frames)
+            print(f"[int8] built {len(int8_frames)} calibration frames (baked signatures x random viewpoints)")
 
     if sig_model:
         names_in = ["signature", "view"]
@@ -403,6 +540,16 @@ def main():
             except TypeError:
                 torch.onnx.export(wrap, args, str(out), **kw)
         print(f"[export] {out} ({out.stat().st_size / 1e6:.1f} MB), precision {a.precision}, K={K}, target {H}px, source {src_res}px")
+
+        if int8:
+            # the graph just written is the fp32 one (fp16 I/O); quantize it into the final file
+            fp_onnx = out.with_name(out.stem + ".fp32tmp.onnx")
+            out.replace(fp_onnx)
+            try:
+                int8_info = int8_quantize(fp_onnx, out, names_in, names_out, int8_frames, a.calib_method,
+                                          [p.strip() for p in a.int8_keep.split(",") if p.strip()])
+            finally:
+                fp_onnx.unlink(missing_ok=True)
 
         # sanity: ONNX Runtime must agree with PyTorch (optional dependency)
         if not a.no_verify:
@@ -431,6 +578,8 @@ def main():
                     best_val_psnr=float(best) if best is not None else None, split=split)
         if sig_model:
             meta.update(low_res=int(sh["low_res"]), view_dim=archs.VIEW_DIM, signatures=out.with_suffix(".signatures.json").name)
+        if int8_info:
+            meta["int8"] = int8_info
         mp = out.with_suffix(".meta.json")
         json.dump(meta, open(mp, "w"), indent=1)
         # the runner looks for <engine>.meta.json: it must share the stem of the .onnx / .engine

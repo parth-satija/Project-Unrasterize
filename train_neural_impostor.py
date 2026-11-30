@@ -327,6 +327,15 @@ def parse_args():
     p.add_argument("--w_grad", type=float, default=0.1)
     p.add_argument("--w_lpips", type=float, default=0.05)
     p.add_argument("--edge_w", type=float, default=4.0, help="extra BCE weight on silhouette boundary")
+    p.add_argument("--fg_perceptual", action="store_true",
+                   help="sharper-RGB loss set: LPIPS on the foreground only (rgb composited on the GROUND-TRUTH mask, so alpha and "
+                        "the white background no longer dilute it), + multi-scale gradient loss + extra L1 on the inner silhouette rim. "
+                        "Off = the previous losses, bit for bit. Pair with a higher --w_lpips (try 0.2-0.3).")
+    p.add_argument("--w_msgrad", type=float, default=0.1, help="--fg_perceptual: weight of the 3-scale foreground gradient loss")
+    p.add_argument("--rim_w", type=float, default=1.0, help="--fg_perceptual: weight of the extra L1 on the inner rim (3 px band inside the silhouette)")
+    p.add_argument("--halo_w", type=float, default=1.0,
+                   help="--fg_perceptual: weight of the L1 that ties rgb in a 5 px band OUTSIDE the silhouette to the nearest object colour "
+                        "(removes the bright edge fringe that shows as glow on non-white backgrounds); 0 disables")
     p.add_argument("--bg", type=float, nargs=3, default=[1.0, 1.0, 1.0],
                    help="background colour of the renders (current renders: white)")
     # data / validation
@@ -1356,6 +1365,20 @@ def _bg_tensor(cfg, device):
     return _BG_CACHE[key]
 
 
+def fg_pad(img, M, iters=5):
+    """Extend the foreground colour of `img` outwards by `iters` px (nearest-colour fill, like the padded source colour).
+    Seeded from the 1 px eroded mask so antialiased edge pixels (blended with the white background) do not leak.
+    Returns (padded image, validity mask); the outside band is (validity - M)."""
+    v = M * (1 - F.max_pool2d(1 - M, 3, 1, 1))
+    c = img * v
+    for _ in range(iters):
+        den, num = F.avg_pool2d(v, 3, 1, 1), F.avg_pool2d(c, 3, 1, 1)
+        new = (den > 1e-3).float() * (1 - v)
+        c = c + new * num / den.clamp_min(1e-6)
+        v = (v + new).clamp(max=1.0)
+    return c, v
+
+
 def compute_losses(out, g, cfg, lpips_fn=None):
     M = g["tgt_mask"].unsqueeze(1)
     gt, bg = g["tgt_rgb"], _bg_tensor(cfg, M.device)
@@ -1378,9 +1401,28 @@ def compute_losses(out, g, cfg, lpips_fn=None):
     L["grad"] = (gx(comp) - gx(gt)).abs().mean() + (gy(comp) - gy(gt)).abs().mean()
     total = (cfg.w_comp * L["comp"] + cfg.w_fg * L["fg"] + cfg.w_alpha * L["alpha"] + cfg.w_depth * L["depth"]
              + cfg.w_normal * L["normal"] + cfg.w_grad * L["grad"])
+    fgp = getattr(cfg, "fg_perceptual", False)
     if lpips_fn is not None and cfg.w_lpips > 0:
-        L["lpips"] = lpips_fn(comp * 2 - 1, gt * 2 - 1).mean()
+        # --fg_perceptual: judge rgb on the ground-truth silhouette, independent of alpha and the white background
+        lp_in = out["rgb"] * M + bg * (1 - M) if fgp else comp
+        L["lpips"] = lpips_fn(lp_in * 2 - 1, gt * 2 - 1).mean()
         total = total + cfg.w_lpips * L["lpips"]
+    if fgp:
+        ms, a, b = 0.0, out["rgb"] * M + bg * (1 - M), gt
+        for _ in range(3):
+            ms = ms + (gx(a) - gx(b)).abs().mean() + (gy(a) - gy(b)).abs().mean()
+            a, b = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)
+        L["msgrad"] = ms / 3
+        rim = M * F.max_pool2d(1 - M, 7, 1, 3)                      # fg pixels within 3 px of the silhouette edge
+        L["rim"] = ((out["rgb"] - gt).abs() * rim).sum() / (3 * rim.sum() + 1)
+        total = total + cfg.w_msgrad * L["msgrad"] + cfg.rim_w * L["rim"]
+        if cfg.halo_w > 0:
+            # root cause of edge glow: rgb OUTSIDE the silhouette is otherwise unsupervised (`fg` is masked, `comp` only sees
+            # alpha*rgb + (1-alpha)*white), so soft-alpha edge pixels keep a near-white rgb that glows on any non-white background
+            pad_gt, vb = fg_pad(gt, M)
+            band = (vb - M).clamp(0, 1)
+            L["halo"] = ((out["rgb"] - pad_gt).abs() * band).sum() / (3 * band.sum() + 1)
+            total = total + cfg.halo_w * L["halo"]
     L["total"] = total
     return L, comp
 
@@ -1414,7 +1456,7 @@ def iou(a, b):
 @torch.no_grad()
 def evaluate(model, loader, geom, cfg, device, K, max_batches, amp, save_path=None):
     model.eval()
-    acc = {k: [] for k in ["psnr", "psnr_fg", "iou", "depth_l1", "normal_deg",
+    acc = {k: [] for k in ["psnr", "psnr_fg", "iou", "depth_l1", "normal_deg", "glow_core", "glow_rim", "glow_halo", "glow_gain",
                            "base_nearest_psnr", "base_nearest_psnr_fg", "base_blend_psnr", "base_blend_psnr_fg", "base_blend_iou"]}
     shown = None
     for bi, b in enumerate(loader):
@@ -1437,6 +1479,20 @@ def evaluate(model, loader, geom, cfg, device, K, max_batches, amp, save_path=No
                                 / Md.flatten(1).sum(1).clamp_min(1)).cpu())
         cos = (out["nrm"] * g["tgt_nrm"]).sum(1, keepdim=True).clamp(-1, 1)
         acc["normal_deg"].append(((torch.rad2deg(torch.acos(cos)) * M).flatten(1).sum(1) / M.flatten(1).sum(1).clamp_min(1)).cpu())
+        # glow diagnostics (signed, + = prediction brighter than ground truth), luminance = channel mean:
+        #   glow_core = deep inside the silhouette, glow_rim = within 3 px inside the edge, glow_halo = 5 px outside the edge (vs nearest object colour),
+        #   glow_gain = predicted / true fg contrast (<1 = washed out)
+        dl = out["rgb"].mean(1, keepdim=True) - g["tgt_rgb"].mean(1, keepdim=True)
+        rim_m = M * F.max_pool2d(1 - M, 7, 1, 3)
+        core_m = M - rim_m
+        sb = lambda x, m: ((x * m).flatten(1).sum(1) / m.flatten(1).sum(1).clamp_min(1)).cpu()
+        acc["glow_core"].append(sb(dl, core_m))
+        acc["glow_rim"].append(sb(dl, rim_m))
+        pad_gt, vb = fg_pad(g["tgt_rgb"], M)
+        acc["glow_halo"].append(sb(out["rgb"].mean(1, keepdim=True) - pad_gt.mean(1, keepdim=True), (vb - M).clamp(0, 1)))
+        lp, lt = out["rgb"].mean(1, keepdim=True), g["tgt_rgb"].mean(1, keepdim=True)
+        sd = lambda x: ((((x - sb(x, M).to(x.device).view(-1, 1, 1, 1)) ** 2) * M).flatten(1).sum(1) / M.flatten(1).sum(1).clamp_min(1)).sqrt().cpu()
+        acc["glow_gain"].append(sd(lp) / sd(lt).clamp_min(1e-4))
         acc["base_nearest_psnr"].append(psnr(near, g["tgt_rgb"]).cpu())
         acc["base_nearest_psnr_fg"].append(psnr(near, g["tgt_rgb"], M).cpu())
         acc["base_blend_psnr"].append(psnr(blend, g["tgt_rgb"]).cpu())

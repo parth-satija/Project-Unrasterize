@@ -4,7 +4,8 @@
 //!   just re-points the pipeline's cached device pointers (`Ptrs`) at that asset's buffers, so the unchanged warp kernels
 //!   and the unchanged TensorRT engine render it. No copies, no engine re-binding.
 //! * `render_scene`: per frame: base pass (sky / floor / light cubes) -> for every visible object, far to near:
-//!   [params upload, clear, splat, close, warp, TensorRT, `k_sprite` composite] -> present. Executed eagerly (not as a
+//!   [only when its sprite is stale: params upload, clear, splat, close, warp, TensorRT, copy into the object's sprite slot;
+//!   always: `k_sprite` composite] -> present. Executed eagerly (not as a
 //!   CUDA graph) because the number of objects and their assets change every frame.
 use super::{cfg1d, dp, FrameParams, Pinned, Pipeline, MAX_HOLE_ITERS, NPARAMS};
 use crate::asset::{HostAsset, NCH};
@@ -37,7 +38,7 @@ pub const SP_OBJ: usize = SP_LIGHTS + MAX_LIGHTS * LIGHT_STRIDE;
 /// floats per object record (see k_sprite)
 pub const OBJ_STRIDE: usize = 20;
 /// most objects drawn per frame (the nearest ones)
-pub const MAX_OBJ: usize = 64;
+pub const MAX_OBJ: usize = 256;
 pub const SP_TOTAL: usize = SP_OBJ + MAX_OBJ * OBJ_STRIDE;
 /// largest scene image
 pub const MAX_SCENE_PX: usize = 1920 * 1080;
@@ -54,6 +55,12 @@ pub struct ObjDraw {
     pub rect: [i32; 4],
     /// k_sprite record
     pub rec: [f32; OBJ_STRIDE],
+    /// sprite cache slot that holds (or will hold) this object's network output between frames (see `SpriteCache` in scene.rs)
+    pub slot: usize,
+    /// the slot already holds a sprite that is good enough: skip warp + network, only composite it
+    pub reuse: bool,
+    /// identity of the cache entry (placement hash); bookkeeping for the CPU side only
+    pub key: u64,
 }
 
 pub struct SceneFrame {
@@ -63,6 +70,11 @@ pub struct SceneFrame {
     pub head: Vec<f32>,
     /// far to near
     pub objs: Vec<ObjDraw>,
+    /// hash of the settings the sprite cache depends on (resolutions, LOD, camera model); a change invalidates every sprite
+    pub cache_cfg: u64,
+    /// stale sprites that did not get a network pass this frame (over the per-frame budget): they get theirs in the next frames,
+    /// so the frame has to be repeated even if nothing else changes
+    pub deferred: usize,
 }
 
 #[allow(dead_code)] // buffers are held only to keep them alive
@@ -74,6 +86,20 @@ struct Resident {
     vrot: CudaSlice<f32>,
     /// raw, nrm16, depth16, vpos, vrot
     ptrs: [u64; 5],
+}
+
+/// One cached sprite: the network output (fp16 rgb, normal, alpha, depth) of an object's last warp + network run. The buffers
+/// hold `cap` pixels (>= the largest resolution rendered into this slot so far, squared); far objects run tiny LOD passes, so
+/// slots only grow when an object really needs more pixels. `filled` is false until a network pass has written it.
+#[allow(dead_code)] // buffers are held only to keep them alive
+struct Sprite {
+    rgb: CudaSlice<u16>,
+    nrm: CudaSlice<u16>,
+    alpha: CudaSlice<u16>,
+    depth: CudaSlice<u16>,
+    ptrs: [u64; 4],
+    cap: usize,
+    filled: bool,
 }
 
 pub struct SceneGpu {
@@ -92,6 +118,9 @@ pub struct SceneGpu {
     /// per output slot: scene block (SP_TOTAL floats) followed by MAX_OBJ frame-parameter blocks
     stage: Vec<Pinned<f32>>,
     residents: HashMap<String, Resident>,
+    f_copy: CudaFunction,
+    /// sprite cache, one optional slot per drawable object (allocated on first use)
+    sprites: Vec<Option<Sprite>>,
 }
 
 impl SceneGpu {
@@ -106,7 +135,7 @@ impl SceneGpu {
         for _ in 0..2 {
             stage.push(Pinned::<f32>::new(SP_TOTAL + MAX_OBJ * NPARAMS)?);
         }
-        Ok(Self { f_base: f("k_scene_base")?, f_sprite: f("k_sprite")?, f_present: f("k_scene_present")?, sc, sz, sp, sc_ptr, sz_ptr, sp_ptr, stage, residents: HashMap::new() })
+        Ok(Self { f_base: f("k_scene_base")?, f_sprite: f("k_sprite")?, f_present: f("k_scene_present")?, sc, sz, sp, sc_ptr, sz_ptr, sp_ptr, stage, residents: HashMap::new(), f_copy: f("k_copy_u16")?, sprites: (0..MAX_OBJ).map(|_| None).collect() })
     }
 }
 
@@ -122,6 +151,46 @@ impl Pipeline {
     pub fn drop_resident(&mut self, name: &str) {
         let _ = self.stream.synchronize();
         self.scene.residents.remove(name);
+    }
+
+    /// Device pointers of sprite slot `slot` (rgb, normal, alpha, depth), big enough for a `res` x `res` sprite. Allocated on first use
+    /// and re-allocated (empty) when a bigger sprite is needed; capacity grows with headroom because a new allocation stalls the GPU.
+    fn sprite_ptrs(&mut self, slot: usize, res: usize) -> Result<[u64; 4]> {
+        let need = res * res;
+        let have = self.scene.sprites[slot].as_ref().map_or(0, |s| s.cap);
+        if have < need {
+            self.ctx.bind_to_thread()?;
+            let hw_max = self.src_res * self.src_res;
+            // Slots start at a size that holds the sprites of far and medium objects; a slot that ever needs more (a near object)
+            // jumps straight to the full size, so a slot is re-allocated at most once instead of at every LOD step.
+            let base = (128 * 128).min(hw_max);
+            let cap = if need <= base { base } else { hw_max.max(need) };
+            if self.scene.sprites[slot].is_some() {
+                self.stream.synchronize()?; // queued kernels may still read the old buffers
+            }
+            let st = self.stream.clone();
+            let rgb = st.alloc_zeros::<u16>(3 * cap)?;
+            let nrm = st.alloc_zeros::<u16>(3 * cap)?;
+            let alpha = st.alloc_zeros::<u16>(cap)?;
+            let depth = st.alloc_zeros::<u16>(cap)?;
+            let ptrs = [dp(&rgb, &st), dp(&nrm, &st), dp(&alpha, &st), dp(&depth, &st)];
+            self.scene.sprites[slot] = Some(Sprite { rgb, nrm, alpha, depth, ptrs, cap, filled: false });
+        }
+        self.scene.sprites[slot].as_ref().map(|s| s.ptrs).ok_or_else(|| anyhow!("sprite slot {slot} missing"))
+    }
+
+    /// Does this sprite slot hold the output of a completed network pass?
+    pub fn sprite_filled(&self, slot: usize) -> bool {
+        self.scene.sprites.get(slot).and_then(|s| s.as_ref()).map_or(false, |s| s.filled)
+    }
+
+    /// device-to-device fp16 copy of `n` elements
+    fn copy_u16(&self, src: u64, dst: u64, n: usize) -> Result<()> {
+        let ni = n as i32;
+        let mut b = self.stream.launch_builder(&self.scene.f_copy);
+        b.arg(&src).arg(&dst).arg(&ni);
+        unsafe { b.launch(cfg1d(n, 1))? };
+        Ok(())
     }
 
     /// Loads / initialises the engine for every resolution in `rs` (one eager network pass each) so the first scene frame that
@@ -255,16 +324,38 @@ impl Pipeline {
             b.arg(&sp).arg(&sc).arg(&sz);
             unsafe { b.launch(cfg2d(w, h))? };
         }
+        // 1) Network passes for the objects whose sprite is stale or new, grouped by resolution. Every sprite ends up in its own
+        // slot, so the order of the passes does not matter, and on a dynamic engine each change of resolution re-binds all shapes,
+        // which costs far more than the pass of a small sprite. (Compositing below still goes far to near.)
+        let mut order: Vec<usize> = Vec::new();
+        let mut spr: Vec<Option<[u64; 4]>> = vec![None; nobj];
         for (i, o) in f.objs.iter().enumerate().take(nobj) {
-            let ptrs = match self.scene.residents.get(&o.asset) {
-                Some(r) => r.ptrs,
-                None => continue,
-            };
             let [x0, y0, x1, y1] = o.rect;
-            let (bw, bh) = ((x1 - x0).max(0), (y1 - y0).max(0));
-            if bw == 0 || bh == 0 {
+            if x1 <= x0 || y1 <= y0 {
                 continue;
             }
+            if o.slot >= MAX_OBJ {
+                bail!("sprite slot {} is out of range (max {MAX_OBJ})", o.slot);
+            }
+            spr[i] = Some(self.sprite_ptrs(o.slot, o.res)?);
+            let have = self.scene.sprites[o.slot].as_ref().map_or(false, |s| s.filled);
+            if !(o.reuse && have) {
+                order.push(i);
+            }
+        }
+        order.sort_by_key(|&i| f.objs[i].res);
+        for &i in &order {
+            let o = &f.objs[i];
+            let Some(sprite) = spr[i] else { continue };
+            let ptrs = match self.scene.residents.get(&o.asset) {
+                Some(r) => r.ptrs,
+                None => {
+                    if let Some(s) = self.scene.sprites[o.slot].as_mut() {
+                        s.filled = false;
+                    }
+                    continue;
+                }
+            };
             self.p.raw = ptrs[0];
             self.p.nrm16 = ptrs[1];
             self.p.depth16 = ptrs[2];
@@ -272,8 +363,7 @@ impl Pipeline {
             self.p.vrot = ptrs[4];
             self.hole_iters = o.hole_iters.clamp(2, MAX_HOLE_ITERS);
             if o.res != self.res {
-                // per-object resolution: a dynamic engine just re-binds its shapes; static engines are separate files (lazy-loaded).
-                // Objects are drawn far -> near, so the resolution mostly rises along the frame: few switches per frame.
+                // per-object resolution: a dynamic engine just re-binds its shapes; static engines are separate files (lazy-loaded)
                 self.ensure_engine(o.res)?;
                 self.res = o.res;
             }
@@ -281,11 +371,27 @@ impl Pipeline {
                 result::memcpy_htod_async(self.p.params, &self.scene.stage[slot].as_slice()[SP_TOTAL + i * NPARAMS..SP_TOTAL + (i + 1) * NPARAMS], cu)?;
             }
             self.run_net_stages(&mut |_| Ok(()))?;
+            let n = o.res * o.res;
+            self.copy_u16(self.p.o_rgb, sprite[0], 3 * n)?;
+            self.copy_u16(self.p.o_nrm, sprite[1], 3 * n)?;
+            self.copy_u16(self.p.o_alpha, sprite[2], n)?;
+            self.copy_u16(self.p.o_depth, sprite[3], n)?;
+            if let Some(s) = self.scene.sprites[o.slot].as_mut() {
+                s.filled = true;
+            }
+        }
+        // 2) Composite every object, far to near, from its own sprite slot (fresh or reused; the sprite's resolution is o.res).
+        for (i, o) in f.objs.iter().enumerate().take(nobj) {
+            let Some(sprite) = spr[i] else { continue };
+            if !self.scene.sprites[o.slot].as_ref().map_or(false, |s| s.filled) {
+                continue;
+            }
+            let [x0, y0, x1, y1] = o.rect;
+            let (bw, bh) = ((x1 - x0).max(0), (y1 - y0).max(0));
             let obj_ptr = sp + ((SP_OBJ + i * OBJ_STRIDE) * std::mem::size_of::<f32>()) as u64;
-            let wt = self.res as i32;
-            let p = &self.p;
+            let wt = o.res as i32;
             let mut b = self.stream.launch_builder(&self.scene.f_sprite);
-            b.arg(&sp).arg(&obj_ptr).arg(&p.o_rgb).arg(&p.o_nrm).arg(&p.o_alpha).arg(&p.o_depth).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh);
+            b.arg(&sp).arg(&obj_ptr).arg(&sprite[0]).arg(&sprite[1]).arg(&sprite[2]).arg(&sprite[3]).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh);
             unsafe { b.launch(cfg2d(bw as usize, bh as usize))? };
         }
         {

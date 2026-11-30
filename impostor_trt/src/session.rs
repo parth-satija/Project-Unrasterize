@@ -9,7 +9,7 @@
 use crate::asset::{self, HostAsset};
 use crate::geom::{azel_to_dir, camera_axes, dot, scale, V3};
 use crate::pipeline::{DispCfg, FrameParams, Meta, Pipeline};
-use crate::scene::{BuildParams, Item, SceneState};
+use crate::scene::{BuildParams, Item, Rng, SceneState};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,8 @@ pub struct Session {
     next_slot: usize,
     last_tick: Instant,
     last_frame: Instant,
+    /// `render_scene_on_demand`: key of the last scene frame that was submitted
+    scene_key_last: Option<u64>,
 }
 
 fn max_views(cache_dir: &Path, names: &[String]) -> Result<usize> {
@@ -175,7 +177,7 @@ impl Session {
             chan: 0, src: 0, snap: false, hold: true, smooth: true, tile: tile.max(64),
             crop: CropMode::Tight, loosen: 0.0, dirty: true,
             fps: 0.0, gpu_ms: 0.0, last_info: String::new(), world: SceneState::new(), scene_mode: false, lod: true, lod_scale: 1.0,
-            pending: None, next_slot: 0, last_tick: now, last_frame: now,
+            pending: None, next_slot: 0, last_tick: now, last_frame: now, scene_key_last: None,
         };
         let c = s.disp_cfg();
         s.pipe.set_display(c)?;
@@ -328,6 +330,12 @@ impl Session {
 
     /// Makes `name` drawable in scene mode: decodes it and uploads it to its own VRAM buffers.
     pub fn ensure_resident(&mut self, name: &str) -> Result<()> {
+        self.ensure_resident_keep(name, &[])
+    }
+
+    /// `ensure_resident`, but the assets in `keep` are never freed to make room (they may not be placed yet, so nothing else says
+    /// they are in use).
+    pub fn ensure_resident_keep(&mut self, name: &str, keep: &[String]) -> Result<()> {
         if self.world.hosts.contains_key(name) && self.pipe.has_resident(name) {
             return Ok(());
         }
@@ -335,6 +343,7 @@ impl Session {
         if self.world.hosts.len() >= MAX_RESIDENT {
             // free assets nothing uses
             let mut used: Vec<String> = self.world.names_used();
+            used.extend(keep.iter().cloned());
             if let Item::Asset(n) = &self.world.item {
                 used.push(n.clone());
             }
@@ -342,6 +351,7 @@ impl Session {
             for n in unused {
                 self.pipe.drop_resident(&n);
                 self.world.hosts.remove(&n);
+                self.world.sprites.drop_asset(&n);
             }
             if self.world.hosts.len() >= MAX_RESIDENT {
                 bail!("scene mode keeps at most {MAX_RESIDENT} different assets in memory; remove all placed copies of one first");
@@ -351,7 +361,60 @@ impl Session {
         self.pipe.add_resident(&a)?;
         a.raw = Vec::new(); // the pixels live on the GPU now
         self.world.hosts.insert(name.to_string(), a);
+        self.dirty = true;
         Ok(())
+    }
+
+    /// Fills the world with random assets around the player, band by band (`world.populate`). Returns (placed, wanted).
+    /// The assets come from a random subset of the cache: the ones already placed (when the scene is kept) topped up with random
+    /// ones, at most `variety`, because only MAX_RESIDENT different assets fit in VRAM (and the selected item stays resident too).
+    pub fn populate(&mut self) -> Result<(usize, usize)> {
+        let cfg = self.world.populate.clone();
+        let wanted: usize = cfg.bands.iter().map(|b| b.count).sum();
+        if wanted == 0 {
+            return Ok((0, 0));
+        }
+        let _ = self.flush()?;
+        if cfg.clear_first {
+            self.world.scene.objects.clear();
+        }
+        let seed = if cfg.seed != 0 {
+            cfg.seed
+        } else {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+        };
+        let mut rng = Rng::new(seed);
+        let mut pool: Vec<String> = self.world.names_used();
+        let reserve = match &self.world.item {
+            Item::Asset(n) if !n.is_empty() && !pool.contains(n) => 1,
+            _ => 0,
+        };
+        let want = cfg.variety.clamp(1, MAX_RESIDENT.saturating_sub(reserve).max(1));
+        let mut others: Vec<String> = self.names.iter().filter(|n| !pool.contains(*n)).cloned().collect();
+        rng.shuffle(&mut others);
+        while pool.len() < want {
+            match others.pop() {
+                Some(n) => pool.push(n),
+                None => break,
+            }
+        }
+        // load them all, protecting each from being evicted by the next; an asset that fails to load is simply left out
+        let mut loaded: Vec<String> = Vec::new();
+        let mut first_err: Option<anyhow::Error> = None;
+        for n in pool.clone() {
+            match self.ensure_resident_keep(&n, &pool) {
+                Ok(()) => loaded.push(n),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if loaded.is_empty() {
+            return Err(first_err.unwrap_or_else(|| anyhow::anyhow!("no assets to populate the scene with")));
+        }
+        let placed = self.world.populate_objects(&cfg, &loaded, &mut rng);
+        self.dirty = true;
+        Ok((placed, wanted))
     }
 
     pub fn enter_scene(&mut self) -> Result<()> {
@@ -407,6 +470,7 @@ impl Session {
 
     /// Renders one first-person scene frame of `w` x `h` pixels (pipelined like `render`).
     pub fn render_scene(&mut self, w: u32, h: u32) -> Result<Option<Shown>> {
+        let t_frame = Instant::now();
         let bp = BuildParams {
             w, h, h_full: self.meta.h_full(), k: self.meta.k, multires: self.multires, res: self.pipe.res, src_res: self.pipe.src_res,
             res_list: self.scene_ladder(), lod_scale: self.lod_scale as f64,
@@ -415,23 +479,60 @@ impl Session {
         let slot = self.next_slot;
         self.next_slot ^= 1;
         self.pipe.render_scene(&frame, slot)?;
+        {
+            // remember which sprites the GPU now holds, so the next frames can skip the network for objects that did not change
+            let pipe = &self.pipe;
+            self.world.commit_sprites(&frame, |s| pipe.sprite_filled(s));
+        }
         let cur = Pending { slot, w, h, info: Info { view: -1, offset: 0.0, sources: Vec::new() } };
         let shown = match self.pending.replace(cur) {
             Some(prev) => Some(self.present(prev)?),
             None => None,
         };
+        // what this frame cost: building it, issuing it, and waiting for the previous frame's GPU work (not vsync, not the UI)
+        let work_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
+        self.world.adapt_pass_budget(work_ms, frame.deferred);
         let mut hist: BTreeMap<usize, usize> = BTreeMap::new();
         for o in &frame.objs {
             *hist.entry(o.res).or_insert(0) += 1;
         }
         let lod = hist.iter().map(|(r, n)| format!("{n}x{r}")).collect::<Vec<_>>().join(" ");
-        self.last_info = format!("{} objects drawn [{}px], {} light blocks", frame.objs.len(), lod, self.world.scene.lights.len());
-        self.dirty = false;
+        let rendered = frame.objs.iter().filter(|o| !o.reuse).count();
+        let cap = if self.world.frame_ms_target > 0.0 { format!(" / max {:.0}", self.world.frame_ms_target) } else { String::new() };
+        self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.world.work_ms, cap, self.world.scene.lights.len());
+        // sprites over this frame's pass budget are still waiting: keep rendering until they have had their turn, even if the view
+        // itself stands still (render_scene_on_demand would otherwise see an unchanged scene and stop)
+        self.dirty = frame.deferred > 0;
         let now = Instant::now();
         let ft = now.duration_since(self.last_frame).as_secs_f64().max(1e-6);
         self.last_frame = now;
-        self.fps = if self.fps == 0.0 { 1.0 / ft } else { self.fps * 0.95 + 0.05 / ft };
+        if ft < 0.25 {
+            // a longer gap means the scene sat idle (frames are only drawn on demand), which is not a frame time
+            self.fps = if self.fps == 0.0 { 1.0 / ft } else { self.fps * 0.95 + 0.05 / ft };
+        }
         Ok(shown)
+    }
+
+    /// Everything `render_scene` draws from, as one number: window size, LOD settings and the whole world.
+    fn scene_key(&self, w: u32, h: u32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (w, h, self.meta.k, self.multires, self.pipe.res, self.pipe.src_res, self.lod, self.lod_scale.to_bits(), self.scene_ladder(), self.world.fingerprint()).hash(&mut hs);
+        hs.finish()
+    }
+
+    /// `render_scene`, but only when something that decides the image changed since the last submitted frame (or `dirty` was
+    /// raised). Otherwise nothing is submitted and the GPU stays idle; the last submitted frame is flushed to the caller instead.
+    /// Returns (frame to show, whether a frame was submitted). After a submit, call again once more: the pipeline hands back
+    /// frame N-1 first, and the next call (unchanged state) flushes frame N.
+    pub fn render_scene_on_demand(&mut self, w: u32, h: u32) -> Result<(Option<Shown>, bool)> {
+        let key = self.scene_key(w, h);
+        if !self.dirty && self.scene_key_last == Some(key) {
+            return Ok((self.flush()?, false));
+        }
+        let shown = self.render_scene(w, h)?;
+        self.scene_key_last = Some(key);
+        Ok((shown, true))
     }
 
     /// Call when the animation clock should restart (e.g. auto-orbit toggled on).

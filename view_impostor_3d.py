@@ -176,6 +176,9 @@ class Renderer:
         self.dev = T.setup_device(None)
         self.amp = self.dev.type == "cuda"
         self.lock = threading.RLock()
+        self.frame_cache = False          # server only: an identical request is answered from the last frame, no GPU work
+        self._last = None                 # (signature, encoded bytes, meta) of the last frame produced
+        self._frame_id = 0
 
         ck_path = Path(T.norm_path(a.ckpt)) if a.ckpt else None
         if ck_path is None:
@@ -435,6 +438,10 @@ class Renderer:
                 items.append((a, tpos, trot, idx, bary, valid))
                 ts.append(t)
                 offs.append(math.degrees(math.acos(float(np.clip(a.dirs[t] @ qa, -1.0, 1.0)))))
+            sig = (tuple(x.name for x in act), mode, source, K, bool(snap), bool(snap) and bool(hold), tuple(ts),
+                   None if snap else (tuple(np.round(q, 6)), round(dist, 4)))
+            if self.frame_cache and self._last is not None and self._last[0] == sig:
+                return self._last[1], dict(self._last[2], cached=True)   # identical frame: no warp, no network, no encode
             o = self.forward_batch(items, K)
             arr, pc, pr, gc, gr = self.panels(o, act, ts, mode, source)   # .cpu() synchronises the GPU
             t1 = time.perf_counter()
@@ -447,12 +454,19 @@ class Renderer:
             Image.fromarray(arr).save(buf, "JPEG", quality=self.quality, subsampling=0)   # 4:4:4: no colour fringing on normals
             ctype = "image/jpeg"
         t2 = time.perf_counter()
-        return buf.getvalue(), dict(ms=(t2 - t0) * 1000.0, gpu_ms=(t1 - t0) * 1000.0, enc_ms=(t2 - t1) * 1000.0,
+        data = buf.getvalue()
+        meta = dict(ms=(t2 - t0) * 1000.0, gpu_ms=(t1 - t0) * 1000.0, enc_ms=(t2 - t1) * 1000.0,
                                     ctype=ctype, src=[int(a.ids[i]) for i, v in zip(idx, valid) if v],
                                     view=int(a.ids[t]), offset=offs[0], layout=f"{pc},{pr},{gc},{gr}",
                                     names=[x.name for x in act], views=[int(x.ids[u]) for x, u in zip(act, ts)], offsets=offs,
                                     view_az=math.degrees(math.atan2(a.dirs[t][1], a.dirs[t][0])),
                                     view_el=math.degrees(math.asin(float(np.clip(a.dirs[t][2], -1, 1)))))
+        with self.lock:
+            self._frame_id += 1
+            meta["frame_id"] = self._frame_id
+            if self.frame_cache:
+                self._last = (sig, data, meta)
+        return data, meta
 
     def info(self):
         a = self.asset
@@ -554,6 +568,11 @@ const S = { ...DEF, mode: 'rgb', source: 'neural', snap: false, hold: true, k: 3
             info: null, gpu: 0, enc: 0, rtt: 0, fps: 0, src: '', err: '', view: '', off: 0, vaz: 0, vel: 0 };
 const cv = $('cv'), ctx = cv.getContext('2d');
 let lastFrame = performance.now(), lastTick = performance.now();
+// Strictly on demand: nothing is scheduled, polled or drawn unless the view changed (or auto-orbit is on).
+// Setting S.dirty = true schedules exactly one pump on the next screen refresh; with nothing dirty there is no loop at all.
+let _dirty = false, _pending = false;
+Object.defineProperty(S, 'dirty', { get: () => _dirty, set: v => { _dirty = v; if (v) schedule(); } });
+function schedule() { if (_pending) return; _pending = true; requestAnimationFrame(() => { _pending = false; pump(); }); }
 
 async function jget(url) {
   const r = await fetch(url);
@@ -566,7 +585,7 @@ function status() {
   const far = Math.abs(S.dist - (i.dist_train || 2.5)) > 0.05 ? '  (dist != training distance: extrapolating)' : '';
   const t = S.err ? 'error: ' + S.err :
     `${(i.active && i.active.length > 1) ? i.active.length + ' assets: ' + i.active.join(' ') : (i.asset || '-')} | az ${S.az.toFixed(0)} el ${S.el.toFixed(0)} dist ${S.dist.toFixed(2)}R${far}\\n` +
-    `view ${S.view || '-'} (${S.off.toFixed(1)}° off${S.snap ? ', snapped' + (S.hold ? ', held out' : ', NOT held out') : ''}) | sources ${S.src || '-'} | K=${S.k} | ${S.nAct > 1 ? S.nAct + ' assets, ' : ''}gpu ${S.gpu.toFixed(1)} ms${S.nAct > 1 ? ' (' + (S.gpu / S.nAct).toFixed(1) + '/asset)' : ''}, encode ${S.enc.toFixed(1)} ms, latency ${S.rtt.toFixed(0)} ms | ${S.fps.toFixed(0)} fps | ` +
+    `view ${S.view || '-'} (${S.off.toFixed(1)}° off${S.snap ? ', snapped' + (S.hold ? ', held out' : ', NOT held out') : ''}) | sources ${S.src || '-'} | K=${S.k} | ${S.nAct > 1 ? S.nAct + ' assets, ' : ''}gpu ${S.gpu.toFixed(1)} ms${S.nAct > 1 ? ' (' + (S.gpu / S.nAct).toFixed(1) + '/asset)' : ''}, encode ${S.enc.toFixed(1)} ms, latency ${S.rtt.toFixed(0)} ms | ${S.auto ? S.fps.toFixed(0) + ' fps | ' : ''}` +
     `${i.ckpt || ''} step ${i.step ?? '?'} (${i.weights || ''}) on ${i.device || ''}`;
   const el = $('status'); el.textContent = S.loading ? 'loading asset ...' : t; el.classList.toggle('err', !!S.err);
 }
@@ -602,7 +621,7 @@ function labels(req, names, views, offs, lay) {
   });
   $('labels').innerHTML = out.join('');
 }
-const MAX_INFLIGHT = 2;
+const MAX_INFLIGHT = 1;   // latest state wins: never render a frame that a newer state has already made obsolete
 let seq = 0, drawn = 0, inflight = 0;
 async function frame() {
   const my = ++seq; inflight++;
@@ -610,32 +629,48 @@ async function frame() {
   try {
     const req = { mode: S.mode, source: S.source };     // what THIS frame shows (settings may change while it is in flight)
     const u = `/api/render?az=${S.az.toFixed(2)}&el=${S.el.toFixed(2)}&dist=${S.dist.toFixed(3)}&mode=${S.mode}&k=${S.k}` +
-              `&src=${S.source}&snap=${S.snap ? 1 : 0}&hold=${S.hold ? 1 : 0}&s=${my}`;
+              `&src=${S.source}&snap=${S.snap ? 1 : 0}&hold=${S.hold ? 1 : 0}&last=${S.frameId || ''}`;
     const r = await jget(u);
+    if (r.status === 204) { S.err = ''; inflight--; status(); pump(); return; }   // server: identical frame, already on screen
     const gpu = +r.headers.get('X-Gpu-Ms'), enc = +r.headers.get('X-Enc-Ms'), src = (r.headers.get('X-Sources') || '').split(',').join(' ');
     const view = r.headers.get('X-View'), off = +r.headers.get('X-Offset'), vaz = +r.headers.get('X-View-Az'), vel = +r.headers.get('X-View-El');
     const names = (r.headers.get('X-Assets') || '').split(','), views = (r.headers.get('X-Views') || '').split(','),
           offs = (r.headers.get('X-Offsets') || '').split(',').map(Number), lay = (r.headers.get('X-Layout') || '1,1,1,1').split(',').map(Number);
     const bmp = await createImageBitmap(await r.blob());
     if (my > drawn) {
-      drawn = my;
+      drawn = my; S.frameId = r.headers.get('X-Frame-Id');
       if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
       ctx.drawImage(bmp, 0, 0); layout();
       const now = performance.now();
       S.gpu = gpu; S.enc = enc; S.src = src; S.rtt = now - t0; S.err = '';
       S.view = view; S.off = off; S.vaz = vaz; S.vel = vel; S.nAct = names.length; labels(req, names, views, offs, lay);
-      S.fps = S.fps ? 0.9 * S.fps + 0.1 * 1000 / Math.max(now - lastFrame, 0.5) : 10; lastFrame = now;
+      S.fps = S.auto ? (S.fps ? 0.9 * S.fps + 0.1 * 1000 / Math.max(now - lastFrame, 0.5) : 10) : 0; lastFrame = now;
     }
     bmp.close();
-  } catch (e) { S.err = e.message; S.auto = false; S.dirty = false; $('auto').checked = false; }
+  } catch (e) { S.err = e.message; S.auto = false; S.dirty = false; S.lastKey = null; $('auto').checked = false; }
   inflight--; status(); pump();
 }
-function pump() {
-  const now = performance.now(), dt = (now - lastTick) / 1000; lastTick = now;
-  if (S.auto) { S.az += 40 * dt; wrap(); }
-  while (!S.loading && inflight < MAX_INFLIGHT && (S.dirty || S.auto)) { S.dirty = false; frame(); }
+// Everything that decides what a frame looks like. A request whose key equals the last one issued is skipped entirely
+// (clamped drag / wheel / arrow, reset while already at default, re-selecting the same mode, 'Hold out' while not snapped ...).
+function stateKey() {
+  return [S.az.toFixed(2), S.el.toFixed(2), S.dist.toFixed(3), S.mode, S.k, S.source, S.snap ? 1 : 0, S.snap && S.hold ? 1 : 0,
+          (S.info && S.info.active || []).join(',')].join('|');
 }
-function loop() { pump(); requestAnimationFrame(loop); }
+function setAuto(on) {
+  S.auto = on; $('auto').checked = on;
+  if (on) { lastTick = performance.now(); S.fps = 0; S.dirty = true; }
+}
+function pump() {
+  if (!S.ready || S.loading || document.hidden) return;          // hidden tab: draw nothing (resumes on visibilitychange)
+  const now = performance.now(), dt = Math.min((now - lastTick) / 1000, 0.1); lastTick = now;
+  if (S.auto && inflight === 0) { S.az += 40 * dt; wrap(); _dirty = true; }
+  if (inflight >= MAX_INFLIGHT || !_dirty) return;               // a finishing frame calls pump() again
+  _dirty = false;
+  const key = stateKey();
+  if (key === S.lastKey) return;                                 // nothing visible changed: no request, no draw
+  S.lastKey = key;
+  frame();
+}
 // Which assets make up the tiles: the chosen asset + the next N-1 in list order (wrapping), or the held-out ones.
 function pickTiles(start) {
   const all = S.info.assets;
@@ -692,10 +727,11 @@ $('asset').addEventListener('change', e => loadAsset(e.target.value));
 $('ntiles').addEventListener('change', e => { S.n = e.target.value; loadAsset($('asset').value); e.target.blur(); });
 $('scale').addEventListener('change', e => { S.scale = +e.target.value; layout(); e.target.blur(); });
 $('k').addEventListener('change', e => { S.k = +e.target.value; S.dirty = true; e.target.blur(); });
-$('auto').addEventListener('change', e => { S.auto = e.target.checked; });
+$('auto').addEventListener('change', e => { setAuto(e.target.checked); });
 $('px').addEventListener('change', e => { cv.classList.toggle('px', e.target.checked); });
 $('reset').addEventListener('click', reset);
 addEventListener('resize', layout);
+addEventListener('visibilitychange', () => { lastTick = performance.now(); if (!document.hidden) schedule(); });
 addEventListener('keydown', e => {
   if (e.target.tagName === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
@@ -706,7 +742,7 @@ addEventListener('keydown', e => {
   else if (k === 'v') setSnap(!S.snap);
   else if (k === 'arrowleft') { S.az += 5; wrap(); S.dirty = true; } else if (k === 'arrowright') { S.az -= 5; wrap(); S.dirty = true; }
   else if (k === 'arrowup') { S.el = Math.min(88, S.el + 5); S.dirty = true; } else if (k === 'arrowdown') { S.el = Math.max(-88, S.el - 5); S.dirty = true; }
-  else if (k === ' ') { S.auto = !S.auto; $('auto').checked = S.auto; }
+  else if (k === ' ') { setAuto(!S.auto); }
   else if (k === 'r') reset(); else if (k === 'p') { $('px').checked = !$('px').checked; cv.classList.toggle('px', $('px').checked); }
   else if (k === '[') stepAsset(-1); else if (k === ']') stepAsset(1);
   else return;
@@ -723,7 +759,7 @@ addEventListener('keydown', e => {
     $('ntiles').value = S.n;
     if (S.info.k_max >= 6) $('kwrap').style.display = '';
   } catch (e) { S.err = e.message; }
-  status(); requestAnimationFrame(loop);
+  S.ready = !S.err; status(); S.dirty = true;       // the one initial draw
 })();
 </script></body></html>
 """
@@ -771,8 +807,11 @@ def make_handler(r):
                     img, meta = r.render(float(q.get("az", 0)), float(q.get("el", 0)), float(q.get("dist", DIST_TRAIN)),
                                          q.get("mode", "rgb"), int(q.get("k", r.k)), source=q.get("src", "neural"),
                                          snap=q.get("snap") == "1", hold=q.get("hold", "1") == "1")
+                    if meta.get("cached") and q.get("last") == str(meta["frame_id"]):
+                        self._send(204, b"", "text/plain", {"X-Frame-Id": meta["frame_id"]})   # already on screen
+                        return
                     self._send(200, img, meta.get("ctype", "image/png"),
-                               {"X-Gpu-Ms": f"{meta.get('gpu_ms', 0):.1f}", "X-Enc-Ms": f"{meta.get('enc_ms', 0):.1f}",
+                               {"X-Frame-Id": meta["frame_id"], "X-Gpu-Ms": f"{meta.get('gpu_ms', 0):.1f}", "X-Enc-Ms": f"{meta.get('enc_ms', 0):.1f}",
                                 "X-Sources": ",".join(str(i) for i in meta["src"]), "X-View": meta["view"],
                                 "X-View-Az": f"{meta['view_az']:.1f}", "X-View-El": f"{meta['view_el']:.1f}",
                                 "X-Offset": f"{meta['offset']:.2f}", "X-Layout": meta["layout"],
@@ -953,6 +992,8 @@ def parse_args():
     p.add_argument("--profile_tiles", type=int, default=0, metavar="N",
                    help="headless: warp vs network split and the slowest GPU kernels at N tiles, then exit")
     p.add_argument("--bench_iters", type=int, default=30, help="frames per point for --bench_tiles")
+    p.add_argument("--warmup", type=int, default=0, metavar="N",
+                   help="render N throw-away frames at startup (0 = none: nothing is drawn until the browser asks)")
     p.add_argument("--check", type=int, default=0, metavar="N",
                    help="headless: leave-one-out metrics on N views of the start asset against the cache, then exit")
     return p.parse_args()
@@ -979,10 +1020,14 @@ def main():
         i = r.names.index(start)
         initial = [r.names[(i + j) % len(r.names)] for j in range(max(1, min(int(a.tiles or 1), len(r.names))))]
     r.set_tiles(initial)
-    r.warmup()
+    if a.warmup:
+        r.warmup(a.warmup)
     if a.bench:
+        if not a.warmup:
+            r.warmup()                 # benchmarks need cudnn warm; normal viewing draws nothing until a frame is requested
         bench(r, a.bench)
         return
+    r.frame_cache = True
     try:
         srv = ThreadingHTTPServer((a.host, a.port), make_handler(r))
     except OSError as e:

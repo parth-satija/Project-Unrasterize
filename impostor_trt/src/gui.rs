@@ -499,10 +499,11 @@ impl GuiApp {
     }
 
     fn start_prepare(&mut self, open_when_done: bool) {
-        let Some(Source::Ckpt { path, info: InfoState::Ok(_) }) = &self.source else { return };
+        let Some(Source::Ckpt { path, info: InfoState::Ok(info) }) = &self.source else { return };
         let ckpt = path.clone();
-        if self.env_cuda() == Some(false) && self.settings.precision == "fp16" {
-            self.fail("The Python environment has no CUDA-enabled torch, but fp16 export needs it. Switch Python (Advanced) or use fp32.");
+        let src_res = info.resolution;
+        if self.env_cuda() == Some(false) && self.settings.precision != "fp32" {
+            self.fail("The Python environment has no CUDA-enabled torch, but fp16 / int8 export needs it (int8 calibrates on real frames). Switch Python (Advanced) or use fp32.");
             return;
         }
         let choices = self.choices();
@@ -514,6 +515,17 @@ impl GuiApp {
         if res.is_empty() {
             self.fail("Tick at least one resolution to build.");
             return;
+        }
+        if self.settings.precision == "int8" {
+            let no_ort = matches!(&self.py_env, EnvState::Ok(e) if !e.onnxruntime);
+            if no_ort {
+                self.fail("int8 export needs onnx and onnxruntime in the Python environment (pip install onnx onnxruntime), then press Test Python under Advanced.");
+                return;
+            }
+            if dyn_cfg.is_none() && res.iter().any(|r| *r != src_res) {
+                self.fail(format!("int8 engines are calibrated at the full source resolution ({src_res} px): untick the smaller resolutions or use the dynamic-resolution engine."));
+                return;
+            }
         }
         let dir = prep::model_dir(Path::new(&self.settings.engines_dir), &ckpt);
         let req = PrepRequest {
@@ -873,6 +885,10 @@ impl GuiApp {
                 ui.label("   Precision");
                 changed |= ui.selectable_value(&mut self.settings.precision, "fp16".to_string(), "fp16").changed();
                 changed |= ui.selectable_value(&mut self.settings.precision, "fp32".to_string(), "fp32").changed();
+                changed |= ui
+                    .selectable_value(&mut self.settings.precision, "int8".to_string(), "int8")
+                    .on_hover_text("Post-training static quantization (explicit Q/DQ), calibrated on real frames while exporting. Needs onnx + onnxruntime in the Python environment. Parts that are not quantized run fp32: compare quality (impostor_trt check) and speed with fp16.")
+                    .changed();
                 if !info.is_signature() {
                     ui.label("   K");
                     changed |= ui.selectable_value(&mut self.settings.k, 3, "3").changed();
@@ -886,6 +902,13 @@ impl GuiApp {
         }
         if self.settings.k > info.k_max {
             ui.colored_label(WARN, format!("Trained with K up to {}; K={} is extrapolation.", info.k_max, self.settings.k));
+        }
+
+        if self.settings.precision == "int8" {
+            ui.colored_label(WARN, "int8: post-training quantization calibrated on real frames at export; layers that are not quantized run fp32. Check quality (impostor_trt check) and speed against fp16.");
+            if info.multires && !self.settings.dynamic_res {
+                ui.colored_label(WARN, "int8 needs a static engine at the full source resolution, or the dynamic-resolution engine below.");
+            }
         }
 
         // ---- one dynamic engine instead of one engine per resolution

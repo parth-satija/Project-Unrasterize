@@ -6,7 +6,8 @@
 //! Mouse capture: click the view to capture the mouse (cursor hidden, recentred every frame, which also works on Windows
 //! where winit cannot lock the cursor); Esc releases it.
 use super::{GuiApp, ACCENT, GOOD, WARN};
-use crate::scene::{Hit, Item, MoveInput, Player};
+use crate::pipeline::scene_gpu::MAX_OBJ;
+use crate::scene::{Band, Hit, Item, MoveInput, Player, PopulateCfg, MAX_DRAW_DIST};
 use crate::session::{Shown, MAX_RESIDENT};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ struct HudData {
     aim_ok: bool,
     has_target: bool,
     msg: Option<String>,
+    /// seconds until the on-screen message expires (0 = none showing)
+    msg_left: f32,
 }
 
 impl GuiApp {
@@ -49,6 +52,9 @@ impl GuiApp {
             return;
         }
         self.look = if on { 1 } else { 0 };
+        if on {
+            ctx.request_repaint(); // one frame to swallow the capture jump (look 1 -> 2); frames are otherwise only drawn on demand
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!on));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if on { egui::CursorGrab::Confined } else { egui::CursorGrab::None }));
     }
@@ -123,6 +129,12 @@ impl GuiApp {
                 ui.add(egui::Slider::new(&mut s.world.scene.fov_deg, 50.0..=110.0).text("field of view"));
                 ui.add(egui::Slider::new(&mut s.world.scene.ambient, 0.1..=1.5).text("ambient light")).on_hover_text("1 = the assets as trained; lower it and the light blocks take over");
                 ui.add(egui::Slider::new(&mut s.world.scene.fog, 0.0..=0.05).text("fog"));
+                ui.add(egui::Slider::new(&mut s.world.sprite_tol_deg, 0.0..=3.0).text("sprite reuse (deg)"))
+                    .on_hover_text("An object is only re-rendered by the network when you have moved enough for it to look different: when the view direction toward it changed by more than this, or a different set of source views applies. Turning your head, lights, fog, ambient and the crosshair highlight never re-render it. 0 = only when exactly unchanged.");
+                ui.add(egui::Slider::new(&mut s.world.frame_ms_target, 0.0..=100.0).step_by(1.0).text("max frame time (ms)"))
+                    .on_hover_text("Upper limit for the time one scene frame may take (the renderer's CPU work plus waiting for the GPU; not vsync or the UI). The number of network passes per frame adapts to stay under it: when a frame runs over, fewer sprites are re-rendered, the most important first, and the rest keep their slightly older sprite until there is headroom again. 0 = off (the fixed budget below is used). It cannot go below the fixed cost of a frame (floor, sky, compositing, at least one pass); lower the render scale for that. The HUD shows the measured time.");
+                ui.add(egui::Slider::new(&mut s.world.sprite_budget, 0..=64).text("re-render budget / frame"))
+                    .on_hover_text("Only used when 'max frame time' is 0. Most objects that get a new network pass per frame (0 = no limit). When many sprites go stale at once, which happens while you walk and turn, the most important ones (the placement ghost, objects without a sprite, the biggest and most outdated ones) are re-rendered first and the rest keep their slightly older sprite for a few frames. Lower = smoother movement, a little more lag in distant detail. Newly visible objects appear within a few frames.");
                 if ui.add(egui::Slider::new(&mut self.settings.scene_scale, 0.25..=1.0).text("render scale")).on_hover_text("Internal resolution as a fraction of the window: the main speed knob").changed() {
                     settings_dirty = true;
                 }
@@ -143,6 +155,73 @@ impl GuiApp {
                     }
                 } else {
                     ui.weak("Per-object resolution needs a multires model (this one was trained at a single resolution).");
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(RichText::new("Populate").strong().color(ACCENT));
+                ui.weak("Scatter random assets around you, grouped by distance. Uses the current scale slider (with some variation).");
+                let mut total = 0usize;
+                {
+                    let pop = &mut s.world.populate;
+                    let mut remove_band: Option<usize> = None;
+                    egui::Grid::new("pop_bands").num_columns(5).spacing([6.0, 4.0]).show(ui, |ui| {
+                        ui.weak("band");
+                        ui.weak("count");
+                        ui.weak("from m");
+                        ui.weak("to m");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, b) in pop.bands.iter_mut().enumerate() {
+                            ui.add(egui::TextEdit::singleline(&mut b.label).desired_width(64.0));
+                            ui.add(egui::DragValue::new(&mut b.count).speed(0.5));
+                            ui.add(egui::DragValue::new(&mut b.min_m).speed(0.5));
+                            ui.add(egui::DragValue::new(&mut b.max_m).speed(0.5));
+                            if ui.small_button("x").on_hover_text("remove this band").clicked() {
+                                remove_band = Some(i);
+                            }
+                            ui.end_row();
+                            b.count = b.count.min(1000);
+                            b.min_m = b.min_m.clamp(1.0, MAX_DRAW_DIST - 2.0);
+                            b.max_m = b.max_m.clamp(1.0, MAX_DRAW_DIST - 1.0);
+                        }
+                    });
+                    if let Some(i) = remove_band {
+                        pop.bands.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("+ band").clicked() {
+                            let n = pop.bands.len() + 1;
+                            pop.bands.push(Band { label: format!("band {n}"), count: 10, min_m: 10.0, max_m: 40.0 });
+                        }
+                        if ui.small_button("reset bands").clicked() {
+                            pop.bands = PopulateCfg::default().bands;
+                        }
+                    });
+                    ui.add(egui::Slider::new(&mut pop.variety, 1..=MAX_RESIDENT).text("different assets"))
+                        .on_hover_text("How many different assets to draw from. Each one takes VRAM, so at most this many are kept loaded at once.");
+                    ui.add(egui::Slider::new(&mut pop.size_var, 0.0..=0.8).fixed_decimals(2).text("size variation"));
+                    ui.add(egui::Slider::new(&mut pop.arc_deg, 30.0..=360.0).text("spread (deg)"))
+                        .on_hover_text("360 = all around you; less = a wedge in front of where you are looking now");
+                    ui.checkbox(&mut pop.clear_first, "Remove existing objects first");
+                    ui.horizontal(|ui| {
+                        ui.label("seed");
+                        ui.add(egui::DragValue::new(&mut pop.seed))
+                            .on_hover_text("0 = a new random arrangement every time; any other number gives the same arrangement again");
+                    });
+                    total = pop.bands.iter().map(|b| b.count).sum();
+                }
+                if ui.button(RichText::new(format!("Populate ({total} objects)")).strong()).clicked() {
+                    match s.populate() {
+                        Ok((placed, wanted)) if placed < wanted => {
+                            notice = Some(format!("Placed {placed} of {wanted} objects ({} did not fit: widen the distance ranges)", wanted - placed));
+                        }
+                        Ok((placed, _)) => notice = Some(format!("Placed {placed} objects")),
+                        Err(e) => soft.push(e),
+                    }
+                }
+                if total > MAX_OBJ {
+                    ui.weak(format!("More than {MAX_OBJ} objects: only the {MAX_OBJ} nearest visible ones are drawn at a time."));
                 }
 
                 ui.add_space(4.0);
@@ -191,7 +270,7 @@ impl GuiApp {
                     ui.label("1-9 or wheel: pick item (1 = light block, then recent assets)");
                     ui.label("Q / E rotate | R / F scale (light block: height) | G snap");
                     ui.label("F5 save scene | F9 load scene");
-                    ui.weak("Only the 64 nearest visible objects are drawn; every one costs a full network pass, so lower the render scale or the target resolution if it gets slow.");
+                    ui.weak(format!("Only the {MAX_OBJ} nearest visible objects are drawn. Objects whose sprite did not change cost almost nothing, but every one that does change costs a network pass, so lower the render scale or the target resolution if it gets slow."));
                 });
             }
         }
@@ -287,10 +366,12 @@ impl GuiApp {
         });
 
         let scene_path = PathBuf::from(&self.settings.scene_file);
+        let continuous = self.continuous; // the benchmark checkbox still forces a frame every update
         let mut soft: Vec<anyhow::Error> = Vec::new();
         let mut fatal: Option<anyhow::Error> = None;
         let mut notice: Option<String> = None;
         let mut shown: Option<Shown> = None;
+        let mut redraw = false;
         let mut hud = HudData::default();
         {
             let Some(s) = self.session.as_mut() else { return };
@@ -359,8 +440,16 @@ impl GuiApp {
                 s.world.remove_aimed();
             }
 
-            match s.render_scene(w, h) {
-                Ok(sh) => shown = sh,
+            if continuous {
+                s.dirty = true;
+            }
+            // On demand: the scene is rendered only when something that decides the image changed (player, mouse look, objects,
+            // lights, settings, window size, ...). Otherwise nothing is submitted, the GPU idles and the last frame is just flushed.
+            match s.render_scene_on_demand(w, h) {
+                Ok((sh, changed)) => {
+                    shown = sh;
+                    redraw = changed;
+                }
                 Err(e) => fatal = Some(e),
             }
 
@@ -387,8 +476,16 @@ impl GuiApp {
             hud.aim_ok = s.world.aim.valid;
             hud.has_target = s.world.aim.target.is_some();
             hud.msg = s.world.msg.as_ref().filter(|(_, t)| t.elapsed().as_secs_f32() < 2.5).map(|(m, _)| m.clone());
+            hud.msg_left = s.world.msg.as_ref().map_or(0.0, |(_, t)| (2.5 - t.elapsed().as_secs_f32()).max(0.0));
         }
-        ctx.request_repaint();
+        // One more frame after every submitted one: the pipeline hands back frame N-1, the next (unchanged) update flushes frame N.
+        // Then nothing is requested at all; egui wakes on input events (keys, mouse look, clicks) by itself.
+        if redraw || continuous {
+            ctx.request_repaint();
+        }
+        if hud.msg_left > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(hud.msg_left + 0.02)); // UI only: hides the message, no GPU work
+        }
         if let Some(n) = notice {
             self.notice = Some(n);
         }

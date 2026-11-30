@@ -1,4 +1,6 @@
 mod asset;
+#[cfg(feature = "dlss")]
+mod dlss;
 mod geom;
 mod gui;
 mod pipeline;
@@ -6,6 +8,8 @@ mod prep;
 mod scene;
 mod session;
 mod settings;
+#[allow(dead_code)] // wired into scene mode together with the DLSS backend
+mod sr_plan;
 mod tools;
 mod trt;
 mod viewer;
@@ -37,6 +41,60 @@ enum Cmd {
     Bench(BenchArgs),
     /// Parity check against a frame frozen by tools/dump_reference.py
     Check(CheckArgs),
+    /// What DLSS can do on this machine (Super Resolution, Multi Frame Generation, DLSS 5); needs the Streamline DLLs
+    #[cfg(all(feature = "dlss", windows))]
+    DlssInfo(DlssInfoArgs),
+    /// Upscale a synthetic object through the real CUDA -> D3D12 -> DLSS path and measure the result (add --sweep to calibrate)
+    #[cfg(all(feature = "dlss", windows))]
+    DlssSelftest(DlssSelftestArgs),
+}
+
+#[cfg(all(feature = "dlss", windows))]
+#[derive(Args)]
+struct DlssSelftestArgs {
+    #[arg(long)]
+    sl_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    app_id: u32,
+    #[arg(long, default_value_t = 0)]
+    cuda_device: usize,
+    /// resolution the synthetic object is rendered at
+    #[arg(long, default_value_t = 192)]
+    render: u32,
+    /// resolution DLSS upscales it to
+    #[arg(long, default_value_t = 384)]
+    out: u32,
+    /// frames per configuration (DLSS needs history to converge)
+    #[arg(long, default_value_t = 40)]
+    frames: u32,
+    /// try all four motion-vector / jitter sign conventions and report the best
+    #[arg(long)]
+    sweep: bool,
+    /// write the ground truth and DLSS results as PPM images into this folder
+    #[arg(long)]
+    dump: Option<PathBuf>,
+    #[arg(long)]
+    verbose: bool,
+}
+
+#[cfg(all(feature = "dlss", windows))]
+#[derive(Args)]
+struct DlssInfoArgs {
+    /// folder holding sl.interposer.dll (default: $STREAMLINE_DIR, next to the exe, third_party/streamline/bin/x64)
+    #[arg(long)]
+    sl_dir: Option<PathBuf>,
+    /// NVIDIA-issued application id (required by NGX features in shipping builds)
+    #[arg(long, default_value_t = 0)]
+    app_id: u32,
+    /// CUDA device the network runs on
+    #[arg(long, default_value_t = 0)]
+    cuda_device: usize,
+    /// highest native network resolution (SR is only used above it)
+    #[arg(long, default_value_t = 256)]
+    native_cap: u32,
+    /// Streamline verbose logging
+    #[arg(long)]
+    verbose: bool,
 }
 
 #[derive(Args)]
@@ -191,6 +249,31 @@ fn main() -> Result<()> {
             let mut asset = load_start(&a.d, &meta)?;
             pipe.load_asset(&asset)?;
             tools::bench(&mut pipe, &mut asset, a.frames)?;
+        }
+        #[cfg(all(feature = "dlss", windows))]
+        Some(Cmd::DlssInfo(a)) => {
+            dlss::probe::run(&dlss::probe::ProbeArgs {
+                sl_dir: a.sl_dir,
+                app_id: a.app_id,
+                verbose: a.verbose,
+                cuda_ordinal: a.cuda_device,
+                native_cap: a.native_cap,
+                out_sizes: vec![a.native_cap * 2, a.native_cap * 3],
+            })?;
+        }
+        #[cfg(all(feature = "dlss", windows))]
+        Some(Cmd::DlssSelftest(a)) => {
+            dlss::selftest::run(&dlss::selftest::SelfTestArgs {
+                sl_dir: a.sl_dir,
+                app_id: a.app_id,
+                verbose: a.verbose,
+                cuda_ordinal: a.cuda_device,
+                render: a.render,
+                out: a.out,
+                frames: a.frames,
+                sweep: a.sweep,
+                dump: a.dump,
+            })?;
         }
         Some(Cmd::Check(a)) => {
             let (mut pipe, meta) = setup(&a.d)?;
