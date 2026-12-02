@@ -13,6 +13,8 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 > **Work in progress:** the signature model's **training is still in development** and its inference side is only partly done: a decode-only Rust/TensorRT path now exists (6.6), without scene mode. Checkpoints exist but validate poorly so far (best `psnr_fg` 14.19 dB for `s_s70k_a60_r1`, against 26.49 dB for Model 1; 12.2).
 > Its architecture, losses and PyTorch scripts are documented as they exist today (sections 5.3, 6). Only its parameter count, benchmark timings
 > and that one stored validation figure are reported (12.2, 12.5).
+>
+> **Engineering direction: refinement stages M4 and M5** (section 6b), planned next to the signature model. Where Model 3 asks *whether a 512-number code can replace the source views*, M4 and M5 ask *how to make the proven warp-based Model 1 look sharp and detailed at screen sizes above its 256 px cap*, as cheaply as the scene renderer allows. **Design only: nothing in 6b is implemented, trained or measured yet.**
 
 
 ## Project status
@@ -26,6 +28,8 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 | Dedicated benchmark section (multi-seed, three-model comparison, generalisation gap) | **Work in progress** (12.8) |
 | Scene mode: render-on-demand, sprite cache, pass budget, per-object LOD (9.3.1) | Implemented; not yet benchmarked (12.6) |
 | Scene mode: DLSS Super Resolution (`sr_plan.rs`, `dlss/`) | **Work in progress**: planning logic and Streamline backend exist, not wired into scene mode, disabled by default (9.3.1) |
+| **M4: edge refiner (engineering direction)** | **Planned, design only** (6b.4): nothing implemented. Needs 1024 px renders for its supersampled targets |
+| **M5: RGB detail refiner (engineering direction)** | **Planned, design only** (6b.5): nothing implemented. Needs 1024 px re-renders of the assets and a detail-band cache |
 | Figures | **Work in progress** |
 
 Section 12 holds the results available today: the two current checkpoints and the benchmark timings of all three architectures. This is an active research project: **no component is considered final**, and work to improve the data pipeline, all three models, the inference engine and the GUI is ongoing. Everything not yet measured is marked **WIP**. The full list is in 13.
@@ -130,6 +134,7 @@ Parameter counts, speeds and PSNR values are the ones reported in sections 5 and
 4. [The data pipeline](#4-the-data-pipeline)
 5. [The three model architectures](#5-the-three-model-architectures)
 6. [Primary research direction: the asset signature](#6-primary-research-direction-the-asset-signature)
+6b. [Engineering direction: refinement stages M4 and M5](#6b-engineering-direction-refinement-stages-m4-and-m5)
 7. [Setup](#7-setup)
 8. [Training workflows (end to end)](#8-training-workflows-end-to-end)
 9. [The Rust GUI](#9-the-rust-gui)
@@ -145,6 +150,7 @@ Parameter counts, speeds and PSNR values are the ones reported in sections 5 and
 | You want to... | Read |
 |---|---|
 | Understand the idea and the three models | sections 1, 3, 5, 6 |
+| See how Model 1 is meant to reach sharp, high-resolution objects in scene mode (planned) | section 6b |
 | See how this differs from NeRF / 3D Gaussian Splatting, with pros and cons of each model | [Positioning](#positioning-how-this-differs-from-nerf-and-3d-gaussian-splatting) |
 | Train a model | sections 7, 8, 4.5, 5.6 |
 | Add new assets / understand the data | sections 3, 4 |
@@ -798,6 +804,98 @@ The Rust runtime has a third architecture, `signature`, that runs only the **dec
 
 ---
 
+## 6b. Engineering direction: refinement stages (M4 and M5)
+
+> **Design only.** Nothing in this section is implemented, trained or measured. Every cost figure is an estimate from numbers elsewhere in this README and is marked as such. The names M4 and M5 continue the numbering of the models but these are **not** view-synthesis models: they refine the output of Model 1 and cannot render an object by themselves.
+
+### 6b.1 Why this exists
+
+Model 1 renders a sprite at up to 256 px, the resolution of its source views. When an object needs more screen pixels than that, scene mode magnifies the sprite with plain bilinear filtering (9.3.1), and nearby objects look soft. The DLSS path (`sr_plan.rs`) was started to cover this case but only upscales what Model 1 drew and is not wired in. M4 and M5 are the project-native answer: **keep Model 1 as the renderer and add cheap, deferrable passes that sharpen it.**
+
+| | Research direction: Model 3 (signature) | Engineering direction: M4 + M5 (refinement) |
+|---|---|---|
+| Question | can one 512-number code replace the source views? | how does the working warp model reach crisp, detailed objects at screen sizes above 256 px? |
+| Builds on | the shared data pipeline, no warp | Model 1 and the scene renderer (sprite cache, pass budget, LOD) |
+| Status | training in progress, validates below the baselines (12.2) | design only |
+| Risk | the idea may not generalise (6.4) | cost and temporal stability (6b.7), not whether the idea works |
+| Model 1 changes | none | none (Model 1 stays the first pass, unchanged) |
+
+The two directions are independent. M4 only needs an output G-buffer, so it could also follow Model 3 later; M5 needs source views and therefore only applies to warp-based models (1 and 2).
+
+### 6b.2 The pipeline and its priority order
+
+```
+Model 1  (always first)   render the sprite at the LOD resolution, up to the 256 px cap           [exists]
+M4       (after all M1)   crisp edges: refine alpha and depth at the sprite's resolution           [planned]
+M5       (after M4)       add real RGB detail in stages: 256 -> 512, then 512 -> 1024              [planned]
+```
+
+* Priority is strict by class: every Model 1 pass the frame needs is issued before any M4 pass, and every M4 pass before any M5 pass. **Within a class, objects are ordered by distance and screen size**, using the ranking and the pass budget that scene mode already has (9.3.1).
+* An object only goes as far down the chain as it needs. An object that fits in 256 px or less gets Model 1 (plus M4). An object that needs 400 px gets M5 stage 1 (to 512) and stops. Only objects that need more than 512 px get stage 2.
+* Under load, Model 1 keeps drawing every object and detail arrives late, which is how scene mode already degrades.
+* M5 takes **Model 1's output** as its input, not M4's, so the two can be trained independently. M4's result is the fallback for objects that receive no M5 budget.
+
+### 6b.3 What stays untouched
+
+The warp, the network, the export path and the orbit viewer's CUDA graph are unchanged. M4 and M5 are new passes in scene mode only. The sprite slot already stores rgb 3 + normal 3 + alpha 1 + depth 1 (fp16, 9.3.1), which is the layout the refiners need.
+
+### 6b.4 M4: the edge refiner
+
+*"Make silhouettes and depth discontinuities crisp, cheaply, at the resolution Model 1 drew."*
+
+* **Input:** Model 1's alpha, depth and normals at the object's LOD resolution. **Output:** refined alpha and depth (rgb and normals are left alone).
+* **Resolution-agnostic:** fully convolutional, trained on crops from 64 to 256 px so it works at any LOD step. Far objects are the main users, which is why its priority follows distance.
+* **Targets:** the 1024 px renders box-downsampled to the working resolution, which gives properly anti-aliased silhouettes. This is the one thing the existing 256 px data cannot supply.
+* **Start without learning.** A non-learned baseline (a steeper alpha sigmoid plus a depth- and normal-guided filter at composite time) may already be enough and costs almost nothing. The learned M4 has to beat it.
+* **Kept separate from Model 1 on purpose.** Fusing M4 into Model 1's ONNX graph is possible without retraining Model 1, but then it runs on every Model 1 pass and cannot be deferred, which breaks the priority rule above.
+
+### 6b.5 M5: the RGB detail refiner
+
+*"Add the detail Model 1 cannot see, using real high-resolution sources, without redrawing the object."*
+
+M5 is deliberately **not a high-resolution Model 1**. It never re-renders geometry or colour from scratch; it adds a detail layer on top of what Model 1 already drew.
+
+* **RGB only.** Alpha, normals and depth stay with Model 1 and M4. The result is `up(M1 rgb) + detail`.
+* **Detail comes from real sources.** The 1024 px source views are stored as a Laplacian pyramid. Stage 1 adds the 256-to-512 band and stage 2 the 512-to-1024 band. An output pixel is found by backward sampling the bands of the 3 bracketing source views through Model 1's depth, i.e. only the backward-sample half of the existing warp (no forward splat, no hole closing).
+* **The network predicts gates, not pixels:** which source's band to trust (visibility, the angle between normal and view, depth discontinuities), how much detail to apply, and optionally a small sub-pixel offset that corrects depth misalignment. The sampling and blending run in a CUDA kernel, so the network can run at the stage's working resolution while the output is larger.
+* **Hard consistency.** The detail is projected to have no low frequencies, `d' = d - up(down(d))`, so downsampling the output reproduces Model 1's rgb exactly. M5 cannot recolour the object, and a finished stage cannot visibly change what Model 1 drew.
+* **Zero-initialised heads**, like Model 1: at step 0 the output is the plain detail transfer. M5 can only improve on it.
+* **Skip flat regions.** Per-tile band energy is precomputed per source; tiles with no detail get no work.
+
+**Depth precision is the limiting factor** (back-of-envelope, not measured). One pixel at 1024 px spans about 0.0025 R (the full frame covers about 2.6 R at the 2.5 R camera distance). Model 1's held-out depth error is 0.0087 R (12.2). Detail will therefore mostly land in the right place, but not always, and it is most at risk at silhouettes and depth discontinuities, where M4's crisp alpha and depth are needed and where M5 should mask itself out.
+
+### 6b.6 Data
+
+* **1024 px re-renders** of the assets, through `blender_render_asset.py --resolution 1024`. Today all 61 assets in `assets2/` are 256 px, and only 30 GLBs remain in `glbs/` (the curator discards meshes after rendering), so the first training set is limited to whatever meshes are available.
+* **Mip chain** per view: 1024, 512, 256. Colour is box-filtered, normals are re-normalised, depth must not be averaged across the `1e10` background, and the mask comes from coverage.
+* **Stored as bands**, not full views. M5 needs only a signed rgb detail band per view, about 3 MiB raw per 1024 view (instead of the 12 MiB a full 1024 view takes at the 12 bytes per pixel of 4.5), and bands are sparse, so zstd should shrink them well. Visibility uses the 256 px depth that Model 1 already holds.
+* **Random access.** The `.gzc` container already stores every (view, plane) as an independent zstd frame with an offset table (4.6), so a near object can fetch only its 3 bracketing views asynchronously. A stage waits for its views instead of stalling the frame.
+* **Calibration** has to be re-run on the new renders so that `R` matches (3.4, 4.7).
+* **Training pairs:** Model 1's leave-one-out output (the same task as validation) as input, the high-pass of the 1024 ground truth as target. M5 is therefore trained on Model 1's real errors, not on idealised inputs.
+
+### 6b.7 Scene-mode integration and risks
+
+* **Where it plugs in:** the pass ranking and budget in `scene.rs::build_frame`, the pass cost (`pass_weight`) and the sprite slots in `pipeline/scene_gpu.rs`, and the planning logic in `sr_plan.rs` (replacing its DLSS runner). The README describes these; the code has not been changed.
+* **Memory:** a 1024 px sprite slot is 16 MiB. Only the few nearest objects need one (the DLSS planner already caps this at 4), so a handful of refined slots is on the order of 100 MiB.
+* **Compute (estimate, to be benchmarked):** Model 1 takes 2.25 ms at 256 px (12.6). A network of similar size run directly at 1024 px would cost roughly 16 times that. Running the network at the stage's working resolution, skipping flat tiles and spreading stages over frames are the mitigations.
+* **Shimmer and popping.** When Model 1 re-renders a sprite (the camera moved beyond the 0.5 degree reuse tolerance), the refined detail is thrown away and recomputed, and a completed stage can pop in. Detail transferred from real sources is much more view-consistent than invented texture, so this is milder than for a generative upscaler, but it needs a looser reuse tolerance for refined sprites or a re-projection of the previous result, and probably a cross-fade.
+* **What M4 and M5 cannot fix:** Model 1's holes, ghosting and depth errors. An artifact that is sharpened is still an artifact, and Model 1's quality is still evidenced by one seed and three held-out assets (12.2).
+* **Lighting.** Normals stay at Model 1's resolution, so fine surface detail does not reach the lighting. A normal band could be added later in the same way.
+* **Colour assumptions.** Detail transfer assumes colour is mostly view-independent, which fits the shadow-free renders (4.1) but not strong speculars.
+* **Storage.** High-resolution bands add per-asset storage, which cuts against the compact-asset goal of the signature direction (6.1).
+
+### 6b.8 Evaluation and order of work
+
+Baselines every stage has to beat, measured on the held-out assets at the target resolution: **(a)** plain bilinear magnification (what scene mode does today), **(b)** Model 1 plus the non-learned edge filter, **(c)** non-learned detail transfer (average the sampled bands, no network), **(d)** for the "not just a high-resolution Model 1" claim, a Model 1 run natively at 1024 px from 1024 px sources, compared on quality and cost. Metrics: `psnr_fg` and LPIPS at 1024, alpha IoU and boundary accuracy, stability when orbiting, GPU ms per pass, VRAM. A selftest in the style of 5.8: with the target view's own bands and perfect depth the stages must reproduce the ground truth, and the downsampled output must equal Model 1's rgb.
+
+1. Benchmark Model 1 scene mode as it is (12.6 is WIP), so the new passes are not tuned on unknown numbers.
+2. Re-render a few assets at 1024 px and prototype the non-learned detail transfer: this measures how much of the gain misalignment costs before any training.
+3. Add the non-learned M4 baseline and the three-class pass scheduler with stub passes.
+4. Train and export M5 stage 1, then stage 2; then the learned M4 if the baseline is not enough. Add the new architectures to `tools/archs.py` and `tools/export_onnx.py` (dynamic shapes) and a runner in the Rust engine.
+5. Benchmark each addition against baseline (a).
+
+---
+
 ## 7. Setup
 
 ### 7.1 Hardware and OS
@@ -1020,7 +1118,7 @@ CPU  commit_sprites (what the GPU now holds)  ->  adapt_pass_budget (frame time)
 
 **Reading the HUD.** The overlay shows `N objects drawn [counts x resolution], R network passes (D deferred), work ms / max ms`. `R` close to `N` while you stand still means sprites are being re-rendered needlessly (raise *sprite reuse*); a `D` that stays above 0 means the budget or frame-time ceiling is what limits you.
 
-**Super resolution (work in progress, not active).** `sr_plan.rs` plans per-object NVIDIA DLSS Super Resolution: an object would use it only when its sprite needs more pixels than the top of the LOD ladder (render at the ladder cap, upscale up to 3x per axis), with hysteresis (enter above 1.15x, leave below 1.05x of the cap) and a budget of the 4 nearest objects. The planning logic is unit-tested, and a Streamline 2.14 backend (`--features dlss`, Windows + RTX, commands `dlss-info` and `dlss-selftest`) exists, but **neither is wired into scene mode yet** and `SrCfg` defaults to disabled. Scene mode currently magnifies a sprite beyond the cap with the plain bilinear sprite sampler.
+**Super resolution (work in progress, not active).** `sr_plan.rs` plans per-object NVIDIA DLSS Super Resolution: an object would use it only when its sprite needs more pixels than the top of the LOD ladder (render at the ladder cap, upscale up to 3x per axis), with hysteresis (enter above 1.15x, leave below 1.05x of the cap) and a budget of the 4 nearest objects. The planning logic is unit-tested, and a Streamline 2.14 backend (`--features dlss`, Windows + RTX, commands `dlss-info` and `dlss-selftest`) exists, but **neither is wired into scene mode yet** and `SrCfg` defaults to disabled. Scene mode currently magnifies a sprite beyond the cap with the plain bilinear sprite sampler. The refinement stages M4 and M5 (6b) are the planned project-native alternative for this same case: they would take the place of the DLSS slot, ordered by the same pass budget (design only).
 
 No scene-mode benchmark has been measured yet (12.6 is WIP): the optimisations above are described from the code, not from timings.
 
@@ -1418,6 +1516,7 @@ A proper, reproducible benchmark is planned. It will replace the single-run numb
 **Work in progress / roadmap**
 
 * Signature model (Model 3, primary direction): complete training, evaluation, diagnostics (`sig_div`, `material`, bake-versus-encode consistency, signature swap and interpolation) and finish the inference side (scene mode, plus `check` parity and timings for the baked-signature runtime, 6.6).
+* Engineering direction (6b): benchmark Model 1 scene mode first (12.6), then prototype the non-learned detail transfer, then M4, then M5, each measured against the bilinear magnification scene mode uses today.
 * Dedicated benchmark section (12.8), three-model comparison and generalisation gap, more validation assets and seeds.
 * Model 2: final-step validation row, Rust runtime benchmark and `check` parity; Model 1 `check` parity.
 * Scene mode: benchmarks of the optimisations in 9.3.1 (network passes per frame with and without the sprite cache, frame time under *Populate*, idle GPU time with render-on-demand), and wiring DLSS super resolution into it (**WIP**).
