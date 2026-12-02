@@ -14,8 +14,8 @@
   "calib_dir": "D:\\project\\runs\\impostor\\calib_cache",
   "engines_dir": "D:\\project\\impostor_trt\\engines",
   "use_graph": true,
-  "smooth": false,
-  "auto_tile": false,
+  "smooth": true,
+  "auto_tile": true,
   "tile": 544,
   "wanted_res": [
     256
@@ -24,5 +24,8 @@
   "dynamic_min": 32,
   "scene_scale": 0.62,
   "scene_file": "D:\\project\\impostor_trt\\scene.json",
-  "vsync": false
+  "vsync": false,
+  "dlss_sdk_dir": "",
+  "dlss_sr": true,
+  "dlss_max_objects": 4
 }

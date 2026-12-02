@@ -12,6 +12,12 @@
 //! * budget            = at most `max_objects` objects use SR per frame, the nearest ones (each is its own DLSS viewport)
 use std::collections::HashSet;
 
+/// `true` when this build can hand SR objects to the DLSS runner (`dlss::sr`, Windows + `--features dlss`). The scene renderer
+/// (`pipeline::scene_gpu`) then renders those objects with a jittered sprite camera every frame, upscales them with DLSS and
+/// composites the result; at run time that still needs the Streamline DLLs and an RTX GPU (see `Session::sr_error`). `false`: the
+/// planner only REPORTS which objects would use super resolution (the GUI shows it) and every object is drawn with the plain sprite path.
+pub const RENDERER_CONNECTED: bool = cfg!(all(feature = "dlss", windows));
+
 #[derive(Clone, Copy, Debug)]
 pub struct SrCfg {
     pub enabled: bool,
@@ -56,7 +62,11 @@ pub fn plan_object(list: &[usize], span_px: f64, lod_scale: f64, cfg: &SrCfg, wa
     if !(ratio > threshold) {
         return None;
     }
-    let out = (need.ceil() as usize).min((top as f64 * cfg.max_ratio).floor() as usize).max(top);
+    // The output size is rounded UP to a quarter of the native cap: a DLSS viewport (history, VRAM) is re-created whenever its sizes
+    // change, so a size that followed the object's size pixel by pixel while you walk would throw the history away every frame.
+    let step = (top / 4).max(8);
+    let want = ((need / step as f64).ceil() as usize).max(1) * step;
+    let out = want.min((top as f64 * cfg.max_ratio).floor() as usize).max(top);
     Some(SrJob { render_res: top, out_px: out, ratio: out as f64 / top as f64 })
 }
 
@@ -123,6 +133,15 @@ mod tests {
         // half a network pixel per screen pixel: a 400 px sprite only needs 200 px, native
         assert_eq!(plan_object(&LADDER, 400.0, 0.5, &on(), false), None);
         assert!(plan_object(&LADDER, 700.0, 0.5, &on(), false).is_some());
+    }
+    #[test]
+    fn output_size_moves_in_steps_not_pixel_by_pixel() {
+        // a DLSS viewport is re-created when its size changes: walking toward an object must not do that every frame
+        let sizes: Vec<usize> = (0..40).map(|i| plan_object(&LADDER, 400.0 + i as f64, 1.0, &on(), true).unwrap().out_px).collect();
+        let mut distinct = sizes.clone();
+        distinct.dedup();
+        assert!(distinct.len() <= 2, "{sizes:?}");
+        assert!(sizes.iter().all(|s| s % 64 == 0 && *s >= 256));
     }
     #[test]
     fn budget_keeps_the_nearest_objects() {

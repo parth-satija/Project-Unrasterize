@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod dlss_ui;
 mod scene_ui;
 
 const GOOD: Color32 = Color32::from_rgb(110, 200, 130);
@@ -137,6 +138,7 @@ struct GuiApp {
     dialog: Option<(DialogKind, Receiver<Option<PathBuf>>)>,
     /// scene mode mouse capture: 0 = free cursor, 1 = just captured, 2 = looking around
     look: u8,
+    dlss: dlss_ui::DlssUi,
 }
 
 fn trt_label(v: i32) -> String {
@@ -177,6 +179,7 @@ impl GuiApp {
             notice: None,
             dialog: None,
             look: 0,
+            dlss: Default::default(),
             paths,
             settings,
         };
@@ -1494,6 +1497,7 @@ impl eframe::App for GuiApp {
             self.refresh_data();
         }
         self.handle_keys(ctx);
+        self.sync_dlss(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -1552,6 +1556,7 @@ impl eframe::App for GuiApp {
                 egui::CollapsingHeader::new(RichText::new("2  Data").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_data(ui));
                 egui::CollapsingHeader::new(RichText::new("3  View").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_view(ui));
                 egui::CollapsingHeader::new(RichText::new("4  Scene").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_scene_panel(ui));
+                egui::CollapsingHeader::new(RichText::new("5  DLSS").strong().size(15.0)).default_open(false).show(ui, |ui| self.ui_dlss_panel(ui));
                 egui::CollapsingHeader::new(RichText::new("Advanced").strong().size(15.0)).default_open(false).show(ui, |ui| self.ui_advanced(ui));
             });
         });

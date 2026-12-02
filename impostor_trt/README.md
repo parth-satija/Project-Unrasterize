@@ -149,6 +149,31 @@ drag orbit | wheel dolly | double-click / `R` reset | `1` `2` `3` RGB / normals 
 (neural / original / compare / error) | `C` compare | `V` snap to dataset views | `H` hold-out on/off | arrows rotate 5° |
 `Space` auto-orbit | `P` smooth / pixelated | `+` `-` size | `[` `]` previous / next asset | `Esc` quit
 
+## DLSS Super Resolution per object: tried, did not work
+
+**Status: failed. Do not enable it (`--features dlss` builds still contain the code; the Super Resolution checkbox should stay off).**
+
+The idea: objects that need more pixels than the highest native network resolution are rendered by the network at that
+resolution every frame with a sub-pixel jittered sprite camera, upscaled by DLSS Super Resolution (one DLSS viewport per object),
+and composited by `k_sprite_sr` (colour + alpha from DLSS, normals + depth from the native sprite).
+
+Result on an RTX 5070 (Windows, Streamline 2.14):
+
+* **Frame rate dropped noticeably.** The network has to re-run for every upscaled object on every frame (the sprite cache can no
+  longer be reused because the jitter changes each frame), on top of the CUDA -> D3D12 -> DLSS -> CUDA round trip per object.
+* **Objects vibrate / shimmer.** The temporal upscaler is fed a per-object sprite that is not a real rendered frame: the sprite
+  camera is virtual, the depth is predicted by the network and the motion vectors are derived from it.
+* **No visible quality improvement** over the plain sprite path.
+
+Why it probably fails (hypotheses, not verified): the network's output is not temporally consistent from frame to frame under
+sub-pixel camera shifts, which is what DLSS' history accumulation assumes; its depth and alpha edges are soft, so history
+rejection and reprojection fight each other; and many tiny viewports give DLSS little history to work with.
+
+What was built (still in the tree, all under `--features dlss`, Windows only): `src/dlss/` (Streamline loader, D3D12 device,
+CUDA interop, `SrSession`, self-test), `src/pipeline/sr_backend.rs` (the renderer's facade), `k_sr_pack` / `k_sprite_sr` in
+`kernels.cu`, the planner `src/sr_plan.rs`, and the DLSS panel in the GUI. Other approaches should not build on the per-object
+jitter / upscale path described here.
+
 ## Status / honesty notes
 
 * Verified here: the Rust compiles against cudarc 0.19 / winit 0.30 / softbuffer 0.4; the view selector (hull,

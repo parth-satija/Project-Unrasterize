@@ -250,7 +250,7 @@ impl Default for PopulateCfg {
 
 /// Sprite cache key of the placement ghost: it moves every frame, so it gets ONE entry (and one slot) of its own instead of a
 /// new one per position.
-const GHOST_KEY: u64 = 0x6768_6F73_7400_0001;
+pub(crate) const GHOST_KEY: u64 = 0x6768_6F73_7400_0001;
 
 /// Relative cost of one network pass at sprite resolution `res`: a fixed part (kernel launches, TensorRT enqueue) plus a part
 /// that grows with the pixel count. Only the ratios matter: `adapt_pass_budget` scales the budget to whatever the GPU manages.
@@ -1118,6 +1118,7 @@ impl SceneState {
         let mut draws: Vec<(f64, ObjDraw)> = Vec::new();
         for p in pre {
             let (o, add, alpha, key, sel) = (p.o, p.add, p.alpha, p.key, p.sel);
+            let span_px = p.v0.span_px;
             let (v, res_draw, reuse) = if p.render {
                 (p.v0, p.res_o, false)
             } else {
@@ -1152,7 +1153,7 @@ impl SceneState {
             rec[14..17].copy_from_slice(&add);
             rec[17] = v.zoom_inv as f32;
             rec[18] = v.dshift as f32;
-            draws.push((v.depth, ObjDraw { asset: o.asset.clone(), fp, hole_iters, res: res_draw, rect: v.rect, rec, slot: usize::MAX, reuse, key }));
+            draws.push((v.depth, ObjDraw { asset: o.asset.clone(), fp, hole_iters, res: res_draw, rect: v.rect, rec, slot: usize::MAX, reuse, key, span_px, sr: None }));
         }
         draws.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)); // far -> near
         if draws.len() > MAX_OBJ {

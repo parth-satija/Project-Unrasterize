@@ -72,6 +72,12 @@ pub struct Settings {
     pub scene_file: String,
     /// wait for the monitor refresh when presenting (caps the frame rate at the refresh rate); takes effect on restart
     pub vsync: bool,
+    /// DLSS: folder holding sl.interposer.dll (the Streamline SDK's bin\x64); empty = look in the usual places
+    pub dlss_sdk_dir: String,
+    /// DLSS Super Resolution for scene objects that need more pixels than the highest native network resolution
+    pub dlss_sr: bool,
+    /// at most this many (the nearest) objects use it per frame
+    pub dlss_max_objects: usize,
 }
 
 impl Settings {
@@ -102,6 +108,9 @@ impl Settings {
             scene_scale: 0.6,
             scene_file: s(p.crate_dir.join("scene.json")),
             vsync: false,
+            dlss_sdk_dir: String::new(),
+            dlss_sr: false,
+            dlss_max_objects: 4,
         }
     }
 

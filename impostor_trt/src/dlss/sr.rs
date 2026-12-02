@@ -36,7 +36,7 @@ const F_MVEC: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 const BPP_COLOR: u32 = 8;
 const BPP_DEPTH: u32 = 4;
 const BPP_MVEC: u32 = 8;
-const RING: usize = 3;
+const RING: usize = 16;
 
 /// device pointers + row pitches (bytes) of one viewport's exchange buffers
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +85,8 @@ pub struct SrSession {
     fence_value: u64,
     event: HANDLE,
     frame: u32,
+    /// number of `upscale` calls so far: picks the command allocator (a frame may upscale several viewports)
+    calls: usize,
     token: *mut FrameToken,
     pub conv: Conv,
     pub near: f64,
@@ -191,6 +193,7 @@ impl SrSession {
             fence_value: 0,
             event,
             frame: 0,
+            calls: 0,
             token: std::ptr::null_mut(),
             conv: Conv::default(),
             near: 0.05,
@@ -207,10 +210,24 @@ impl SrSession {
         Ok(())
     }
 
+    /// Does `begin(id, render, out)` have to re-create the viewport (it exists with other sizes)? The caller must then make sure the
+    /// GPU is done with the old buffers (CUDA stream synchronised) before calling it.
+    pub fn needs_rebuild(&self, id: u32, render: u32, out: u32) -> bool {
+        self.vps.get(&id).map_or(false, |v| v.render != render || v.out != out)
+    }
+
+    /// The sprite camera `upscale` last used for viewport `id` (the previous frame's camera while a frame is being built).
+    pub fn prev_cam(&self, id: u32) -> Option<Cam> {
+        self.vps.get(&id).and_then(|v| v.prev)
+    }
+
     /// Creates (or re-creates after a size change) viewport `id` and returns the jitter (render pixels) to render this frame with.
     pub fn begin(&mut self, id: u32, render: u32, out: u32) -> Result<(f32, f32)> {
         let stale = self.vps.get(&id).map_or(true, |v| v.render != render || v.out != out);
         if stale {
+            if self.vps.contains_key(&id) {
+                self.wait_cpu(self.fence_value)?; // the D3D12 queue may still be using the old buffers
+            }
             self.vps.remove(&id);
             self.sl.free_viewport(FEATURE_DLSS, id);
             let mode = pick_mode(&self.sl, render, out)?;
@@ -271,6 +288,9 @@ impl SrSession {
     /// Frees viewports that were not used this frame (an object that left the SR set), so their VRAM goes back.
     pub fn retain(&mut self, keep: &[u32]) {
         let drop: Vec<u32> = self.vps.keys().copied().filter(|k| !keep.contains(k)).collect();
+        if !drop.is_empty() {
+            let _ = self.wait_cpu(self.fence_value);
+        }
         for k in drop {
             self.vps.remove(&k);
             self.sl.free_viewport(FEATURE_DLSS, k);
@@ -295,7 +315,8 @@ impl SrSession {
         }
         let (near, far, conv) = (self.near, self.far, self.conv);
         let token = self.token;
-        let slot = (self.frame as usize) % RING;
+        let slot = self.calls % RING;
+        self.calls += 1;
         // GPU must be done with this allocator's previous use before we reset it
         self.wait_cpu(self.allocs[slot].1)?;
         let v_in = self.fence_value + 1;

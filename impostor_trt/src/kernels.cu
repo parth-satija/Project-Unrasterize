@@ -712,6 +712,167 @@ __global__ void k_sprite(const float* P, const float* O, const u16* o_rgb, const
     if (asum >= 0.5f) sz[idx] = t;
 }
 
+// ------------------------------------------------------------------------------------------------------------
+// DLSS SUPER RESOLUTION (scene mode, see pipeline/scene_gpu.rs and dlss/sr.rs)
+// An object that needs more pixels than the highest native network resolution is rendered by the network at that resolution, with a
+// sub-pixel jittered sprite camera, EVERY frame. k_sr_pack turns the network output into DLSS' inputs, DLSS upscales colour + alpha
+// (history is kept per object), and k_sprite_sr composites that result; normals and depth stay at the native resolution.
+//
+// per-object parameter block B (float[32]):
+//   [0..13)  current sprite camera: position[3], right[3], up[3], forward[3] (world, metres), half extent in tangent units (real window)
+//   [13..26) the same camera one frame ago (equal to the current one on the first frame)
+//   [26] metres per R, [27] D - D' (R units), [28] near, [29] far, [30] 1 = a previous frame exists, [31] motion-vector sign (+1 = previous - current)
+// Output layouts (rows padded to 256 B): colour RGBA16F (straight colour 0..1 + alpha), depth R32F (hardware depth, 0 near .. 1 far,
+// background 1), motion RG32F (render-grid pixels, jitter NOT included).
+// ------------------------------------------------------------------------------------------------------------
+__global__ void k_sr_pack(const float* B, const u16* o_rgb, const u16* o_alpha, const u16* o_depth,
+                          u8* color, u8* depth_out, u8* mvec, int R, int pc, int pd, int pm) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= R || y >= R) return;
+    int q = y * R + x, HW = R * R;
+    float al = 1.f / (1.f + expf(-h2f(o_alpha[q])));
+    float d = h2f(o_depth[q]);
+    bool fg = al > 0.5f && d > 0.f;
+
+    // colour: straight (non-premultiplied); the colour of transparent texels is meaningless, so it is zeroed
+    u16* c = (u16*)(color + (size_t)y * pc) + 4 * x;
+    float keep = al >= 0.02f ? 1.f : 0.f;
+#pragma unroll
+    for (int i = 0; i < 3; i++) c[i] = f2h(clampf(h2f(o_rgb[i * HW + q]), 0.f, 1.f) * keep);
+    c[3] = f2h(al);
+
+    const float* cp = B;
+    const float* pp = B + 13;
+    float z = B[26] * (d + B[27]);                  // distance along the sprite axis, metres
+    float near_ = B[28], far_ = B[29];
+    float hd = 1.f;
+    if (fg) {
+        float zc = fmaxf(z, near_ * 1.0001f);
+        hd = clampf(far_ * (zc - near_) / ((far_ - near_) * zc), 0.f, 1.f);
+    }
+    *((float*)(depth_out + (size_t)y * pd) + x) = hd;
+
+    float mvx = 0.f, mvy = 0.f;
+    if (fg && B[30] > 0.5f) {
+        float px = (float)x + 0.5f, py = (float)y + 0.5f;
+        float nx = px / (float)R * 2.f - 1.f, ny = 1.f - py / (float)R * 2.f;
+        float vx = nx * cp[12] * z, vy = ny * cp[12] * z;
+        float rel[3];
+#pragma unroll
+        for (int i = 0; i < 3; i++) rel[i] = cp[i] + cp[3 + i] * vx + cp[6 + i] * vy + cp[9 + i] * z - pp[i];   // world point - previous eye
+        float qx = rel[0] * pp[3] + rel[1] * pp[4] + rel[2] * pp[5];
+        float qy = rel[0] * pp[6] + rel[1] * pp[7] + rel[2] * pp[8];
+        float qz = rel[0] * pp[9] + rel[1] * pp[10] + rel[2] * pp[11];
+        if (qz > 1e-4f) {
+            float sx = ((qx / (qz * pp[12])) * 0.5f + 0.5f) * (float)R;
+            float sy = (1.f - ((qy / (qz * pp[12])) * 0.5f + 0.5f)) * (float)R;
+            mvx = (sx - px) * B[31];
+            mvy = (sy - py) * B[31];
+        }
+    }
+    float* m = (float*)(mvec + (size_t)y * pm) + 2 * x;
+    m[0] = mvx;
+    m[1] = mvy;
+}
+
+// k_sprite for an object upscaled by DLSS: colour + alpha come from DLSS' output (Wo x Wo, RGBA16F, row pitch `pitch` bytes, covering
+// the same sprite window as the native sprite), normal / depth from the native Wt x Wt sprite. Lighting and fog are applied after the
+// upscale, exactly as in k_sprite.
+__global__ void k_sprite_sr(const float* P, const float* O, const u16* o_nrm, const u16* o_alpha, const u16* o_depth,
+                            const u8* srcol, int pitch, int Wo, float* sc, float* sz, int Wt, int x0, int y0, int bw, int bh) {
+    int bx = blockIdx.x * blockDim.x + threadIdx.x;
+    int by = blockIdx.y * blockDim.y + threadIdx.y;
+    if (bx >= bw || by >= bh) return;
+    int W = (int)P[SP_W], H = (int)P[SP_H];
+    int x = x0 + bx, y = y0 + by;
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    int idx = y * W + x;
+    const float* Rc = P + SP_CAM_ROT;
+    const float* C = P + SP_CAM_POS;
+    float rx = (((float)x + 0.5f) / (float)W * 2.f - 1.f) * P[SP_TH_H];
+    float ry = (1.f - ((float)y + 0.5f) / (float)H * 2.f) * P[SP_TH_V];
+    float dw[3];
+#pragma unroll
+    for (int i = 0; i < 3; i++) dw[i] = Rc[i * 3 + 0] * rx + Rc[i * 3 + 1] * ry - Rc[i * 3 + 2];
+
+    const float* Rs = O + 4;
+    float ds[3];
+#pragma unroll
+    for (int j = 0; j < 3; j++) ds[j] = Rs[0 * 3 + j] * dw[0] + Rs[1 * 3 + j] * dw[1] + Rs[2 * 3 + j] * dw[2];
+    if (!(ds[2] < -1e-5f)) return;
+    float ht = O[0], zi = O[17];
+    float a = ds[0] / (-ds[2]) * zi / ht, b = ds[1] / (-ds[2]) * zi / ht;
+    if (!(a > -1.f && a < 1.f && b > -1.f && b < 1.f)) return;
+
+    // native sprite: normal + depth (alpha-weighted bilinear, like k_sprite)
+    float fx = (a + 1.f) * 0.5f * (float)Wt - 0.5f;
+    float fy = (1.f - b) * 0.5f * (float)Wt - 0.5f;
+    float x0f = floorf(fx), y0f = floorf(fy);
+    float ax = fx - x0f, ay = fy - y0f;
+    int HW = Wt * Wt;
+    float asum = 0.f, nn[3] = {0.f, 0.f, 0.f}, dd = 0.f;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int xx = min(max((int)x0f + dx, 0), Wt - 1), yy = min(max((int)y0f + dy, 0), Wt - 1);
+            int q = yy * Wt + xx;
+            float w = (dx ? ax : 1.f - ax) * (dy ? ay : 1.f - ay);
+            float al = 1.f / (1.f + expf(-h2f(o_alpha[q])));
+            float wa = w * al;
+            asum += wa;
+#pragma unroll
+            for (int c = 0; c < 3; c++) nn[c] += wa * h2f(o_nrm[c * HW + q]);
+            dd += wa * h2f(o_depth[q]);
+        }
+    }
+    if (asum < 0.02f) return;
+    float inv = 1.f / asum;
+    float d = dd * inv;
+    if (!(d > 0.f)) return;
+    float t = O[1] * (d + O[18]) / (-ds[2]);
+    if (!(t > 1e-3f) || !(t < sz[idx])) return;
+
+    // DLSS result: straight colour + alpha, bilinear weighted by alpha
+    float fxo = (a + 1.f) * 0.5f * (float)Wo - 0.5f;
+    float fyo = (1.f - b) * 0.5f * (float)Wo - 0.5f;
+    float xo0 = floorf(fxo), yo0 = floorf(fyo);
+    float bxo = fxo - xo0, byo = fyo - yo0;
+    float sa = 0.f, srgb[3] = {0.f, 0.f, 0.f};
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int xx = min(max((int)xo0 + dx, 0), Wo - 1), yy = min(max((int)yo0 + dy, 0), Wo - 1);
+            const u16* px = (const u16*)(srcol + (size_t)yy * pitch) + 4 * xx;
+            float w = (dx ? bxo : 1.f - bxo) * (dy ? byo : 1.f - byo);
+            float al = clampf(h2f(px[3]), 0.f, 1.f);
+            sa += w * al;
+#pragma unroll
+            for (int c = 0; c < 3; c++) srgb[c] += w * al * h2f(px[c]);
+        }
+    }
+    if (sa < 0.01f) return;
+    float inv_s = 1.f / sa;
+
+    float nx = nn[0] * inv, ny = nn[1] * inv, nz = nn[2] * inv;
+    float nl = fmaxf(sqrtf(nx * nx + ny * ny + nz * nz), 1e-6f);
+    nx /= nl; ny /= nl; nz /= nl;
+    float cy = O[2], sy = O[3];
+    float3 N = make_float3(cy * nx - sy * ny, sy * nx + cy * ny, nz);
+    float3 X = make_float3(C[0] + t * dw[0], C[1] + t * dw[1], C[2] + t * dw[2]);
+    float amb = P[SP_AMBIENT], sk = sky_k(amb);
+    float3 lit = add3(make_float3(amb, amb, amb), scene_light(P, X, N));
+    float3 alb = make_float3(fmaxf(srgb[0] * inv_s, 0.f), fmaxf(srgb[1] * inv_s, 0.f), fmaxf(srgb[2] * inv_s, 0.f));
+    float3 col = add3(mul3(alb, lit), make_float3(O[14], O[15], O[16]));
+    float f = 1.f - expf(-P[SP_FOG] * t);
+    col = mix3(col, make_float3(0.70f * sk, 0.78f * sk, 0.88f * sk), f);
+
+    float alpha = fminf(sa, 1.f) * O[13];
+    float* dst = sc + 3 * idx;
+    dst[0] = dst[0] * (1.f - alpha) + col.x * alpha;
+    dst[1] = dst[1] * (1.f - alpha) + col.y * alpha;
+    dst[2] = dst[2] * (1.f - alpha) + col.z * alpha;
+    if (sa >= 0.5f) sz[idx] = t;
+}
+
 // plain device-to-device copy of fp16 data (scene mode keeps every object's network output in its own sprite slot)
 __global__ void k_copy_u16(const u16* src, u16* dst, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;

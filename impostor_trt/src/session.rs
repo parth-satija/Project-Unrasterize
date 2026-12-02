@@ -8,8 +8,10 @@
 //! selectable resolution. `CropMode` / `loosen` pick the crop, `set_target_res` the resolution.
 use crate::asset::{self, HostAsset};
 use crate::geom::{azel_to_dir, camera_axes, dot, scale, V3};
+use crate::pipeline::scene_gpu::{SceneFrame, SrDraw};
 use crate::pipeline::{DispCfg, FrameParams, Meta, Pipeline};
 use crate::scene::{BuildParams, Item, Rng, SceneState};
+use crate::sr_plan::{self, SrCfg, SrTracker};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,9 @@ pub const DIST_MIN: f64 = 1.6;
 pub const DIST_MAX: f64 = 4.0;
 /// scene mode keeps the decoded views of at most this many different assets in VRAM
 pub const MAX_RESIDENT: usize = 8;
+/// after the view stops changing, scene mode keeps rendering this many frames while DLSS SR objects are on screen, so the
+/// temporal upscaler can accumulate its jittered samples and converge
+const SR_SETTLE_FRAMES: u32 = 32;
 /// resolution steps of the scene LOD for a dynamic engine (any multiple of 8 would work, but few steps mean few shape changes
 /// per frame and a small set to pre-warm)
 const LOD_STEPS: [usize; 9] = [32, 48, 64, 96, 128, 192, 256, 384, 512];
@@ -105,6 +110,21 @@ pub fn wrap(az: f64) -> f64 {
     (az + 180.0).rem_euclid(360.0) - 180.0
 }
 
+/// What the DLSS super-resolution policy decided for the last scene frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SrStats {
+    /// objects that need more pixels than the highest native resolution
+    pub wanting: usize,
+    /// of those, the ones inside the per-frame budget
+    pub using: usize,
+    /// the highest native network resolution (the LOD ladder's cap)
+    pub native_cap: usize,
+    /// side of the largest upscaled sprite
+    pub largest_out: usize,
+    /// objects that were actually drawn through DLSS in the last frame (0 while the DLSS backend is not running)
+    pub drawn: usize,
+}
+
 pub struct Session {
     pub meta: Meta,
     pub dirs: DataDirs,
@@ -141,6 +161,16 @@ pub struct Session {
     pub lod: bool,
     /// network pixels per screen pixel of an object's sprite (1 = sharp 1:1; lower = faster and softer)
     pub lod_scale: f32,
+    /// DLSS Super Resolution policy for scene objects (see `sr_plan`) and what it decided for the last frame
+    pub sr_cfg: SrCfg,
+    sr_tracker: SrTracker,
+    pub sr_stats: SrStats,
+    /// folder with the Streamline DLLs (None = the default search)
+    pub sr_sdk_dir: Option<PathBuf>,
+    /// why the DLSS backend could not start / was switched off (shown in the DLSS panel; `sr_retry` clears it)
+    pub sr_error: Option<String>,
+    /// rendered frames since the scene last changed (see `SR_SETTLE_FRAMES`)
+    sr_settle: u32,
     pending: Option<Pending>,
     next_slot: usize,
     last_tick: Instant,
@@ -177,6 +207,8 @@ impl Session {
             chan: 0, src: 0, snap: false, hold: true, smooth: true, tile: tile.max(64),
             crop: CropMode::Tight, loosen: 0.0, dirty: true,
             fps: 0.0, gpu_ms: 0.0, last_info: String::new(), world: SceneState::new(), scene_mode: false, lod: true, lod_scale: 1.0,
+            sr_cfg: SrCfg::default(), sr_tracker: SrTracker::default(), sr_stats: SrStats::default(),
+            sr_sdk_dir: None, sr_error: None, sr_settle: 0,
             pending: None, next_slot: 0, last_tick: now, last_frame: now, scene_key_last: None,
         };
         let c = s.disp_cfg();
@@ -459,6 +491,67 @@ impl Session {
         }
     }
 
+    /// Applies the super-resolution policy to this frame's objects: which of them need more pixels than the highest native
+    /// resolution, and which of those fit the per-frame budget. When the DLSS backend is running, the chosen objects are marked
+    /// (`ObjDraw::sr`) and the renderer draws them through DLSS; otherwise this only reports.
+    fn plan_sr(&mut self, frame: &mut SceneFrame, bp: &BuildParams) {
+        let native_cap = bp.res_list.last().copied().unwrap_or(0);
+        let live = self.pipe.sr_ready();
+        let mut cands = Vec::new();
+        let n = frame.objs.len();
+        for (idx, o) in frame.objs.iter().enumerate() {
+            if o.key == crate::scene::GHOST_KEY {
+                continue; // the placement ghost never uses SR
+            }
+            // an object that fills the whole view has an infinite span: it needs the full window
+            let span = if o.span_px.is_finite() { o.span_px } else { bp.w.max(bp.h) as f64 };
+            if let Some(job) = sr_plan::plan_object(&bp.res_list, span, bp.lod_scale, &self.sr_cfg, self.sr_tracker.was_sr(o.key)) {
+                // a cached sprite from before the object grew has fewer pixels than the native cap: it is re-rendered at the cap first
+                if live && o.res != native_cap {
+                    continue;
+                }
+                cands.push((o.key, (n - idx) as f64, job)); // objs are far -> near, so a larger idx is nearer
+            }
+        }
+        let wanting = cands.len();
+        let chosen = self.sr_tracker.select(cands, &self.sr_cfg);
+        if live {
+            for c in &chosen {
+                if let Some(o) = frame.objs.iter_mut().find(|o| o.key == c.0) {
+                    o.sr = Some(SrDraw { out_px: c.1.out_px });
+                    o.reuse = false; // DLSS needs a fresh, jittered render every frame
+                }
+            }
+        }
+        self.sr_stats = SrStats {
+            wanting,
+            using: chosen.len(),
+            native_cap,
+            largest_out: chosen.iter().map(|c| c.1.out_px).max().unwrap_or(0),
+            drawn: 0,
+        };
+    }
+
+    /// Starts the DLSS backend when Super Resolution is switched on in scene mode (once; a failure is kept in `sr_error`).
+    fn ensure_sr(&mut self) {
+        if !sr_plan::RENDERER_CONNECTED || !self.sr_cfg.enabled || self.sr_error.is_some() || self.pipe.sr_ready() {
+            return;
+        }
+        match self.pipe.enable_sr(self.sr_sdk_dir.as_deref()) {
+            Ok(gpu) => println!("[dlss] Super Resolution ready on {gpu}"),
+            Err(e) => {
+                eprintln!("[dlss] could not start: {e:#}");
+                self.sr_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// Shuts a failed DLSS backend down and allows starting it again.
+    pub fn sr_retry(&mut self) {
+        self.pipe.reset_sr();
+        self.sr_error = None;
+    }
+
     /// Resolutions the scene may give its objects (ascending). Just the current one when LOD is off or the model was not trained
     /// at several resolutions.
     pub fn scene_ladder(&self) -> Vec<usize> {
@@ -476,9 +569,16 @@ impl Session {
             res_list: self.scene_ladder(), lod_scale: self.lod_scale as f64,
         };
         let frame = self.world.build_frame(&bp);
+        self.ensure_sr();
+        let mut frame = frame;
+        self.plan_sr(&mut frame, &bp);
         let slot = self.next_slot;
         self.next_slot ^= 1;
         self.pipe.render_scene(&frame, slot)?;
+        self.sr_stats.drawn = self.pipe.sr_drawn();
+        if let Some(e) = self.pipe.sr_error() {
+            self.sr_error = Some(e);
+        }
         {
             // remember which sprites the GPU now holds, so the next frames can skip the network for objects that did not change
             let pipe = &self.pipe;
@@ -500,9 +600,17 @@ impl Session {
         let rendered = frame.objs.iter().filter(|o| !o.reuse).count();
         let cap = if self.world.frame_ms_target > 0.0 { format!(" / max {:.0}", self.world.frame_ms_target) } else { String::new() };
         self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.world.work_ms, cap, self.world.scene.lights.len());
+        if self.sr_cfg.enabled && self.sr_stats.wanting > 0 {
+            let verb = if self.sr_stats.drawn > 0 { "use" } else { "would use" };
+            self.last_info += &format!(", {} object(s) past the native {} px {verb} DLSS SR ({} drawn)", self.sr_stats.using, self.sr_stats.native_cap, self.sr_stats.drawn);
+        }
         // sprites over this frame's pass budget are still waiting: keep rendering until they have had their turn, even if the view
-        // itself stands still (render_scene_on_demand would otherwise see an unchanged scene and stop)
-        self.dirty = frame.deferred > 0;
+        // itself stands still (render_scene_on_demand would otherwise see an unchanged scene and stop). Same for DLSS objects: they
+        // keep getting new jitter frames for a while so the upscaler converges.
+        if self.sr_stats.drawn > 0 {
+            self.sr_settle += 1;
+        }
+        self.dirty = frame.deferred > 0 || (self.sr_stats.drawn > 0 && self.sr_settle < SR_SETTLE_FRAMES);
         let now = Instant::now();
         let ft = now.duration_since(self.last_frame).as_secs_f64().max(1e-6);
         self.last_frame = now;
@@ -529,6 +637,9 @@ impl Session {
         let key = self.scene_key(w, h);
         if !self.dirty && self.scene_key_last == Some(key) {
             return Ok((self.flush()?, false));
+        }
+        if self.scene_key_last != Some(key) {
+            self.sr_settle = 0; // the picture changed: DLSS starts converging again
         }
         let shown = self.render_scene(w, h)?;
         self.scene_key_last = Some(key);

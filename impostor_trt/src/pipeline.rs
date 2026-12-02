@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub mod scene_gpu;
+pub mod sr_backend;
 
 pub const NPARAMS: usize = 40;
 const KERNELS: &str = include_str!("kernels.cu");

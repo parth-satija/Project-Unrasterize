@@ -54,6 +54,19 @@ Usage (WSL2 first, Windows works too)
   python train_neural_texture_geometry_signature.py --mode bench      # VRAM / speed; encode-once vs decode-per-view latency
   python train_neural_texture_geometry_signature.py --mode train
   python train_neural_texture_geometry_signature.py --mode bake --checkpoint <ckpt.pt>   # one signature per asset (EMA weights)
+  python train_neural_texture_geometry_signature.py --mode train --auto_decoder --out_dir D:\\project\\runs\\texture_geometry_signature_ad
+
+AUTO-DECODER TEST  (--auto_decoder)
+  Diagnostic: "is the encoder (or --w_material) the bottleneck, or the decoders?". The encoder is removed and every TRAIN asset
+  gets a FREE learnable signature (nn.Embedding [n_train_assets, signature_dim], random init, std --ad_init_std) trained jointly
+  with the decoders under the same G-buffer losses. Reading the result:
+    * train assets render sharply from free codes  -> the decoders are fine; the encoder / the material loss is what limits Model 3
+    * train assets are still blobs                 -> decoders / view conditioning / losses are the limit; a longer signature
+                                                      (or a better encoder) will not help
+  Details: train on the same train split as a normal run (the held-out assets have no code, so the [val] lines are measured on
+  TRAIN samples with the EMA weights); the K source views are never used, so training fetches K=1; --cuda_graph is disabled;
+  material loss is 0 by construction. --mode bake on an auto-decoder checkpoint writes the codes to asset_signatures.pt.
+  Use a separate --out_dir so the checkpoints / samples do not mix with a normal run.
 
 Needs train_neural_impostor.py (and for the optional paths cuda_graph_step.py, gpu_zstd_data.py, gzc_format.py) next to this
 file. Calibration is shared: pass --calib_dir <impostor out_dir>/calib_cache to reuse the impostor's calibration.
@@ -136,6 +149,11 @@ def parse_args():
                    help="resolution the decoders generate at (8 * 2^n; --resolution / low_res must be a power of 2). "
                         "0 = resolution // 4 (the legacy 256 -> 1024 ratio). Module C upscales low_res -> resolution")
     p.add_argument("--decoder_ch", type=int, default=512, help="channels of the 8x8 decoder seed (legacy base_channels)")
+    p.add_argument("--auto_decoder", action="store_true",
+                   help="diagnostic: no encoder; every TRAIN asset gets a free learnable signature (nn.Embedding) trained with the "
+                        "decoders. Tests whether the decoders can render the assets from unconstrained codes (--mode train / bake)")
+    p.add_argument("--ad_init_std", type=float, default=0.1,
+                   help="--auto_decoder: std of the random initial signatures (baked encoder signatures have std ~0.13)")
     # sampling
     p.add_argument("--k_max", type=int, default=3, choices=[3, 6], help="source views per sample: 3 = triangle, 6 = + 3 opposite vertices")
     p.add_argument("--p_extra", type=float, default=0.5, help="when k_max=6: probability a batch uses all 6 views")
@@ -411,10 +429,16 @@ class Compositor(nn.Module):
     """forward(w) -> dict(rgb, nrm, alpha_logit, depth, signature, signatures, vv, ...): the impostor's G-buffer contract.
     w = dict(src_img [B,K,3,H,W], vv [B,K] valid views, view [B,16] target viewpoint)  (see make_input_fn)."""
 
-    def __init__(self, signature_dim=512, low_res=64, high_res=256, decoder_ch=512):
+    def __init__(self, signature_dim=512, low_res=64, high_res=256, decoder_ch=512, n_codes=0, code_std=0.1):
         super().__init__()
         self.high_res, self.low_res = high_res, low_res
-        self.encoder = AssetEncoder(3, signature_dim)
+        self.n_codes = n_codes
+        if n_codes:                       # --auto_decoder: a free signature per training asset instead of an encoder
+            self.encoder = None
+            self.codes = nn.Embedding(n_codes, signature_dim)
+            nn.init.normal_(self.codes.weight, std=code_std)
+        else:
+            self.encoder = AssetEncoder(3, signature_dim)
         self.texture_decoder = TextureDecoder(signature_dim, VIEW_DIM, out_res=low_res, base_channels=decoder_ch)
         self.geometry_engine = UNetGeometryEngine(signature_dim, VIEW_DIM, out_res=low_res, base_channels=decoder_ch)
         self.upscaler = EdgeAwarePixelShuffleUpscaler(in_channels=4, scale=max(high_res // low_res, 1))
@@ -425,6 +449,8 @@ class Compositor(nn.Module):
     def encode(self, img, vv=None):
         """img [B,K,3,H,W] source views of ONE asset per row -> (pooled signature [B,D], per-view signatures [B,K,D]).
         vv [B,K] marks the valid views (default: all). This pooled vector is the per-asset signature."""
+        if self.encoder is None:
+            raise RuntimeError("this model was built with --auto_decoder: it has no encoder (the signatures are model.codes)")
         sigs = self.encoder.forward_multiview(img)
         if vv is None:
             vv = torch.ones(sigs.shape[:2], device=sigs.device)
@@ -443,6 +469,12 @@ class Compositor(nn.Module):
         return dict(rgb=rgb.float(), nrm=nrm_lo.float(), alpha_logit=alpha_lo.float(), depth=depth.float())
 
     def forward(self, w):
+        if self.n_codes:                  # --auto_decoder: look the signature up by asset index; no source view is used
+            sig = self.codes(w["asset_idx"])
+            out = self.decode(sig, w["view"])
+            out.update(signature=sig.float(), signatures=sig.float().unsqueeze(1),
+                       vv=torch.ones(sig.shape[0], 1, device=sig.device))      # one "view" -> material loss is exactly 0
+            return out
         sig, sigs = self.encode(w["src_img"], w["vv"])
         out = self.decode(sig, w["view"])
         out.update(signature=sig.float(), signatures=sigs.float(), vv=w["vv"])
@@ -450,17 +482,23 @@ class Compositor(nn.Module):
 
 
 def make_model(cfg):
-    return Compositor(cfg.signature_dim, resolve_low_res(cfg), cfg.resolution, cfg.decoder_ch)
+    n_codes = len(cfg.ad_assets) if getattr(cfg, "auto_decoder", False) else 0
+    return Compositor(cfg.signature_dim, resolve_low_res(cfg), cfg.resolution, cfg.decoder_ch,
+                      n_codes=n_codes, code_std=getattr(cfg, "ad_init_std", 0.1))
 
 
 def param_breakdown(m):
-    parts = {"encoder": m.encoder, "texture": m.texture_decoder, "geometry": m.geometry_engine, "upscaler": m.upscaler}
-    return "  ".join(f"{k}={count_params(v):.2f}M" for k, v in parts.items())
+    parts = {"encoder": m.encoder, "codes": m.codes if m.n_codes else None,
+             "texture": m.texture_decoder, "geometry": m.geometry_engine, "upscaler": m.upscaler}
+    return "  ".join(f"{k}={count_params(v):.2f}M" for k, v in parts.items() if v is not None)
 
 
 def arch_note(cfg):
     low = resolve_low_res(cfg)
-    return f"decoders {low}px -> Module C x{cfg.resolution // low} -> {cfg.resolution}px, signature {cfg.signature_dim}"
+    note = f"decoders {low}px -> Module C x{cfg.resolution // low} -> {cfg.resolution}px, signature {cfg.signature_dim}"
+    if getattr(cfg, "auto_decoder", False):
+        note += f", AUTO-DECODER: {len(cfg.ad_assets)} free signatures, no encoder"
+    return note
 
 
 # =============================================================================
@@ -474,8 +512,19 @@ def make_input_fn(cfg):
         m = g["src_mask"][:, :K].unsqueeze(2)                              # [B,K,1,H,W]
         bg = _bg_tensor(cfg, m.device).view(1, 1, 3, 1, 1)
         img = g["src_rgb"][:, :K] * m + bg * (1 - m)                        # the plain render the encoder is meant to see
-        return dict(src_img=img, vv=g["src_valid"][:, :K].float(), view=view_vector(g["tgt_pos"], g["tgt_rot"]))
+        x = dict(src_img=img, vv=g["src_valid"][:, :K].float(), view=view_vector(g["tgt_pos"], g["tgt_rot"]))
+        if "asset_idx" in g:                                               # --auto_decoder: row of the code table
+            x["asset_idx"] = g["asset_idx"]
+        return x
     return inputs
+
+
+def prep_batch(b, device):
+    """The impostor's prepare_batch plus the asset index (--auto_decoder); the shared prepare_batch does not carry it."""
+    g = prepare_batch(b, device)
+    if "asset_idx" in b:
+        g["asset_idx"] = b["asset_idx"].to(device).long()
+    return g
 
 
 def material_consistency_loss(sigs, vv):
@@ -507,7 +556,7 @@ def evaluate_sig(model, loader, geom, inputs_fn, cfg, device, K, max_batches, am
     for bi, b in enumerate(loader):
         if bi >= max_batches:
             break
-        g = prepare_batch(b, device)
+        g = prep_batch(b, device)
         x = inputs_fn(g, K)
         w = warp_sources(g, K, geom, cfg.vis_tol)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
@@ -555,6 +604,63 @@ def build_assets(cfg):
               f"{'OK' if a.ok else 'FLAGGED ' + '; '.join(a.report.get('flags', []))} ({time.time() - t0:.1f}s)")
         assets.append(a)
     return assets
+
+
+# =============================================================================
+# --auto_decoder: which TRAIN asset every sample belongs to (the shared pipeline's batches carry no asset id, and
+# train_neural_impostor.py / gpu_zstd_data.py stay untouched: ids are attached here, per data mode)
+# =============================================================================
+class AdChunkStreamer(ChunkStreamer):
+    """--data_mode gpu: a ChunkStreamer whose chunks know the train-asset index of every one of their views."""
+
+    def _upload(self, g, arrays):
+        chunk = super()._upload(g, arrays)
+        sizes = [self.plans[a].n for a in g]                       # Chunk lays its views out asset after asset, in g order
+        chunk.view_asset = torch.from_numpy(np.repeat(np.asarray(g, np.int64), sizes)).to(self.device)
+        return chunk
+
+
+class AdDataset(ImpostorDataset):
+    """--data_mode loader: items also carry the index of their asset in the list the dataset was built from."""
+
+    def __getitem__(self, k):
+        d = super().__getitem__(k)
+        d["asset_idx"] = torch.tensor(self.items[k][0], dtype=torch.long)
+        return d
+
+
+def hook_store_ids(store, plans):
+    """--data_mode gpuzstd: remember the sample ids of every store.batch() so batch_with_ids can map them to assets."""
+    store._ad_view_asset = np.repeat(np.arange(len(plans)), [p.n for p in plans])
+    inner = store._sample_ids
+
+    def record(B):
+        ids = inner(B)
+        store._ad_ids = ids
+        return ids
+    store._sample_ids = record
+
+
+def batch_with_ids(source, kind, B, K, dev):
+    """source.batch(B, K) plus b["asset_idx"] [B]: the train-asset index (= row of the code table) of every sample."""
+    if kind == "chunk":                                            # same as Chunk.batch, keeping the sample ids
+        ids = source.sample_ids(B)
+        b = source.gather(ids, K)
+        b["asset_idx"] = source.view_asset[source.tgt[ids]]
+    else:                                                          # GpuZstdStore
+        b = source.batch(B, K)
+        b["asset_idx"] = torch.from_numpy(source._ad_view_asset[source.tgt_np[source._ad_ids]]).to(dev)
+    return b
+
+
+class CallableLoader:
+    """Iterable of n batches from fn(): validation on TRAIN samples (--auto_decoder) for the VRAM-resident data modes."""
+
+    def __init__(self, fn, n):
+        self.fn, self.n = fn, n
+
+    def __iter__(self):
+        return (self.fn() for _ in range(self.n))
 
 
 # =============================================================================
@@ -645,7 +751,24 @@ def run_selftest(cfg):
     print(f"[selftest] target-camera conditioning: max output change for another viewpoint {d_view:.1e}  ", "PASS" if view_ok else "FAIL")
     if not view_ok:
         print("[error] selftest: the output does not depend on the target viewpoint")
-    return geo_ok and contract_ok and inv_ok and overfit_ok and view_ok
+
+    # 6. --auto_decoder model: no encoder, one free code per asset, the same G-buffer contract, the codes receive gradients
+    ad_cfg = copy.copy(scfg)
+    ad_cfg.auto_decoder, ad_cfg.ad_assets = True, [f"a{i}" for i in range(n)]
+    ad_model = make_model(ad_cfg).to(dev)
+    ad_model.train()
+    o_ad = ad_model(dict(x, asset_idx=torch.arange(n, device=dev)))
+    L_ad, _c = loss_fn(o_ad, g, cfg)
+    L_ad["total"].backward()
+    gr = ad_model.codes.weight.grad
+    ad_ok = (ad_model.encoder is None and tuple(ad_model.codes.weight.shape) == (n, cfg.signature_dim)
+             and all(tuple(o_ad[k].shape) == s and bool(torch.isfinite(o_ad[k]).all()) for k, s in want.items())
+             and gr is not None and bool(gr.abs().sum() > 0) and float(L_ad["material"].detach()) == 0.0)
+    print(f"[selftest] auto-decoder model ({count_params(ad_model):.2f} M params, {param_breakdown(ad_model)}): contract + "
+          f"gradient into the free codes + zero material loss: ", "PASS" if ad_ok else "FAIL")
+    if not ad_ok:
+        print("[error] selftest: the --auto_decoder model failed (no encoder / contract / code gradient)")
+    return geo_ok and contract_ok and inv_ok and overfit_ok and view_ok and ad_ok
 
 
 def run_validate(cfg):
@@ -732,6 +855,14 @@ def run_bake(cfg):
         ck = torch.load(ck_path, map_location=dev, weights_only=False)
     except Exception as e:
         fail(f"cannot load {ck_path}: {type(e).__name__}: {e}")
+    if ck.get("args", {}).get("auto_decoder"):             # auto-decoder run: the signatures ARE the trained codes, no encoding
+        names, codes = ck["args"]["ad_assets"], ck["ema"]["codes.weight"].float().cpu()
+        out = Path(cfg.out_dir); out.mkdir(parents=True, exist_ok=True)
+        path = out / "asset_signatures.pt"
+        torch.save(dict(signatures={n: codes[i].clone() for i, n in enumerate(names)}, n_views={n: 0 for n in names},
+                        step=ck.get("step"), args=ck["args"], auto_decoder=True), path)
+        print(f"[bake] auto-decoder checkpoint: {len(names)} learned codes (EMA) -> {path}")
+        return
     for k in ARCH_KEYS:                                   # rebuild the architecture the checkpoint was trained with
         if k in ck.get("args", {}):
             setattr(cfg, k, ck["args"][k])
@@ -801,11 +932,17 @@ def run_train(cfg):
     val_a = [usable[i] for i in order[:nval]]
     tr_a = [usable[i] for i in order[nval:]]
     print(f"[data] train assets={len(tr_a)}  val assets={[a.name for a in val_a]}")
+    ad = cfg.auto_decoder
+    if ad:
+        cfg.ad_assets = [a.name for a in tr_a]            # row i of the code table = train asset i (kept in the checkpoint args)
+        print(f"[auto-decoder] {len(tr_a)} free {cfg.signature_dim}-d signatures (init std {cfg.ad_init_std}), no encoder, "
+              f"K=1 source view fetched per sample. [val] lines are measured on TRAIN samples "
+              f"(the {len(val_a)} held-out assets have no code)")
     streamer = chunk = store = None
     dl_tr = None
     if cfg.data_mode in ("gpu", "gpuzstd"):
         if cfg.data_mode == "gpu":
-            streamer = ChunkStreamer(tr_a, cfg, dev)
+            streamer = (AdChunkStreamer if ad else ChunkStreamer)(tr_a, cfg, dev)
         else:
             if dev.type != "cuda":
                 fail("--data_mode gpuzstd needs a CUDA device")
@@ -813,15 +950,23 @@ def run_train(cfg):
                 fail("--data_mode gpuzstd needs --cache_dir (the folder written by convert_gpu_cache.py)")
             from gpu_zstd_data import GpuZstdStore
             try:
-                store = GpuZstdStore([AssetPlan(a, cfg) for a in tr_a], cfg, dev, norm_path(cfg.cache_dir))
+                tr_plans = [AssetPlan(a, cfg) for a in tr_a]
+                store = GpuZstdStore(tr_plans, cfg, dev, norm_path(cfg.cache_dir))
             except RuntimeError as e:
                 fail(str(e))
-        val_plans = [AssetPlan(a, cfg) for a in val_a]
-        val_chunk = Chunk(val_plans, [decode_asset(plan_args(p, cfg)) for p in val_plans], cfg, dev, stride=cfg.val_stride)
-        dl_va = ValLoader(val_chunk, cfg.batch_size)
-        print(f"[data] val samples={val_chunk.n_samples} (resident in {dev.type})")
+            if ad:
+                hook_store_ids(store, tr_plans)
+        if ad:
+            dl_va = None                                   # set below, once get_batch exists: validation on train samples
+        else:
+            val_plans = [AssetPlan(a, cfg) for a in val_a]
+            val_chunk = Chunk(val_plans, [decode_asset(plan_args(p, cfg)) for p in val_plans], cfg, dev, stride=cfg.val_stride)
+            dl_va = ValLoader(val_chunk, cfg.batch_size)
+            print(f"[data] val samples={val_chunk.n_samples} (resident in {dev.type})")
     else:
-        ds_tr, ds_va = ImpostorDataset(tr_a, cfg), ImpostorDataset(val_a, cfg, stride=cfg.val_stride)
+        DS = AdDataset if ad else ImpostorDataset
+        ds_tr = DS(tr_a, cfg)
+        ds_va = DS(tr_a, cfg, stride=cfg.val_stride) if ad else ImpostorDataset(val_a, cfg, stride=cfg.val_stride)
         kw = dict(num_workers=cfg.num_workers, pin_memory=dev.type == "cuda",
                   persistent_workers=cfg.num_workers > 0, prefetch_factor=2 if cfg.num_workers > 0 else None)
         dl_tr = DataLoader(ds_tr, batch_size=cfg.batch_size, shuffle=True, drop_last=True, **kw)
@@ -833,6 +978,9 @@ def run_train(cfg):
     model = make_model(cfg).to(dev)
     ema = EMA(model, cfg.ema)
     use_graph = cfg.cuda_graph
+    if use_graph and ad:
+        print("[warn] --cuda_graph disabled: --auto_decoder looks the codes up per sample (not captured)")
+        use_graph = False
     if use_graph:
         why = cuda_graph_blockers(cfg, dev)
         if why:
@@ -851,6 +999,9 @@ def run_train(cfg):
         if ck_path:
             try:
                 ck = torch.load(ck_path, map_location=dev, weights_only=False)
+                if ad and ck.get("args", {}).get("ad_assets") != cfg.ad_assets:
+                    raise ValueError("the checkpoint's asset list differs from the current train split "
+                                     "(the codes would be assigned to the wrong assets; same --seed / --val_assets / data needed)")
                 model.load_state_dict(ck["model"]); ema.model.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"])
             except Exception as e:
                 if streamer is not None:
@@ -904,14 +1055,17 @@ def run_train(cfg):
     def get_batch(K):
         nonlocal it
         if store is not None:
-            return store.batch(cfg.batch_size, K)
+            return batch_with_ids(store, "store", cfg.batch_size, K, dev) if ad else store.batch(cfg.batch_size, K)
         if streamer is not None:
-            return chunk.batch(cfg.batch_size, K)
+            return batch_with_ids(chunk, "chunk", cfg.batch_size, K, dev) if ad else chunk.batch(cfg.batch_size, K)
         try:
             return next(it)
         except StopIteration:
             it = iter(dl_tr)
             return next(it)
+
+    if ad and dl_tr is None:                               # VRAM-resident modes: validate on random TRAIN batches
+        dl_va = CallableLoader(lambda: get_batch(3), cfg.val_batches)
 
     graphed = None
     if use_graph:
@@ -936,9 +1090,9 @@ def run_train(cfg):
                 n_img += cfg.batch_size
             else:
                 for _ in range(cfg.accum):
-                    K = pick_k(cfg, rng)
+                    K = 1 if ad else pick_k(cfg, rng)       # --auto_decoder: no source view is used, fetch just one
                     b = get_batch(K)
-                    g = prepare_batch(b, dev)
+                    g = prep_batch(b, dev)
                     apply_view_dropout(g, K, cfg.view_dropout, rng)
                     x = inputs_fn(g, K)
                     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
@@ -1073,6 +1227,8 @@ def main():
                   "Copy the renders to the WSL ext4 filesystem (e.g. ~/data/renders) and pass --data_root.")
     if cfg.resolution % 8:
         fail("--resolution must be divisible by 8")
+    if cfg.auto_decoder and cfg.mode not in ("train", "bake"):
+        fail("--auto_decoder is for --mode train (bake detects an auto-decoder checkpoint by itself)")
     if cfg.mode in ("train", "bench", "selftest"):
         why = check_res(cfg)
         if why:

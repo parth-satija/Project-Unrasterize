@@ -10,9 +10,9 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 > The other two architectures are warp-based models that sit on the same data pipeline. They are the baselines and stepping
 > stones that tell us how much the signature model has to learn on its own.
 >
-> **Work in progress:** the signature model's **training and its inference side are both still in development**. It has no
-> trained checkpoint in this repository yet and no Rust/TensorRT runtime (sections 5.3, 6, 6.6). Its architecture, losses and
-> PyTorch scripts are documented as they exist today. Only its parameter count and benchmark timings are reported (12.5).
+> **Work in progress:** the signature model's **training is still in development** and its inference side is only partly done: a decode-only Rust/TensorRT path now exists (6.6), without scene mode. Checkpoints exist but validate poorly so far (best `psnr_fg` 14.19 dB for `s_s70k_a60_r1`, against 26.49 dB for Model 1; 12.2).
+> Its architecture, losses and PyTorch scripts are documented as they exist today (sections 5.3, 6). Only its parameter count, benchmark timings
+> and that one stored validation figure are reported (12.2, 12.5).
 
 
 ## Project status
@@ -22,13 +22,103 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 | Data generation, calibration, `.gzc` cache, the three loading modes | Functional; under continued refinement |
 | Model 1 (Impostor): training, validation, ONNX/TensorRT export, Rust runtime | Functional (checkpoint `s50k_a60_r2`); evaluation and tuning ongoing |
 | Model 2 (Texture + Geometry): training, export, Rust runtime | Trained and exported (checkpoint `u_s50k_a60_r1`); evaluation, runtime benchmark and parity check **work in progress** |
-| **Model 3 (Signature, primary research direction)** | **Work in progress**: architecture and scripts implemented; training, evaluation, diagnostics and the inference side are in development |
+| **Model 3 (Signature, primary research direction)** | **Work in progress**: architecture and scripts implemented; training, evaluation and diagnostics are in development; decode-only Rust/TensorRT runtime implemented (orbit viewer; no scene mode, parity and timings WIP) |
 | Dedicated benchmark section (multi-seed, three-model comparison, generalisation gap) | **Work in progress** (12.8) |
 | Scene mode: render-on-demand, sprite cache, pass budget, per-object LOD (9.3.1) | Implemented; not yet benchmarked (12.6) |
 | Scene mode: DLSS Super Resolution (`sr_plan.rs`, `dlss/`) | **Work in progress**: planning logic and Streamline backend exist, not wired into scene mode, disabled by default (9.3.1) |
 | Figures | **Work in progress** |
 
 Section 12 holds the results available today: the two current checkpoints and the benchmark timings of all three architectures. This is an active research project: **no component is considered final**, and work to improve the data pipeline, all three models, the inference engine and the GUI is ongoing. Everything not yet measured is marked **WIP**. The full list is in 13.
+
+---
+
+## Positioning: how this differs from NeRF and 3D Gaussian Splatting
+
+This section states what the three models here are, what they are not, and where they stand against NeRF and 3D Gaussian Splatting (3DGS). It is deliberately conservative: **nothing in this repository has been benchmarked against NeRF or 3DGS**, so every statement about those methods below comes from the public literature and general knowledge, not from our own runs. Statements about our models come from sections 5, 6 and 12 and are marked WIP where not measured.
+
+### The one-paragraph version
+
+NeRF and 3DGS **fit one scene at a time**: given posed photos, they optimise a representation (an MLP / feature grid, or millions of Gaussians) that reproduces that scene, and the result is a scene-specific model. This project trains **one network that is shared by all assets**, then renders a *new* asset without any per-asset optimisation. Models 1 and 2 do this by warping nearby source views using their depth and having a small network blend them (view interpolation with explicit geometry). Model 3 tries to go further and replace the sources with a 512-number code. That makes our problem **different, and in one respect easier, than what NeRF/3DGS solve**: Models 1 and 2 are given ground-truth depth and normals for their source views, which NeRF/3DGS must recover from RGB alone.
+
+### What each approach takes in, stores and produces
+
+| | NeRF (vanilla and fast variants) | 3D Gaussian Splatting | Model 1 / 2 (warp-based) | Model 3 (signature, WIP) |
+|---|---|---|---|---|
+| What is learned | one scene per optimisation run | one scene per optimisation run | one network for all assets | one network for all assets |
+| Training input | posed RGB images of the scene (geometry is recovered) | posed RGB images, usually plus an SfM point cloud | multi-view renders **with** depth, normals, mask and pose (from Blender) | the same data |
+| Input at render time | the trained scene model | the trained Gaussians | K source views (rgb, normals, depth) of the asset + target camera | a 512-d asset code + a 16-d viewpoint |
+| Per-asset storage | network / grid weights (from about a megabyte to tens of MB) | typically tens to hundreds of MB per scene | the source views: about 88 MiB uncompressed for a 118-view asset at 256 px (4.8); compressed size in the `.gzc` cache is WIP | 512 numbers (2 KiB in fp32), **if it works** |
+| Cost to add a new asset | minutes to hours of optimisation | minutes of optimisation | **no training**; needs a Blender render pass + calibration (3.4) | **no training**; needs one encoder pass (`--mode bake`) |
+| Output | RGB (and depth), appearance baked with the capture lighting | RGB (and depth), appearance baked with the capture lighting | **G-buffer**: rgb, world normal, alpha, depth | the same G-buffer |
+| Scene scope | whole scenes, including unbounded real captures | whole scenes, including unbounded real captures | **single objects**, camera at about 2.5 R (runtime range 1.6 to 4 R) | single objects, fixed 2.5 R |
+| Rendering primitive | volume rendering (ray marching) | depth-sorted rasterisation of Gaussians | CUDA warp + a small U-Net (TensorRT) producing a 2D sprite | a decoder producing a 2D sprite |
+
+### Where our approach differs in kind
+
+1. **Amortised versus per-scene.** The defining difference. NeRF/3DGS pay an optimisation cost for every scene and get very high fidelity on that scene. We pay one training cost (about 42.5 minutes for the Model 1 run, 12.5) and then pay nothing per asset. The price is that quality on an unseen asset is bounded by what a small shared network can do.
+2. **We are given geometry.** The data pipeline produces exact depth, normals and masks (4.1). Models 1 and 2 use them at runtime. This is a real advantage in difficulty and the reason they can be so small (0.42 M and 0.92 M parameters). NeRF/3DGS need only RGB and poses. A fair statement is *"image-based rendering with learned blending on synthetic data with perfect geometry"*, not *"a mesh-free NeRF replacement"*. The opening description ("without a mesh, a texture or a rasterizer") is accurate in that no mesh or texture is stored or rasterised, but Models 1 and 2 still depend on depth maps, which are geometry.
+3. **G-buffer output instead of baked radiance.** We output normals, alpha and depth, so the engine can light the object itself (scene mode shades with the predicted normals, 9.3). Our renders use bright, shadow-free lighting (4.1), so there is no baked-in shadow to fight. Vanilla NeRF/3DGS bake the capture lighting into view-dependent colour; relightable variants exist but are separate research lines and are not what is being compared here.
+4. **Object sprites, not scene reconstruction.** Our output is a 2D sprite per object, composited by depth. This is cheap and fits a conventional scene (and LOD, 10.7), but it is a billboard approximation for far objects, has no shadows, and cannot reproduce parallax inside a sprite that the cached view does not contain (9.3). NeRF/3DGS render a true 3D representation from any camera inside their capture region.
+5. **Both families are static.** None of the three models, nor vanilla NeRF/3DGS, handles animation or deformation.
+
+### Speed and quality: what can and cannot be said
+
+* **Speed (measured, Model 1 only).** The TensorRT engine runs the Impostor model at **2.25 ms GPU / 404 fps wall at 256 px** on an RTX 5070 Laptop GPU (12.6), with the network being 95% of the frame. 3DGS is known for real-time rendering of full scenes at high resolution on desktop GPUs, so the two are in the same general territory, but **the workloads differ** (a 256 px object sprite versus a full-frame scene), so we do not claim to be faster or slower. Vanilla NeRF is far slower to render; fast variants (hash grids and similar) close much of that gap.
+* **Quality (not comparable).** Our headline number is **26.03 dB foreground PSNR on three held-out assets at 256 px** for Model 1 (12.2), against a 21.95 dB non-learned warp-blend baseline. NeRF/3DGS papers report PSNR on their own benchmark scenes (on the order of 30+ dB for synthetic object scenes and the high 20s for real unbounded scenes, per the original papers, not re-measured here). Those numbers are **per-scene fits evaluated on held-out views of the same scene**, at different resolutions and with different masking. Ours measure **generalisation to assets never seen in training**, foreground only. The two kinds of number must not be compared directly, and we make no claim of matching NeRF/3DGS fidelity.
+* **Closest relatives.** Models 1 and 2 are in the spirit of learned image-based rendering (IBRNet-style blending of warped neighbours) rather than NeRF/3DGS. Model 3 is in the spirit of feed-forward / amortised 3D approaches that map a few images to a representation in one pass, at a much smaller scale than the published ones. A proper literature comparison against those methods is not done.
+
+### The three models side by side
+
+Parameter counts, speeds and PSNR values are the ones reported in sections 5 and 12. "WIP" means not measured yet.
+
+| | Model 1: Impostor | Model 2: Texture + Geometry | Model 3: Signature (WIP) |
+|---|---|---|---|
+| Idea | warp neighbouring views with their depth, learn the blend and the hole fill | same warp, plus an asset code and separate texture / geometry decoders | encode the asset into one 512-d code, decode any view from code + camera |
+| Parameters | 0.42 M | 0.92 M | 49.77 M |
+| Needs source views at runtime | yes | yes | no (code only) |
+| Needs ground-truth depth at runtime | yes (warp) | yes (warp) | no |
+| Held-out `psnr_fg` | 26.03 dB at step 50,000 (best seen 26.49) | 25.56 dB best seen; step-50,000 value WIP | 14.19 dB best seen (`s_s70k_a60_r1`, step 70,000) |
+| GPU time at 256 px (TensorRT) | 2.25 ms | WIP | WIP (engine built) |
+| Training step (bench) | 54 ms | 74 ms | 63 ms |
+| Runtime / multires / LOD | yes / yes / yes | exportable (`texgeo`) / yes / yes | decode-only engine, no scene mode / no / no |
+
+### Advantages and disadvantages of each approach
+
+**Model 1: Impostor (the strongest measured result today)**
+
+| Advantages | Disadvantages |
+|---|---|
+| Smallest and fastest: 0.42 M parameters, 2.25 ms GPU per 256 px frame in TensorRT, which makes many-object scenes plausible | Quality is capped by the warp: depth errors, occlusions and holes in the source views flow straight into the output (the hole slot only paints what no source sees) |
+| Beats the non-learned warp blend by +4.09 dB `psnr_fg` on held-out assets, so the learning adds measurable value over plain reprojection | Needs the source views, depth and normals of every asset in VRAM at run time (about 88 MiB uncompressed per 118-view asset at 256 px, 4.8), so per-asset storage is large |
+| No per-asset training; new assets only need renders and calibration | Needs dense, calibrated multi-view data with ground-truth depth (Blender), which real photographs do not provide |
+| Multires and dynamic-resolution engine give per-object LOD (10.7) | Fixed camera distance in training (2.5 R); no learned asset prior to fall back on when sources are poor |
+| Cheapest to train (about 42.5 minutes for 50,000 steps in the real run) | Evidence is one seed and three held-out assets, so the 26 dB figure is noisy (6.4) |
+
+**Model 2: Texture + Geometry**
+
+| Advantages | Disadvantages |
+|---|---|
+| Splits appearance (texture decoder: rgb, alpha) from shape (geometry decoder: normal, depth), which is cleaner for relighting and for diagnosing which part fails | Not shown to beat Model 1 so far: its best validation `psnr_fg` (25.56 dB) is below Model 1's best (26.49 dB), with a single seed and three assets, so this is weak evidence either way |
+| Asset-level and view-level conditioning (signature + Fourier view embedding, FiLM at every stage) is a stepping stone towards Model 3 | About 2.2x the parameters and a slower training step (74 ms vs 54 ms) for no demonstrated quality gain yet |
+| Same runtime path as Model 1 (exportable as `texgeo`) | Its "signature" is only a conditioning vector on top of the full warp, so it carries none of Model 3's storage or generalisation benefits |
+| | Final-step validation, runtime benchmark and parity check are all WIP (12.2, 12.6) |
+
+**Model 3: Signature (primary research direction, work in progress)**
+
+| Advantages (by design, **not yet demonstrated**) | Disadvantages and open risks |
+|---|---|
+| Asset storage would be about 2 KiB (512 numbers) instead of tens of MB of source views | Checkpoints exist but validate far below Model 1 and below the warp-blend baseline (best `psnr_fg` 14.19 dB vs 26.49 dB and 21.95 dB), with no diagnostics yet (12.2, 12.4); the runtime is decode-only with no scene mode (6.6) |
+| Decode cost would not depend on geometric complexity, and no depth or source images are needed at run time | 49.77 M parameters trained on only 57 assets: whether a 512-d code generalises to unseen assets rather than memorising training ones is **the open question** (6.4); the first stored validation figure (12.2) is poor, which fits a generalisation problem but has not been diagnosed |
+| Encode once, decode per view (`encode` / `decode` split, `--mode bake`) | A fixed-size code will probably lose fine texture and thin geometry compared with the warp models, which copy detail directly from the source pixels (a hypothesis, not a measurement) |
+| Closest in spirit to amortised / feed-forward 3D methods, so it is the route to a compact neural asset format | Fixed output resolution (64 px decoders + upscaler, no multires), low-resolution normals and alpha, no distance in the viewpoint vector (6.4) |
+| | Train / bake mismatch: the signature averages 3 bracketing views in training but all views when baked |
+
+### What we do not claim
+
+* We do not claim to match or beat NeRF or 3DGS in visual quality, in speed, or in generality. Those methods reconstruct real, unbounded scenes from photographs; ours render single synthetic objects from a calibrated Blender dataset.
+* We do not claim Model 2 improves on Model 1, or that Model 3 works. The first is unmeasured beyond one seed, the second validates far below Model 1 so far (12.2).
+* We do not claim the Model 1 PSNR is comparable with published NeRF/3DGS numbers (different task, resolution, masking and evaluation).
+* A direct comparison would need a shared protocol: the same objects and held-out views, NeRF and 3DGS fitted per asset on the same RGB renders, and PSNR / SSIM / LPIPS plus render time and per-asset storage reported for all of them. That is part of the planned benchmark section (12.8) and is not done.
 
 ---
 
@@ -55,6 +145,7 @@ Section 12 holds the results available today: the two current checkpoints and th
 | You want to... | Read |
 |---|---|
 | Understand the idea and the three models | sections 1, 3, 5, 6 |
+| See how this differs from NeRF / 3D Gaussian Splatting, with pros and cons of each model | [Positioning](#positioning-how-this-differs-from-nerf-and-3d-gaussian-splatting) |
 | Train a model | sections 7, 8, 4.5, 5.6 |
 | Add new assets / understand the data | sections 3, 4 |
 | Run a trained model live (GUI) | sections 7.4, 9 |
@@ -141,6 +232,7 @@ environments, not Windows ones.
 |---|---|---|---|---|
 | `models/s50k_a60_r2.pt` | Model 1, `ImpostorNet` | yes (`64,96,128,192,256`, `p_loose 0.3`) | 50,000 | 26.49 dB |
 | `models/u_s50k_a60_r1.pt` | Model 2, `TextureGeometryNet` (`signature_dim 512`, `cond_dim 128`, `view_freqs 4`) | yes (same set) | 50,000 | 25.56 dB |
+| `models/s_s70k_a60_r1.pt` | Model 3, `Compositor` (`signature_dim 512`, `low_res 64`, 256 px output) | no | 70,000 | 14.19 dB (from the engine metadata) |
 
 Both were trained with the same data and settings (seed 0, K = 3, 256 px, batch 8, `--data_mode gpuzstd`, `--compile`, no CUDA graph; full list in 12.1) and **both wrote to the same `--out_dir`, `runs/t1_s50k_a60`**.
 That folder therefore holds the shared calibration cache, and the second run's `samples/` montages overwrote the first run's (see 12.7).
@@ -153,7 +245,7 @@ That folder therefore holds the shared calibration cache, and the second run's `
 | `a60` | total asset count, train + validation (62 folders minus the 2 flagged ones = 60 usable) |
 | `r1`, `r2` | revision: the first, second, ... iteration of that configuration |
 
-**The signature model (Model 3) has no checkpoint yet** and its inference side is work in progress (6.6).
+**The signature model (Model 3) now has checkpoints**; the one with a built engine is `models/s_s70k_a60_r1.pt` (70,000 steps, best validation `psnr_fg` 14.19 dB, the weakest of the three). Its runtime path is decode-only (6.6).
 
 ---
 
@@ -438,7 +530,7 @@ design round; `bench_gpu_decode.py` is the feasibility test of "keep the compres
 | Output depth | warp depth + small residual | warp depth + small residual | decoded |
 | Parameters (default flags; printed by `--mode bench`) | 0.42 M | 0.92 M | 49.77 M |
 | Multires / tight crop | yes | yes | no (fixed output resolution) |
-| Exportable to the Rust/TensorRT runtime | yes (`impostor`) | yes (`texgeo`) | **no (not yet)** |
+| Exportable to the Rust/TensorRT runtime | yes (`impostor`) | yes (`texgeo`) | yes (`signature`, decode half only; no scene mode) |
 | Role | strong geometry-guided baseline | warp baseline plus a signature-conditioned decoder split | **the research direction (work in progress)** |
 
 The repository is organised as an ablation ladder: *non-learned warp blend* (reported as a baseline in every validation) -> **Model 1** (learned blending) -> **Model 2** (adds an asset code and separate
@@ -501,7 +593,7 @@ modulation on top of the warp. That is why it is a warp model, and why the **sig
 
 ### 5.3 Model 3 (primary): the signature `Compositor`
 
-> **Work in progress.** The architecture and scripts below are implemented and pass their selftest design, but the model is still being trained and evaluated, and its inference path (baked signatures, runtime export) is not finished.
+> **Work in progress.** The architecture and scripts below are implemented and pass their selftest design, but the model is still being trained and evaluated. Its decode-only runtime path (baked signatures, ONNX/TensorRT export) exists (6.6); scene mode and the parity and timing checks are not done.
 
 *"Compress the asset into a fixed-size code with an encoder, then decode any view from the code and the target camera alone."*
 
@@ -646,7 +738,7 @@ Model 3 keeps those fixes. `runs/poc/` and `poc_signature.pt` come from it.
 
 ## 6. Primary research direction: the asset signature
 
-> **Work in progress.** Training and inference for this model are under development. This section describes the design and the plan, not results.
+> **Work in progress.** Training is under development and the runtime path is decode-only (6.6). This section describes the design and the plan, not results.
 
 ### 6.1 The idea
 
@@ -695,11 +787,14 @@ For the same split and seed, report for each model: `val_psnr_fg`, `val_psnr`, `
 * Per-asset overfit as an upper bound: train Model 3 on one asset (or a few) and see what the architecture can reach when memorisation is allowed.
 * Multi-seed runs of all three models on the same splits so differences are larger than seed noise.
 
-### 6.6 Runtime path for the signature model (roadmap, **work in progress, not implemented**)
+### 6.6 Runtime path for the signature model (implemented, decode only; no scene mode)
 
-The Rust runtime consumes warp tensors (`feats, glob, vv, wrgb, wnrm`) and `tools/archs.py` recognises only `impostor` and `texgeo`. The signature model has a different, much simpler I/O contract
-(decode: `signature [1,512]` + `view [1,16]` -> `rgb, nrm, alpha_logit, depth`), so supporting it means adding a third architecture to `archs.py` / `export_onnx.py`, a second engine kind in `pipeline.rs` (no warp stage;
-the GPU computes the 16-d viewpoint vector and runs only `decode`), and reading `asset_signatures.pt`. The encoder could stay in PyTorch (it runs once per asset). Until then, evaluate and inspect Model 3 through the PyTorch scripts.
+The Rust runtime has a third architecture, `signature`, that runs only the **decode** half of `Compositor`. The encoder stays in PyTorch and runs once per asset (`--mode bake`). The engine's I/O contract is much simpler than the warp models': `signature [1,D]` + `view [1,16]` -> `rgb, nrm, alpha_logit, depth`, with no warp stage. Details: `impostor_trt/SIGNATURE_MODEL.md`. What exists:
+* `tools/archs.py` recognises the checkpoint from its weights alone (`detect_arch` returns `signature`) and `tools/export_onnx.py` exports the decoder to ONNX. The export also writes `<n>.meta.json` and `<n>.signatures.json` (one baked signature per asset). Signatures are looked up in `--signatures`, then `<ckpt>.signatures.json`, then `asset_signatures.pt`; a file baked at a different training step than the checkpoint is rejected, and if none fits the export bakes them itself (needs the renders; slow once). Raw weights are refused because signatures are baked from the EMA weights.
+* `kernels.cu` has `k_view_vec`, which computes the 16-d viewpoint vector on the GPU. Per frame the pipeline runs only that kernel and the network; compose, the CUDA graph and the viewer are shared with the warp models.
+* The GUI detects the checkpoint as "Asset Signature" and builds and runs it like the others. A fp16 TensorRT engine (256 px, 78.5 MB, 29 s build) has been built from `models/s_s70k_a60_r1.pt`.
+
+**Limits** (from `SIGNATURE_MODEL.md`): scene mode is not available (refused in the UI; it would need a per-object signature binding and a sprite camera pinned to the model's fixed 2.5 R, which was not validated). The view vector uses the camera direction only, so dolly distance has no effect. Fixed resolution, no multires or dynamic shapes, and K is meaningless. Only baked assets are reachable, and "hold out" cannot apply because the baked signature averages all views of the asset, including the one shown. **Not yet done:** a `check` parity run against PyTorch for this model and runtime timings (12.6).
 
 ---
 
@@ -952,8 +1047,8 @@ Saved values override defaults key by key, so new settings appear with sensible 
 
 ## 10. The Rust + TensorRT + CUDA + ONNX inference engine
 
-The runtime replaces the Python viewer's per-frame work with a few hundred microseconds of GPU time and almost no CPU work. It supports **Model 1 (`impostor`) and Model 2 (`texgeo`)**; both feed the engine the same warp tensors,
-so the CUDA warp, the compose kernel, the CUDA graph and the viewers are shared. Model 3 is not supported (6.6).
+The runtime replaces the Python viewer's per-frame work with a few hundred microseconds of GPU time and almost no CPU work. It supports all three models: **Model 1 (`impostor`) and Model 2 (`texgeo`)** feed the engine the same warp tensors,
+so the CUDA warp, the compose kernel, the CUDA graph and the viewers are shared. **Model 3 (`signature`)** has no warp and runs only the decode half, without scene mode (6.6, `impostor_trt/SIGNATURE_MODEL.md`).
 
 ### 10.1 What replaced what
 
@@ -1025,7 +1120,7 @@ A tiny C ABI over TensorRT 10.x so the Rust side does not bind the C++ API:
 
 ### 10.5 ONNX export (`tools/export_onnx.py`, `tools/archs.py`)
 
-Only the **learned** part is exported; the warp runs in the CUDA kernels. The graph takes five fp16 tensors and returns three (impostor) or four (texgeo) outputs:
+Only the **learned** part is exported; the warp runs in the CUDA kernels. For `impostor` and `texgeo` the graph takes five fp16 tensors and returns three or four outputs (the `signature` export takes `signature [1,D]` and `view [1,16]` instead, 6.6):
 
 | Inputs | Shape | | Outputs | Shape |
 |---|---|---|---|---|
@@ -1034,7 +1129,7 @@ Only the **learned** part is exported; the warp runs in the CUDA kernels. The gr
 | `vv` | `[1, K]` | | `alpha_logit` | `[1, 1, H, W]` |
 | `wrgb`, `wnrm` | `[1, K, 3, H, W]` | | `depth` (texgeo; R units) | `[1, 1, H, W]` |
 
-`H, W` is the **target** resolution. `archs.detect_arch` recognises the family **from the weights alone** (`encoder.in0.c.weight`, `texture.h_view.weight`, `geometry.h_view.weight`, `view.mlp.0.weight` for `texgeo`; `in0.c.weight`, `h_view.weight` for `impostor`) and `shapes_of`
+`H, W` is the **target** resolution. `archs.detect_arch` recognises the family **from the weights alone** (`encoder.in0.c.weight`, `texture.h_view.weight`, `geometry.h_view.weight`, `view.mlp.0.weight` for `texgeo`; `in0.c.weight`, `h_view.weight` for `impostor`; `texture_decoder.fc.weight`, `geometry_engine.fc.weight`, `upscaler.to_rgbd.weight` for `signature`) and `shapes_of`
 recovers the constructor arguments from tensor shapes rather than trusting stored args.
 
 ```powershell
@@ -1142,7 +1237,7 @@ If features agree but PSNR is low, export with `--precision fp32` to rule out fp
 ## 12. Results
 
 > Scope for now: the **two current checkpoints** (Model 1 `s50k_a60_r2`, Model 2 `u_s50k_a60_r1`) and the **benchmark timings of all three architectures**.
-> A three-model comparison is deferred, and the signature model (Model 3) is work in progress, so it has no quality or diagnostic results.
+> A three-model comparison is deferred, and the signature model (Model 3) is work in progress: it has checkpoints and a runtime engine, but only one stored quality figure (12.2) and no diagnostics.
 > Data come from the checkpoints' stored `args`, the controller log row, and `--mode bench` runs. **Work in progress** (marked WIP below): Model 2 runtime benchmark and `check` parity, Model 2's final-step validation metrics, the three-model comparison, figures, and a dedicated benchmark section (12.8).
 
 ### 12.1 Experiment setup
@@ -1187,7 +1282,9 @@ Settings stored in both checkpoints (identical except where noted):
 | Baseline: nearest source (non-learned) | n/a | n/a | n/a | n/a | WIP |
 | Model 1: Impostor (multires) | `s50k_a60_r2.pt` | 50,000 | 0.42 M | 26.49 dB | 26.03 dB |
 | Model 2: Texture + Geometry (multires) | `u_s50k_a60_r1.pt` | 50,000 | 0.92 M | 25.56 dB | WIP |
-| Model 3: Signature | work in progress | | 49.77 M | | |
+| Model 3: Signature (WIP) | `s_s70k_a60_r1.pt` | 70,000 | 49.77 M | 14.19 dB (engine metadata) | WIP |
+
+**Model 3 caveat.** The signature checkpoint's stored best validation `psnr_fg` is 14.19 dB (from the engine metadata of `s_s70k_a60_r1`, step 70,000, same held-out assets). That is about 12 dB below Model 1's best (26.49 dB) and below the 21.95 dB non-learned warp-blend baseline. By the rule in 5.5 (a learned model that does not beat the baselines is not learning anything useful), **Model 3 does not yet beat the baselines on held-out assets**. Whether this comes from too little training, too little data for a 49.77 M parameter model, or a design limit has not been diagnosed (12.4). Its other metrics and its train-versus-held-out gap are WIP. The runtime path (6.6) is working infrastructure and does not change these quality numbers.
 
 **How to read the two PSNR columns.** The `best` stored in a checkpoint (and shown as `best_val_psnr` in the engine metadata and the GUI) is the **best value seen at any validation during the run**.
 Both checkpoints are at `step = 50000` while `best` differs from the final validation (Model 1: 26.49 vs 26.03), which is consistent with these being the **final-step weights, not the best-step weights**.
@@ -1214,7 +1311,7 @@ The final `lr` of 4e-6 is the cosine schedule's floor (2% of 2e-4). These are mu
 
 ### 12.4 Signature diagnostics (Model 3), work in progress
 
-No signature model has been trained to completion yet, so there are no diagnostics. Planned measurements (see 6.3 and 6.5): `sig_div` and `material` over training, baked-signature decode versus encode-then-decode, signature swap and interpolation, and the held-out gap.
+Signature checkpoints exist (up to 70,000 steps), but the diagnostics below have not been run, so there are none to report. Planned measurements (see 6.3 and 6.5): `sig_div` and `material` over training, baked-signature decode versus encode-then-decode, signature swap and interpolation, and the held-out gap.
 
 ### 12.5 Training cost
 
@@ -1248,14 +1345,14 @@ The benches' own budget line is 20 ms per frame. Eager timings at batch 1 are la
 
 ### 12.6 Runtime (Rust + TensorRT)
 
-Measured with `impostor_trt bench` on the Impostor model (Model 1) as a dynamic-resolution fp16 engine. The `check` parity run, Model 2 and scene-mode numbers are work in progress. Build times are from the engine metadata (RTX 5070 Laptop GPU, TensorRT 10.16.1, optimisation level 5):
+Measured with `impostor_trt bench` on the Impostor model (Model 1) as a dynamic-resolution fp16 engine. The `check` parity run, Model 2, Model 3 and scene-mode numbers are work in progress. Build times are from the engine metadata (RTX 5070 Laptop GPU, TensorRT 10.16.1, optimisation level 5):
 
 | Engine | Precision | Resolution | Wall fps | GPU ms / frame | `clear / splat / close / warp / network / compose` (ms) | Engine build time | `check` PSNR |
 |---|---|---|---|---|---|---|---|
 | Impostor (`s50k_a60_r2`), dynamic engine, run at 256 px | fp16 | 32 to 256 (256 shown) | 404 (rgb panel) | 2.25 | see below | 17 s | WIP |
 | Texture + Geometry (`u_s50k_a60_r1`), static | fp16 | 256 | WIP | WIP | WIP | 33 s | WIP |
 | Scene (N objects) | fp16 | LOD | WIP | WIP | | | |
-| Model 3 (signature) | | | work in progress, no runtime | | | | |
+| Model 3 (signature, `s_s70k_a60_r1`), static, decode only | fp16 | 256 | WIP | WIP | WIP | 29 s | WIP |
 
 **`impostor_trt bench`, Model 1** (`ema_k3_fp16_rdyn.engine`: EMA weights, fp16, K = 3, FOV 54.8 deg, dynamic 32 to 256 px, depth taken from the warp; asset `asset17`, 118 views, a held-out validation asset; CUDA graph on; 256 px target, 256 px source).
 The asset loaded in 446 ms. The model was exported with the multires target list 256 / 32 to 248 in steps of 8.
@@ -1311,7 +1408,7 @@ A proper, reproducible benchmark is planned. It will replace the single-run numb
 
 **Known limitations**
 
-* **Model 3 (signature) is work in progress**: no trained checkpoint yet, no runtime besides PyTorch (6.6), no diagnostics yet.
+* **Model 3 (signature) is work in progress**: checkpoints exist but validate poorly (best `psnr_fg` 14.19 dB vs 26.49 dB for Model 1), the runtime is decode-only without scene mode (6.6), and no diagnostics have been run.
 * The runtime's own notes (`impostor_trt/README.md`, `DYNAMIC_RESOLUTION.md`) were written before the first GPU run and still carry "not executed on a GPU" disclaimers. The existing engines show the build path works; **run `check` after any change** rather than relying on those notes.
 * Scene mode: no shadows, billboard approximation for far objects, collision cylinders. Sprite re-use and the pass budget trade a little freshness for speed (9.3.1). DLSS super resolution is **work in progress** (`sr_plan.rs`) and not active.
 * `render_rotation.py` and `diagnose_render.py` are stale (5.9).
@@ -1320,7 +1417,7 @@ A proper, reproducible benchmark is planned. It will replace the single-run numb
 
 **Work in progress / roadmap**
 
-* Signature model (Model 3, primary direction): complete training, evaluation, diagnostics (`sig_div`, `material`, bake-versus-encode consistency, signature swap and interpolation) and the inference side (baked-signature runtime, 6.6).
+* Signature model (Model 3, primary direction): complete training, evaluation, diagnostics (`sig_div`, `material`, bake-versus-encode consistency, signature swap and interpolation) and finish the inference side (scene mode, plus `check` parity and timings for the baked-signature runtime, 6.6).
 * Dedicated benchmark section (12.8), three-model comparison and generalisation gap, more validation assets and seeds.
 * Model 2: final-step validation row, Rust runtime benchmark and `check` parity; Model 1 `check` parity.
 * Scene mode: benchmarks of the optimisations in 9.3.1 (network passes per frame with and without the sprite cache, frame time under *Populate*, idle GPU time with render-on-demand), and wiring DLSS super resolution into it (**WIP**).

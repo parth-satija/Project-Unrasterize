@@ -7,11 +7,13 @@
 //!   [only when its sprite is stale: params upload, clear, splat, close, warp, TensorRT, copy into the object's sprite slot;
 //!   always: `k_sprite` composite] -> present. Executed eagerly (not as a
 //!   CUDA graph) because the number of objects and their assets change every frame.
+use super::sr_backend::{SrBuffers, SrRuntime, SR_STRIDE};
 use super::{cfg1d, dp, FrameParams, Pinned, Pipeline, MAX_HOLE_ITERS, NPARAMS};
 use crate::asset::{HostAsset, NCH};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{result, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Scene mode draws each object as a billboard whose virtual camera distance, size and depth are derived from the warp-based models'
@@ -42,6 +44,10 @@ pub const MAX_OBJ: usize = 256;
 pub const SP_TOTAL: usize = SP_OBJ + MAX_OBJ * OBJ_STRIDE;
 /// largest scene image
 pub const MAX_SCENE_PX: usize = 1920 * 1080;
+/// most objects that go through DLSS Super Resolution in one frame (each is its own DLSS viewport)
+pub const MAX_SR: usize = 8;
+/// where the per-object DLSS parameter blocks start in a staging buffer (after the scene block and the frame-parameter blocks)
+const SR_OFF: usize = SP_TOTAL + MAX_OBJ * NPARAMS;
 
 /// One object to draw this frame.
 pub struct ObjDraw {
@@ -61,6 +67,17 @@ pub struct ObjDraw {
     pub reuse: bool,
     /// identity of the cache entry (placement hash); bookkeeping for the CPU side only
     pub key: u64,
+    /// the sprite's size on screen in pixels this frame (INFINITY when the object fills the view); used by the DLSS SR planner
+    pub span_px: f64,
+    /// set by the session when this object goes through DLSS Super Resolution this frame (see `Session::plan_sr`)
+    pub sr: Option<SrDraw>,
+}
+
+/// DLSS Super Resolution job of one object: it is rendered by the network at `ObjDraw::res` (the native cap) with a jittered sprite
+/// camera, upscaled to `out_px` x `out_px` and composited from that.
+#[derive(Clone, Copy, Debug)]
+pub struct SrDraw {
+    pub out_px: usize,
 }
 
 pub struct SceneFrame {
@@ -103,6 +120,19 @@ struct Sprite {
 }
 
 pub struct SceneGpu {
+    /// DLSS Super Resolution backend; first field, so it is dropped before the CUDA buffers it shares memory with
+    sr: Option<SrRuntime>,
+    /// the backend failed (it is switched off until the session resets it)
+    sr_error: Option<String>,
+    /// a non-fatal reason why an object was drawn without DLSS (e.g. no DLSS mode accepts its sizes)
+    sr_note: Option<String>,
+    /// objects that were drawn through DLSS in the last frame
+    sr_drawn: usize,
+    f_sr_pack: CudaFunction,
+    f_sprite_sr: CudaFunction,
+    #[allow(dead_code)]
+    sr_blk: CudaSlice<f32>,
+    sr_blk_ptr: u64,
     f_base: CudaFunction,
     f_sprite: CudaFunction,
     f_present: CudaFunction,
@@ -131,11 +161,35 @@ impl SceneGpu {
         let sz = st.alloc_zeros::<f32>(MAX_SCENE_PX)?;
         let sp = st.alloc_zeros::<f32>(SP_TOTAL)?;
         let (sc_ptr, sz_ptr, sp_ptr) = (dp(&sc, st), dp(&sz, st), dp(&sp, st));
+        let sr_blk = st.alloc_zeros::<f32>(MAX_SR * SR_STRIDE)?;
+        let sr_blk_ptr = dp(&sr_blk, st);
         let mut stage = Vec::new();
         for _ in 0..2 {
-            stage.push(Pinned::<f32>::new(SP_TOTAL + MAX_OBJ * NPARAMS)?);
+            stage.push(Pinned::<f32>::new(SR_OFF + MAX_SR * SR_STRIDE)?);
         }
-        Ok(Self { f_base: f("k_scene_base")?, f_sprite: f("k_sprite")?, f_present: f("k_scene_present")?, sc, sz, sp, sc_ptr, sz_ptr, sp_ptr, stage, residents: HashMap::new(), f_copy: f("k_copy_u16")?, sprites: (0..MAX_OBJ).map(|_| None).collect() })
+        Ok(Self {
+            sr: None,
+            sr_error: None,
+            sr_note: None,
+            sr_drawn: 0,
+            f_sr_pack: f("k_sr_pack")?,
+            f_sprite_sr: f("k_sprite_sr")?,
+            sr_blk,
+            sr_blk_ptr,
+            f_base: f("k_scene_base")?,
+            f_sprite: f("k_sprite")?,
+            f_present: f("k_scene_present")?,
+            sc,
+            sz,
+            sp,
+            sc_ptr,
+            sz_ptr,
+            sp_ptr,
+            stage,
+            residents: HashMap::new(),
+            f_copy: f("k_copy_u16")?,
+            sprites: (0..MAX_OBJ).map(|_| None).collect(),
+        })
     }
 }
 
@@ -305,18 +359,33 @@ impl Pipeline {
         let npix = w * h;
         let cu = self.cu();
         let nobj = f.objs.len().min(MAX_OBJ);
+        // DLSS Super Resolution: which objects go through it this frame, and the sub-pixel jitter their sprite cameras must render with
+        let sr_objs = self.sr_begin_frame(f, nobj);
+        let n_sr = sr_objs.iter().flatten().count();
+        let mut sr_ok = vec![false; nobj];
         {
             let stg = self.scene.stage[slot].as_mut_slice();
             stg[..SP_OBJ].copy_from_slice(&f.head);
             for (i, o) in f.objs.iter().enumerate().take(MAX_OBJ) {
                 stg[SP_OBJ + i * OBJ_STRIDE..SP_OBJ + (i + 1) * OBJ_STRIDE].copy_from_slice(&o.rec);
                 let po = SP_TOTAL + i * NPARAMS;
-                stg[po..po + NPARAMS].copy_from_slice(&o.fp.to_array());
+                let mut fp = o.fp;
+                if let Some(s) = sr_objs.get(i).and_then(|x| x.as_ref()) {
+                    fp.trot = jitter_trot(fp.trot, fp.ht, o.res, s.jitter);
+                }
+                stg[po..po + NPARAMS].copy_from_slice(&fp.to_array());
+            }
+            for s in sr_objs.iter().flatten() {
+                let off = SR_OFF + s.k * SR_STRIDE;
+                stg[off..off + SR_STRIDE].copy_from_slice(&s.block);
             }
         }
         let (sc, sz, sp) = (self.scene.sc_ptr, self.scene.sz_ptr, self.scene.sp_ptr);
         unsafe {
             result::memcpy_htod_async(sp, &self.scene.stage[slot].as_slice()[..SP_TOTAL], cu)?;
+            if n_sr > 0 {
+                result::memcpy_htod_async(self.scene.sr_blk_ptr, &self.scene.stage[slot].as_slice()[SR_OFF..SR_OFF + n_sr * SR_STRIDE], cu)?;
+            }
         }
         self.slots[slot].ev_start.record(&self.stream)?;
         {
@@ -339,7 +408,8 @@ impl Pipeline {
             }
             spr[i] = Some(self.sprite_ptrs(o.slot, o.res)?);
             let have = self.scene.sprites[o.slot].as_ref().map_or(false, |s| s.filled);
-            if !(o.reuse && have) {
+            // an object that goes through DLSS is rendered every frame (the jitter changes), whatever its cached sprite says
+            if !(o.reuse && have) || sr_objs[i].is_some() {
                 order.push(i);
             }
         }
@@ -379,6 +449,13 @@ impl Pipeline {
             if let Some(s) = self.scene.sprites[o.slot].as_mut() {
                 s.filled = true;
             }
+            // DLSS: the network output of this pass (still in the shared buffers) becomes DLSS' input; the result is composited below
+            if let Some(s) = sr_objs[i].as_ref() {
+                match self.run_sr(s, o.res) {
+                    Ok(()) => sr_ok[i] = true,
+                    Err(e) => self.scene.sr_error = Some(format!("DLSS stopped: {e:#}")),
+                }
+            }
         }
         // 2) Composite every object, far to near, from its own sprite slot (fresh or reused; the sprite's resolution is o.res).
         for (i, o) in f.objs.iter().enumerate().take(nobj) {
@@ -390,6 +467,14 @@ impl Pipeline {
             let (bw, bh) = ((x1 - x0).max(0), (y1 - y0).max(0));
             let obj_ptr = sp + ((SP_OBJ + i * OBJ_STRIDE) * std::mem::size_of::<f32>()) as u64;
             let wt = o.res as i32;
+            if let (Some(s), true) = (sr_objs[i].as_ref(), sr_ok[i]) {
+                // upscaled by DLSS: colour + alpha from its output, normal / depth from the native sprite
+                let (pitch, wo, srcol) = (s.bufs.pitch_color_out as i32, s.out_px as i32, s.bufs.color_out);
+                let mut b = self.stream.launch_builder(&self.scene.f_sprite_sr);
+                b.arg(&sp).arg(&obj_ptr).arg(&sprite[1]).arg(&sprite[2]).arg(&sprite[3]).arg(&srcol).arg(&pitch).arg(&wo).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh);
+                unsafe { b.launch(cfg2d(bw as usize, bh as usize))? };
+                continue;
+            }
             let mut b = self.stream.launch_builder(&self.scene.f_sprite);
             b.arg(&sp).arg(&obj_ptr).arg(&sprite[0]).arg(&sprite[1]).arg(&sprite[2]).arg(&sprite[3]).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh);
             unsafe { b.launch(cfg2d(bw as usize, bh as usize))? };
@@ -407,6 +492,213 @@ impl Pipeline {
             result::memcpy_dtoh_async(&mut s.out.as_mut_slice()[..npix], self.p.disp, cu)?;
         }
         s.ev_done.record(&self.stream)?;
+        self.scene.sr_drawn = sr_ok.iter().filter(|b| **b).count();
+        if let Some(rt) = self.scene.sr.as_mut() {
+            rt.end_frame();
+        }
         Ok(())
+    }
+}
+
+// ---- DLSS Super Resolution ------------------------------------------------------------------------------------------------
+
+/// One object that goes through DLSS this frame.
+struct SrObj {
+    /// DLSS viewport id (= the object's sprite slot: stable while the object keeps its slot)
+    id: u32,
+    /// index of its parameter block in the staging buffer / `sr_blk`
+    k: usize,
+    out_px: usize,
+    /// sub-pixel offset (render pixels) the sprite camera renders with
+    jitter: (f32, f32),
+    bufs: SrBuffers,
+    block: [f32; SR_STRIDE],
+}
+
+impl Pipeline {
+    /// Starts DLSS Super Resolution for scene objects: loads Streamline, creates the D3D12 device on this GPU, the shared fence.
+    /// Returns the GPU's name. Does nothing when it is already running.
+    pub fn enable_sr(&mut self, sl_dir: Option<&Path>) -> Result<String> {
+        if let Some(rt) = &self.scene.sr {
+            return Ok(rt.gpu_name().to_string());
+        }
+        self.ctx.bind_to_thread()?;
+        self.stream.synchronize()?;
+        let rt = SrRuntime::create(sl_dir, 0)?;
+        let name = rt.gpu_name().to_string();
+        self.scene.sr = Some(rt);
+        self.scene.sr_error = None;
+        self.scene.sr_note = None;
+        Ok(name)
+    }
+
+    /// Shuts the DLSS backend down (after a failure, before trying again).
+    pub fn reset_sr(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        let _ = self.stream.synchronize();
+        self.scene.sr = None;
+        self.scene.sr_error = None;
+        self.scene.sr_note = None;
+        self.scene.sr_drawn = 0;
+    }
+
+    /// DLSS is running and healthy: objects planned for it are rendered through it.
+    pub fn sr_ready(&self) -> bool {
+        self.scene.sr.is_some() && self.scene.sr_error.is_none()
+    }
+    /// objects drawn through DLSS in the last scene frame
+    pub fn sr_drawn(&self) -> usize {
+        self.scene.sr_drawn
+    }
+    /// why DLSS was switched off (the backend failed)
+    pub fn sr_error(&self) -> Option<String> {
+        self.scene.sr_error.clone()
+    }
+    /// why the last object that could not use DLSS was drawn without it
+    pub fn sr_note(&self) -> Option<String> {
+        self.scene.sr_note.clone()
+    }
+
+    /// Starts the DLSS frame and every viewport of this frame's SR objects; returns, per object (index = position in `f.objs`), what the
+    /// renderer needs. An object that cannot be started is simply left out (it is drawn with the plain sprite path).
+    fn sr_begin_frame(&mut self, f: &SceneFrame, nobj: usize) -> Vec<Option<SrObj>> {
+        let mut out: Vec<Option<SrObj>> = Vec::new();
+        out.resize_with(nobj, || None);
+        self.scene.sr_drawn = 0;
+        if self.scene.sr_error.is_some() {
+            return out;
+        }
+        let Some(rt) = self.scene.sr.as_mut() else { return out };
+        if let Err(e) = rt.begin_frame() {
+            self.scene.sr_error = Some(format!("{e:#}"));
+            return out;
+        }
+        let mut k = 0usize;
+        for (i, o) in f.objs.iter().enumerate().take(nobj) {
+            let Some(sd) = &o.sr else { continue };
+            let [x0, y0, x1, y1] = o.rect;
+            if k >= MAX_SR || x1 <= x0 || y1 <= y0 || o.slot >= MAX_OBJ {
+                continue;
+            }
+            let id = o.slot as u32;
+            if rt.needs_rebuild(id, o.res as u32, sd.out_px as u32) {
+                // the old buffers of this viewport may still be read by the previous frame's kernels
+                let _ = self.stream.synchronize();
+            }
+            let pos = [f.head[SP_CAM_POS] as f64, f.head[SP_CAM_POS + 1] as f64, f.head[SP_CAM_POS + 2] as f64];
+            let mut rot = [0f64; 9];
+            for (j, r) in rot.iter_mut().enumerate() {
+                *r = o.rec[4 + j] as f64;
+            }
+            // the window of the sprite as the player sees it: the network's half extent shrunk by D' / D
+            let ht = o.rec[0] as f64 / (o.rec[17] as f64).max(1e-6);
+            match rt.begin_object(id, o.key, o.res as u32, sd.out_px as u32, pos, rot, ht, o.rec[1] as f64, o.rec[18] as f64) {
+                Ok(b) => {
+                    out[i] = Some(SrObj { id, k, out_px: sd.out_px, jitter: b.jitter, bufs: b.bufs, block: b.block });
+                    k += 1;
+                }
+                Err(e) => self.scene.sr_note = Some(format!("{} drawn without DLSS: {e:#}", o.asset)),
+            }
+        }
+        out
+    }
+
+    /// Packs the network output that is still in the shared buffers (`o_rgb`, `o_alpha`, `o_depth`, `res` x `res`) into DLSS' inputs
+    /// and queues the upscale; the result is ready on the stream afterwards.
+    fn run_sr(&mut self, s: &SrObj, res: usize) -> Result<()> {
+        let blk = self.scene.sr_blk_ptr + (s.k * SR_STRIDE * std::mem::size_of::<f32>()) as u64;
+        let (rgb, alpha, depth) = (self.p.o_rgb, self.p.o_alpha, self.p.o_depth);
+        let (ci, di, mi) = (s.bufs.color_in, s.bufs.depth_in, s.bufs.mvec_in);
+        let (r, pc, pd, pm) = (res as i32, s.bufs.pitch_color_in as i32, s.bufs.pitch_depth_in as i32, s.bufs.pitch_mvec_in as i32);
+        {
+            let mut b = self.stream.launch_builder(&self.scene.f_sr_pack);
+            b.arg(&blk).arg(&rgb).arg(&alpha).arg(&depth).arg(&ci).arg(&di).arg(&mi).arg(&r).arg(&pc).arg(&pd).arg(&pm);
+            unsafe { b.launch(cfg2d(res, res))? };
+        }
+        let cus = self.stream.cu_stream();
+        let rt = self.scene.sr.as_mut().ok_or_else(|| anyhow!("the DLSS backend is gone"))?;
+        rt.upscale(s.id, cus)
+    }
+}
+
+/// The sprite camera `trot` (row-major, columns = the camera's x / y / z axes, as in `FrameParams`) turned about its own centre so
+/// that every pixel samples the scene `j` render pixels (x right, y down) away from where it would without jitter: the sampling grid
+/// moves by `j`, the object does not. The frame spans +-`ht` tangent units over `res` pixels, so one pixel is `2 ht / res`; the
+/// rotation is tiny (well under a pixel), so turning the camera is the same as sliding its window.
+pub fn jitter_trot(trot: [f32; 9], ht: f32, res: usize, j: (f32, f32)) -> [f32; 9] {
+    let k = 2.0 * ht as f64 / res.max(1) as f64;
+    let (ox, oy) = (j.0 as f64 * k, -(j.1 as f64) * k);
+    // new axes in the old camera's coordinates: the image centre looks along (ox, oy, -1)
+    let n = (ox * ox + oy * oy + 1.0).sqrt();
+    let z = [-ox / n, -oy / n, 1.0 / n];
+    let xl = (z[2] * z[2] + z[0] * z[0]).sqrt();
+    let x = [z[2] / xl, 0.0, -z[0] / xl]; // up x z with up = (0, 1, 0)
+    let y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+    let m = [x, y, z];
+    let mut out = [0f32; 9];
+    for i in 0..3 {
+        for a in 0..3 {
+            let mut s = 0.0f64;
+            for c in 0..3 {
+                s += trot[i * 3 + c] as f64 * m[a][c];
+            }
+            out[i * 3 + a] = s as f32;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const I3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    fn col(m: &[f32; 9], a: usize) -> [f64; 3] {
+        [m[a] as f64, m[3 + a] as f64, m[6 + a] as f64]
+    }
+    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    #[test]
+    fn no_jitter_keeps_the_camera() {
+        let r = jitter_trot(I3, 0.4, 256, (0.0, 0.0));
+        for i in 0..9 {
+            assert!((r[i] - I3[i]).abs() < 1e-6, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn jittered_camera_stays_orthonormal() {
+        let r = jitter_trot(I3, 0.4, 256, (0.37, -0.42));
+        for a in 0..3 {
+            assert!((dot(col(&r, a), col(&r, a)) - 1.0).abs() < 1e-5);
+            for b in a + 1..3 {
+                assert!(dot(col(&r, a), col(&r, b)).abs() < 1e-5);
+            }
+        }
+        // right-handed: x cross y = z
+        let (x, y, z) = (col(&r, 0), col(&r, 1), col(&r, 2));
+        let c = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        for i in 0..3 {
+            assert!((c[i] - z[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn jitter_slides_the_window_by_that_many_pixels() {
+        // the pixel (px, py) of the jittered camera must look where the pixel (px + jx, py + jy) of the plain camera looks (first order)
+        let (ht, res, j) = (0.4f64, 256usize, (0.3f32, -0.2f32));
+        let r = jitter_trot(I3, ht as f32, res, j);
+        let ray = |m: &[f32; 9], px: f64, py: f64| {
+            let (xn, yn) = ((px + 0.5) / res as f64 * 2.0 - 1.0, 1.0 - (py + 0.5) / res as f64 * 2.0);
+            // camera-space ray (xn ht, yn ht, -1) into world
+            let v = [xn * ht, yn * ht, -1.0];
+            let w = [0, 1, 2].map(|i| m[i * 3] as f64 * v[0] + m[i * 3 + 1] as f64 * v[1] + m[i * 3 + 2] as f64 * v[2]);
+            [w[0] / -w[2], w[1] / -w[2]] // tangents at depth 1
+        };
+        let (a, b) = (ray(&r, 100.0, 60.0), ray(&I3, 100.0 + j.0 as f64, 60.0 + j.1 as f64));
+        assert!((a[0] - b[0]).abs() < 2e-5 && (a[1] - b[1]).abs() < 2e-5, "{a:?} vs {b:?}");
     }
 }

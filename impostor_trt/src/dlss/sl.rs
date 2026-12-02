@@ -97,6 +97,7 @@ pub struct Sl {
     initialised: bool,
     _plugin_path: Vec<u16>,
     _log_path: Vec<u16>,
+    _ids: Vec<CString>,
 }
 
 fn ck(what: &str, r: i32) -> Result<()> {
@@ -176,6 +177,7 @@ impl Sl {
             initialised: false,
             _plugin_path: Vec::new(),
             _log_path: Vec::new(),
+            _ids: Vec::new(),
         })
     }
 
@@ -195,6 +197,14 @@ impl Sl {
         p.log_message_callback = Some(log_cb);
         p.flags |= PREF_USE_FRAME_BASED_RESOURCE_TAGGING;
         p.application_id = cfg.app_id;
+        // Without an NVIDIA-issued application id Streamline REQUIRES the engine type + version; the project id is any GUID
+        self._ids = vec![
+            CString::new(concat!("impostor_trt ", env!("CARGO_PKG_VERSION"))).unwrap(),
+            CString::new("6f1d3c52-8a4e-4b7d-9e21-5c0a7b8d4f13").unwrap(),
+        ];
+        p.engine = ENGINE_CUSTOM;
+        p.engine_version = self._ids[0].as_ptr();
+        p.project_id = self._ids[1].as_ptr();
         p.features_to_load = cfg.features.as_ptr();
         p.num_features_to_load = cfg.features.len() as u32;
         ck("slInit", unsafe { (self.init)(&p, SDK_VERSION) })?;

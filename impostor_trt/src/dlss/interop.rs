@@ -16,6 +16,18 @@ fn cu(what: &str, r: sys::CUresult) -> Result<()> {
     if r == sys::CUresult::CUDA_SUCCESS { Ok(()) } else { bail!("{what}: {r:?}") }
 }
 
+/// A zero-filled `T` whose enum field `type_` is set before the value is used. `std::mem::zeroed` cannot be used for the CUDA
+/// descriptors: their `type_` enums have no variant 0, and current Rust aborts the process on `zeroed` of such a type.
+macro_rules! desc_with_type {
+    ($t:ty, $ty:expr) => {{
+        let mut u = std::mem::MaybeUninit::<$t>::zeroed();
+        unsafe {
+            std::ptr::addr_of_mut!((*u.as_mut_ptr()).type_).write($ty);
+            u.assume_init()
+        }
+    }};
+}
+
 pub const fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) / a * a
 }
@@ -56,8 +68,7 @@ impl SharedBuffer {
         // CUDA wants the size of the whole allocation (rounded up by D3D12), not the requested size
         let alloc = unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
         let handle = unsafe { device.CreateSharedHandle(&resource, None, GENERIC_ALL.0, PCWSTR::null()) }.context("CreateSharedHandle (buffer)")?;
-        let mut hd: sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC = unsafe { std::mem::zeroed() };
-        hd.type_ = sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
+        let mut hd = desc_with_type!(sys::CUDA_EXTERNAL_MEMORY_HANDLE_DESC, sys::CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE);
         hd.handle.win32.handle = handle.0;
         hd.size = alloc;
         hd.flags = sys::CUDA_EXTERNAL_MEMORY_DEDICATED;
@@ -92,8 +103,7 @@ impl SharedFence {
     pub fn new(device: &ID3D12Device) -> Result<Self> {
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.context("CreateFence (shared)")?;
         let handle = unsafe { device.CreateSharedHandle(&fence, None, GENERIC_ALL.0, PCWSTR::null()) }.context("CreateSharedHandle (fence)")?;
-        let mut sd: sys::CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = unsafe { std::mem::zeroed() };
-        sd.type_ = sys::CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
+        let mut sd = desc_with_type!(sys::CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC, sys::CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE);
         sd.handle.win32.handle = handle.0;
         let mut sem: CUexternalSemaphore = std::ptr::null_mut();
         let r = unsafe { sys::cuImportExternalSemaphore(&mut sem, &sd) };
