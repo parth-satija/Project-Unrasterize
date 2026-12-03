@@ -28,7 +28,7 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 | Dedicated benchmark section (multi-seed, three-model comparison, generalisation gap) | **Work in progress** (12.8) |
 | Scene mode: render-on-demand, sprite cache, pass budget, per-object LOD (9.3.1) | Implemented; not yet benchmarked (12.6) |
 | Scene mode: DLSS Super Resolution (`sr_plan.rs`, `dlss/`) | **Work in progress**: planning logic and Streamline backend exist, not wired into scene mode, disabled by default (9.3.1) |
-| **M4: edge refiner (engineering direction)** | **Planned, design only** (6b.4): nothing implemented. Needs 1024 px renders for its supersampled targets |
+| **M4: edge refiner (engineering direction)** | **Planned, design only** (6b.4): nothing implemented. Edges up to 256 px need no new data; edges above 256 px need 1024 px mask and depth renders |
 | **M5: RGB detail refiner (engineering direction)** | **Planned, design only** (6b.5): nothing implemented. Needs 1024 px re-renders of the assets and a detail-band cache |
 | Figures | **Work in progress** |
 
@@ -845,7 +845,7 @@ The warp, the network, the export path and the orbit viewer's CUDA graph are unc
 
 * **Input:** Model 1's alpha, depth and normals at the object's LOD resolution. **Output:** refined alpha and depth (rgb and normals are left alone).
 * **Resolution-agnostic:** fully convolutional, trained on crops from 64 to 256 px so it works at any LOD step. Far objects are the main users, which is why its priority follows distance.
-* **Targets:** the 1024 px renders box-downsampled to the working resolution, which gives properly anti-aliased silhouettes. This is the one thing the existing 256 px data cannot supply.
+* **Targets:** alpha and depth ground truth only. For edges at or below 256 px the existing 256 px data is enough: Blender's alpha is already anti-aliased at 256 and box-downsampling it covers the lower LODs. For **edges above 256 px** (a sprite magnified beyond the cap) the 1024 px renders are needed, box-downsampled to the working resolution (mask as 8-bit coverage, depth as fp16 without averaging across the `1e10` background, about 3 MiB raw per view). The views must share poses and calibrated `R` with the 256 px sources Model 1 runs on. M4 is local and patch-based, so a few tens of views per asset should be enough (estimate).
 * **Start without learning.** A non-learned baseline (a steeper alpha sigmoid plus a depth- and normal-guided filter at composite time) may already be enough and costs almost nothing. The learned M4 has to beat it.
 * **Kept separate from Model 1 on purpose.** Fusing M4 into Model 1's ONNX graph is possible without retraining Model 1, but then it runs on every Model 1 pass and cannot be deferred, which breaks the priority rule above.
 
