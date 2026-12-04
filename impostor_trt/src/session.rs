@@ -17,10 +17,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub const DIST_TRAIN: f64 = 2.5;
+pub use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
 pub const EL_MAX: f64 = 88.0;
-pub const DIST_MIN: f64 = 1.6;
-pub const DIST_MAX: f64 = 4.0;
 /// scene mode keeps the decoded views of at most this many different assets in VRAM
 pub const MAX_RESIDENT: usize = 8;
 /// after the view stops changing, scene mode keeps rendering this many frames while DLSS SR objects are on screen, so the
@@ -408,7 +406,7 @@ impl Session {
         }
         let _ = self.flush()?;
         if cfg.clear_first {
-            self.world.scene.objects.clear();
+            self.world.clear_objects();
         }
         let seed = if cfg.seed != 0 {
             cfg.seed
@@ -599,7 +597,7 @@ impl Session {
         let lod = hist.iter().map(|(r, n)| format!("{n}x{r}")).collect::<Vec<_>>().join(" ");
         let rendered = frame.objs.iter().filter(|o| !o.reuse).count();
         let cap = if self.world.frame_ms_target > 0.0 { format!(" / max {:.0}", self.world.frame_ms_target) } else { String::new() };
-        self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.world.work_ms, cap, self.world.scene.lights.len());
+        self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.world.work_ms, cap, self.world.light_count());
         if self.sr_cfg.enabled && self.sr_stats.wanting > 0 {
             let verb = if self.sr_stats.drawn > 0 { "use" } else { "would use" };
             self.last_info += &format!(", {} object(s) past the native {} px {verb} DLSS SR ({} drawn)", self.sr_stats.using, self.sr_stats.native_cap, self.sr_stats.drawn);

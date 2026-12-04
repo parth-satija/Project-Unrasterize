@@ -1,5 +1,5 @@
 //! Asset loading: .gzc container (see gzc_format.py), camera poses, calibration. CPU side only.
-use crate::geom::{camera_axes, norm, scale, Selection, Selector, V3};
+use unr_math::geom::{camera_axes, norm, scale, Selection, Selector, V3};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -93,6 +93,22 @@ pub struct HostAsset {
 }
 
 impl HostAsset {
+    /// A pixel-less asset (`raw` is empty) with `n` views spread over the sphere. For planners, tests and tools that only need the
+    /// geometry (view selector, bounds, crop); it cannot be uploaded to the GPU.
+    pub fn synthetic(name: &str, n: usize, bounds: Bounds, half_ext: f64) -> Self {
+        let ga = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+        let dirs: Vec<V3> = (0..n)
+            .map(|i| {
+                let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+                let r = (1.0 - z * z).sqrt();
+                [r * (ga * i as f64).cos(), r * (ga * i as f64).sin(), z]
+            })
+            .collect();
+        let pos: Vec<V3> = dirs.iter().map(|d| scale(*d, 2.5)).collect();
+        let rot: Vec<[f64; 9]> = dirs.iter().map(|d| camera_axes(scale(*d, -1.0))).collect();
+        let sel = Selector::new(&dirs, (0..n).collect()).expect("synthetic views form a valid hull");
+        HostAsset { name: name.into(), n, res: 64, r: 2.5, ids: (0..n as i64).collect(), pos, rot, dirs, normal_cam: false, half_ext, half_ext_measured: false, bounds, raw: Vec::new(), sel, loo: HashMap::new() }
+    }
     /// Sources for dataset view t with t itself removed from the pool (the training-time situation).
     pub fn loo_select(&mut self, t: usize, k: usize) -> Result<Selection> {
         if let Some(s) = self.loo.get(&(t, k)) {

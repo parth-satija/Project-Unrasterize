@@ -1376,18 +1376,18 @@ name = "impostor_trt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cc",
  "clap",
- "cudarc",
  "eframe",
  "half",
  "rfd",
  "serde",
  "serde_json",
  "softbuffer",
- "windows",
+ "unr-assets",
+ "unr-gpu",
+ "unr-math",
+ "unr-render",
  "winit",
- "zstd",
 ]
 
 [[package]]
@@ -2882,6 +2882,59 @@ name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unr-assets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "serde",
+ "serde_json",
+ "unr-math",
+ "zstd",
+]
+
+[[package]]
+name = "unr-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "cudarc",
+ "half",
+ "serde",
+ "serde_json",
+ "unr-assets",
+ "unr-math",
+ "windows",
+]
+
+[[package]]
+name = "unr-math"
+version = "0.1.0"
+
+[[package]]
+name = "unr-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "unr-assets",
+ "unr-gpu",
+ "unr-math",
+ "unr-world",
+]
+
+[[package]]
+name = "unr-world"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unr-math",
+]
 
 [[package]]
 name = "url"

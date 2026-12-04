@@ -7,7 +7,7 @@
 //! where winit cannot lock the cursor); Esc releases it.
 use super::{GuiApp, ACCENT, GOOD, WARN};
 use crate::pipeline::scene_gpu::MAX_OBJ;
-use crate::scene::{Band, Hit, Item, MoveInput, Player, PopulateCfg, MAX_DRAW_DIST};
+use crate::scene::{Band, Hit, Item, MoveInput, PopulateCfg, MAX_DRAW_DIST};
 use crate::session::{Shown, MAX_RESIDENT};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -126,9 +126,15 @@ impl GuiApp {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.label(RichText::new("World").strong().color(ACCENT));
-                ui.add(egui::Slider::new(&mut s.world.scene.fov_deg, 50.0..=110.0).text("field of view"));
-                ui.add(egui::Slider::new(&mut s.world.scene.ambient, 0.1..=1.5).text("ambient light")).on_hover_text("1 = the assets as trained; lower it and the light blocks take over");
-                ui.add(egui::Slider::new(&mut s.world.scene.fog, 0.0..=0.05).text("fog"));
+                let mut fov = s.world.fov_deg();
+                ui.add(egui::Slider::new(&mut fov, 50.0..=110.0).text("field of view"));
+                s.world.set_fov_deg(fov);
+                let env = s.world.environment();
+                let (mut ambient, mut fog) = (env.ambient, env.fog);
+                ui.add(egui::Slider::new(&mut ambient, 0.1..=1.5).text("ambient light")).on_hover_text("1 = the assets as trained; lower it and the light blocks take over");
+                ui.add(egui::Slider::new(&mut fog, 0.0..=0.05).text("fog"));
+                s.world.set_ambient(ambient);
+                s.world.set_fog(fog);
                 ui.add(egui::Slider::new(&mut s.world.sprite_tol_deg, 0.0..=3.0).text("sprite reuse (deg)"))
                     .on_hover_text("An object is only re-rendered by the network when you have moved enough for it to look different: when the view direction toward it changed by more than this, or a different set of source views applies. Turning your head, lights, fog, ambient and the crosshair highlight never re-render it. 0 = only when exactly unchanged.");
                 ui.add(egui::Slider::new(&mut s.world.frame_ms_target, 0.0..=100.0).step_by(1.0).text("max frame time (ms)"))
@@ -249,17 +255,17 @@ impl GuiApp {
                         }
                     }
                     if ui.button("Clear").clicked() {
-                        s.world.scene.objects.clear();
-                        s.world.scene.lights.clear();
+                        s.world.clear_objects();
+                        s.world.clear_lights();
                     }
                     if ui.button("Back to start").clicked() {
-                        s.world.scene.player = Player::default();
+                        s.world.reset_player();
                     }
                 });
                 ui.weak(format!(
                     "{} objects, {} light blocks, {}/{} assets in VRAM",
-                    s.world.scene.objects.len(),
-                    s.world.scene.lights.len(),
+                    s.world.object_count(),
+                    s.world.light_count(),
                     s.world.hosts.len(),
                     MAX_RESIDENT
                 ));
@@ -375,11 +381,7 @@ impl GuiApp {
         let mut hud = HudData::default();
         {
             let Some(s) = self.session.as_mut() else { return };
-            {
-                let pl = &mut s.world.scene.player;
-                pl.yaw = (pl.yaw + dyaw).rem_euclid(std::f64::consts::TAU);
-                pl.pitch = (pl.pitch + dpitch).clamp(-1.5, 1.5);
-            }
+            s.world.look(dyaw, dpitch);
             s.world.step(mv, dt);
 
             // item selection
@@ -454,7 +456,7 @@ impl GuiApp {
             }
 
             // HUD data
-            let pl = &s.world.scene.player;
+            let pl = s.world.player();
             hud.lines.push(format!("{:.0} fps | gpu {:.1} ms | {}x{} | {}", s.fps, s.gpu_ms, w, h, s.last_info));
             hud.lines.push(format!("x {:.1}  y {:.1}  z {:.1}  heading {:.0} deg{}", pl.pos[0], pl.pos[1], pl.pos[2], pl.yaw.to_degrees(), if s.world.snap { "  [snap]" } else { "" }));
             hud.player = pl.pos;
@@ -466,10 +468,10 @@ impl GuiApp {
                     Item::Asset(n) => hud.hotbar.push((n, sel, None)),
                 }
             }
-            hud.objs = s.world.scene.objects.iter().map(|o| ([o.pos[0], o.pos[1]], s.world.footprint(&o.asset, o.scale))).collect();
-            hud.lights = s.world.scene.lights.iter().map(|l| [l.pos[0], l.pos[1]]).collect();
+            hud.objs = s.world.objects().map(|(_, o)| ([o.pos[0], o.pos[1]], s.world.footprint(&o.asset, o.scale))).collect();
+            hud.lights = s.world.light_positions().map(|(_, p)| [p[0], p[1]]).collect();
             hud.aim = match s.world.aim.hit {
-                Some(Hit::Object(i)) => s.world.scene.objects.get(i).map(|o| format!("{} (right click removes)", o.asset)),
+                Some(Hit::Object(e)) => s.world.object_asset(e).map(|a| format!("{} (right click removes)", a)),
                 Some(Hit::Light(_)) => Some("light block (right click removes)".to_string()),
                 None => None,
             };

@@ -1,0 +1,113 @@
+== frame 1 (all sprites new): 640x360, 2 objects, deferred 4
+head f:3f000000 f:c0e00000 f:3fd9999a f:3f7e2270 f:bbc55978 f:bdf67b33 f:bdf6ca28 f:bd4b3911 f:bf7dd122 f:a1800000 f:3f7fae19 f:bd4cb6f5 f:3f9f560c f:3f3340cd f:44200000 f:43b40000 f:40400000 f:3f333333 f:3c23d70a z:13 f:3f800000 f:40400000 f:3fcccccd f:3e4ccccd f:3f800000 f:3f4ccccd f:3f000000 f:3f800000 f:41000000 z:3 f:c0800000 f:40c00000 f:3f99999a f:3e4ccccd f:3f800000 f:3f333333 f:3f000000 f:3fa00000 f:41100000 z:3 f:40c00000 f:41400000 f:40000000 f:3e4ccccd f:3f800000 f:3f19999a f:3f000000 f:3fc00000 f:41200000 z:63
+obj 0 oak res 192 hole 2 rect [0, 143, 117, 251] slot 0 reuse false span d:4060fc8c02ed0748
+  rec f:3ea66666 f:3fd9999a f:bf677146 f:3edad189 f:3f4795bd f:bbc07ddf f:3f204f9b f:3f205169 f:3befa391 f:bf47937d f:00000000 f:3f7ffd1e f:3c19b019 f:3f800000 z:3 f:402a91af f:40d5235d f:00000000
+  tpos f:c0663a3d f:3fdfd5c8 f:3d19b019 trot f:bedfd84e f:3c0a38bc f:bf663a3d f:bf663cd5 f:bb866241 f:3edfd5c8 f:00000000 f:3f7ffd1e f:3c19b019 ht f:3ea66666 rel f:3f44c958
+  sel [22, 30, 35, 22, 22, 22] f:3e68ce9e f:3f10222b f:3e56a8b5 z:3 [true, true, true, false, false, false]
+obj 1 pine res 96 hole 2 rect [270, 183, 344, 256] slot 1 reuse false span d:405125a83d67fb28
+  rec f:3e68f5c3 f:3f800000 f:3f800000 f:00000000 f:3f7f5974 f:3be7b81c f:bd913187 f:bd91e9f9 f:3dcac118 f:bf7e16ac f:00000000 f:3f7ebc65 f:3dcb4556 f:3f0ccccd f:00000000 f:3d23d70a f:3dcccccd f:3fe1af62 f:40435ec4 f:00000000
+  tpos f:be913187 f:c07e16ac f:3ecb4556 trot f:3f7f5974 f:3be7b81c f:bd913187 f:bd91e9f9 f:3dcac118 f:bf7e16ac f:00000000 f:3f7ebc65 f:3dcb4556 ht f:3e68f5c3 rel f:3f09c024
+  sel [15, 23, 28, 15, 15, 15] f:3f38dcbe f:3e522191 f:3d94d6eb z:3 [true, true, true, false, false, false]
+== settle 0: 640x360, 6 objects, deferred 0
+obj 0 rock res 32 hole 2 rect [403, 190, 432, 217] slot 2 reuse false span d:4037a60d80b2e0d0
+  rec f:3ed8785a f:3f4ccccd f:3f1bbce9 f:3f4b2dd1 f:3f62d077 f:3c8fae60 f:beed3e4e f:beed69cc f:3d094448 f:bf62a6ea f:00000000 f:3f7fd11a f:3d1aee03 f:3f800000 z:3 f:412bd87d f:421bd87d f:00000000
+  tpos f:c07c0cd2 f:bf2ef388 f:3e1aee03 trot f:3e2f139b f:3d18a604 f:bf7c0cd2 f:bf7c3b07 f:3bd3e922 f:be2ef388 f:00000000 f:3f7fd11a f:3d1aee03 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3ebea6e2 f:3f15dac0 f:3d2d1cf4 z:3 [true, true, true, false, false, false]
+obj 1 rock res 96 hole 2 rect [209, 170, 288, 248] slot 3 reuse false span d:4052901fbc62bc1e
+  rec f:3ed8785a f:3fb33333 f:be68a7aa f:3f794e14 f:3f7d69bd f:bc0142f4 f:3e10fb99 f:3e11352d f:3d61958c f:bf7d0541 f:00000000 f:3f7f9a7e f:3d63e314 f:3f800000 z:3 f:404d6a42 f:410d6a42 f:00000000
+  tpos f:c07ea377 f:3eb18315 f:3e63e314 trot f:bdb1c994 f:3d6306d7 f:bf7ea377 f:bf7f0898 f:bb9e4372 f:3db18315 f:00000000 f:3f7f9a7e f:3d63e314 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3f1503b6 f:3e93905a f:3e04d076 z:3 [true, true, true, false, false, false]
+obj 2 pine res 48 hole 2 rect [328, 183, 370, 225] slot 4 reuse false span d:4042b2694db1e7b8
+  rec f:3e68f5c3 f:3f8ccccd f:3f1f21d5 f:3f48881d f:3f792b7d f:3c201b01 f:be6abf0d f:be6af5a0 f:3d29c9e8 f:bf78f19d f:a2000000 f:3f7fc48a f:3d2e7160 f:3f800000 f:3dcccccd f:3dcccccd f:3e23d70a f:404ceba2 f:410ceba2 f:00000000
+  tpos f:c0677c0b f:bfd98ce4 f:3e2e7160 trot f:3ed9bf78 f:3d1de17f f:bf677c0b f:bf67b1dc f:3c946092 f:bed98ce4 f:a2000000 f:3f7fc48a f:3d2e7160 ht f:3e68f5c3 rel f:3f09c024
+  sel [12, 20, 25, 12, 12, 12] f:3eed2ef6 f:3d6288fa f:3ef67feb z:3 [true, true, true, false, false, false]
+obj 3 oak res 192 hole 2 rect [0, 143, 117, 251] slot 0 reuse true span d:4060fc8c02ed0748
+  rec f:3ea66666 f:3fd9999a f:bf677146 f:3edad189 f:3f4795bd f:bbc07ddf f:3f204f9b f:3f205169 f:3befa391 f:bf47937d f:00000000 f:3f7ffd1e f:3c19b019 f:3f800000 z:3 f:402a91af f:40d5235d f:00000000
+  tpos f:c0663a3d f:3fdfd5c8 f:3d19b019 trot f:bedfd84e f:3c0a38bc f:bf663a3d f:bf663cd5 f:bb866241 f:3edfd5c8 f:00000000 f:3f7ffd1e f:3c19b019 ht f:3ea66666 rel f:3f44c958
+  sel [22, 30, 35, 22, 22, 22] f:3e68ce9e f:3f10222b f:3e56a8b5 z:3 [true, true, true, false, false, false]
+obj 4 oak res 64 hole 2 rect [327, 189, 392, 254] slot 5 reuse false span d:404e046c21289114
+  rec f:3ea66666 f:3f4ccccd f:3f800000 f:00000000 f:3f76a91c f:3ce4c70e f:be88491f f:be89089e f:3dcde659 f:bf75506b f:00000000 f:3f7e9a42 f:3dd5b225 f:3f800000 z:3 f:403bd73e f:40f7ae7b f:00000000
+  tpos f:bf88491f f:c075506b f:3ed5b225 trot f:3f76a91c f:3ce4c70e f:be88491f f:be89089e f:3dcde659 f:bf75506b f:00000000 f:3f7e9a42 f:3dd5b225 ht f:3ea66666 rel f:3f44c958
+  sel [15, 23, 28, 15, 15, 15] f:3d9eb208 f:3de0e87b f:3f500cb0 z:3 [true, true, true, false, false, false]
+obj 5 pine res 96 hole 2 rect [270, 183, 344, 256] slot 1 reuse true span d:405125a83d67fb28
+  rec f:3e68f5c3 f:3f800000 f:3f800000 f:00000000 f:3f7f5974 f:3be7b81c f:bd913187 f:bd91e9f9 f:3dcac118 f:bf7e16ac f:00000000 f:3f7ebc65 f:3dcb4556 f:3f0ccccd f:00000000 f:3d23d70a f:3dcccccd f:3fe1af62 f:40435ec4 f:00000000
+  tpos f:be913187 f:c07e16ac f:3ecb4556 trot f:3f7f5974 f:3be7b81c f:bd913187 f:bd91e9f9 f:3dcac118 f:bf7e16ac f:00000000 f:3f7ebc65 f:3dcb4556 ht f:3e68f5c3 rel f:3f09c025
+  sel [15, 23, 28, 15, 15, 15] f:3f38dcbe f:3e522191 f:3d94d6eb z:3 [true, true, true, false, false, false]
+== moved 1 cm: 640x360, 6 objects, deferred 0
+head f:3f028f5c f:c0e00000 f:3fd9999a f:3f7e2270 f:bbc55978 f:bdf67b33 f:bdf6ca28 f:bd4b3911 f:bf7dd122 f:a1800000 f:3f7fae19 f:bd4cb6f5 f:3f9f560c f:3f3340cd f:44200000 f:43b40000 f:40400000 f:3f333333 f:3c23d70a z:13 f:3f800000 f:40400000 f:3fcccccd f:3e4ccccd f:3f800000 f:3f4ccccd f:3f000000 f:3f800000 f:41000000 z:3 f:c0800000 f:40c00000 f:3f99999a f:3e4ccccd f:3f800000 f:3f333333 f:3f000000 f:3fa00000 f:41100000 z:3 f:40c00000 f:41400000 f:40000000 f:3e4ccccd f:3f800000 f:3f19999a f:3f000000 f:3fc00000 f:41200000 z:63
+obj 0 rock res 32 hole 2 rect [403, 190, 432, 217] slot 2 reuse true span d:4037a59d365fd6f0
+  rec f:3ed8785a f:3f4ccccd f:3f1bbce9 f:3f4b2dd1 f:3f62d84e f:3c8fa132 f:beed205a f:beed4bd6 f:3d094dc3 f:bf62aebc f:a2000000 f:3f7fd117 f:3d1af35b f:3f800000 z:3 f:412bd28e f:421bd28f f:00000000
+  tpos f:c07c09eb f:bf2f361d f:3e1af35c trot f:3e2f563e f:3d18a988 f:bf7c09ea f:bf7c3822 f:3bd4411d f:be2f361d f:a2000000 f:3f7fd117 f:3d1af35b ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3ebe8e43 f:3f15ef57 f:3d2c987b z:3 [true, true, true, false, false, false]
+obj 1 rock res 96 hole 2 rect [209, 170, 288, 248] slot 3 reuse true span d:40529132d0ea3820
+  rec f:3ed8785a f:3fb33333 f:be68a7aa f:3f794e14 f:3f7d649a f:bc01bfbc f:3e118a81 f:3e11c44b f:3d618c6b f:bf7d0025 f:00000000 f:3f7f9a82 f:3d63de7a f:3f800000 z:3 f:404d6e68 f:410d6e68 f:00000000
+  tpos f:c07ea69b f:3eb06373 f:3e63de79 trot f:bdb0a97d f:3d63050a f:bf7ea69b f:bf7f0bb8 f:bb9d3fd1 f:3db06373 f:00000000 f:3f7f9a82 f:3d63de7a ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3f14e7f8 f:3e93e6be f:3e0492a6 z:3 [true, true, true, false, false, false]
+obj 2 pine res 48 hole 2 rect [328, 183, 370, 225] slot 4 reuse true span d:4042b274bf81d048
+  rec f:3e68f5c3 f:3f8ccccd f:3f1f21d5 f:3f48881d f:3f7935e0 f:3c1fa964 f:be6a0eb7 f:be6a4526 f:3d29d80c f:bf78fbf8 f:00000000 f:3f7fc485 f:3d2e78a1 f:3f800000 f:3dcccccd f:3dcccccd f:3e23d70a f:404ce31c f:410ce31c f:00000000
+  tpos f:c06768c1 f:bfd9ded5 f:3e2e78a2 trot f:3eda1180 f:3d1ddaeb f:bf6768c0 f:bf679e91 f:3c949ea6 f:bed9ded5 f:00000000 f:3f7fc485 f:3d2e78a1 ht f:3e68f5c3 rel f:3f09c025
+  sel [12, 20, 25, 12, 12, 12] f:3eecea4c f:3d682fae f:3ef60fbe z:3 [true, true, true, false, false, false]
+obj 3 oak res 192 hole 2 rect [0, 143, 117, 251] slot 0 reuse true span d:4060ff052e61dcee
+  rec f:3ea66666 f:3fd9999a f:bf677146 f:3edad189 f:3f478415 f:bbc08737 f:3f206593 f:3f206761 f:3bef792e f:bf4781d6 f:00000000 f:3f7ffd1e f:3c19a281 f:3f800000 z:3 f:402aa0c6 f:40d5418c f:00000000
+  tpos f:c066468e f:3fdfa316 f:3d19a281 trot f:bedfa59a f:3c0a33e6 f:bf66468e f:bf664926 f:bb8637f1 f:3edfa316 f:00000000 f:3f7ffd1e f:3c19a281 ht f:3ea66666 rel f:3f44c958
+  sel [22, 30, 35, 22, 22, 22] f:3e687423 f:3f105bea f:3e561c34 z:3 [true, true, true, false, false, false]
+obj 4 oak res 64 hole 2 rect [327, 189, 392, 254] slot 5 reuse true span d:404e048fde7dfa60
+  rec f:3ea66666 f:3f4ccccd f:3f800000 f:00000000 f:3f76bb2d f:3ce3fdfc f:be87c766 f:be88864a f:3dce0459 f:bf756231 f:a2800000 f:3f7e9a0e f:3dd5c1a0 f:3f800000 z:3 f:403bc9a3 f:40f79347 f:00000000
+  tpos f:bf87c766 f:c0756230 f:3ed5c19f trot f:3f76bb2d f:3ce3fdfc f:be87c766 f:be88864a f:3dce0459 f:bf756231 f:a2800000 f:3f7e9a0e f:3dd5c1a0 ht f:3ea66666 rel f:3f44c958
+  sel [15, 23, 28, 15, 15, 15] f:3d9d076a f:3de55b0e f:3f4fb3b1 z:3 [true, true, true, false, false, false]
+obj 5 pine res 96 hole 2 rect [270, 183, 343, 256] slot 1 reuse true span d:405126c3b60247bc
+  rec f:3e68f5c3 f:3f800000 f:3f800000 f:00000000 f:3f7f6006 f:3be32156 f:bd8e4dc3 f:bd8f0293 f:3dcacb7b f:bf7e1d25 f:00000000 f:3f7ebc55 f:3dcb4a84 f:3f0ccccd f:00000000 f:3d23d70a f:3dcccccd f:3fe1a9a2 f:40435344 f:00000000
+  tpos f:be8e4dc3 f:c07e1d25 f:3ecb4a84 trot f:3f7f6006 f:3be32156 f:bd8e4dc3 f:bd8f0293 f:3dcacb7b f:bf7e1d25 f:00000000 f:3f7ebc55 f:3dcb4a84 ht f:3e68f5c3 rel f:3f09c025
+  sel [15, 23, 28, 15, 15, 15] f:3f3893b3 f:3e552dca f:3d9106d2 z:3 [true, true, true, false, false, false]
+== moved 0.6 m and turned: 640x360, 6 objects, deferred 0
+head f:3f028f5c f:c0cccccd f:3fd9999a f:3f7be681 f:3c11f555 f:3e364bbd f:3e368622 f:bd496fb6 f:bf7b95e9 f:22000000 f:3f7fae19 f:bd4cb6f5 f:3f9f560c f:3f3340cd f:44200000 f:43b40000 f:40400000 f:3f333333 f:3c23d70a z:13 f:3f800000 f:40400000 f:3fcccccd f:3e4ccccd f:3f800000 f:3f4ccccd f:3f000000 f:3f800000 f:41000000 z:3 f:c0800000 f:40c00000 f:3f99999a f:3e4ccccd f:3f800000 f:3f333333 f:3f000000 f:3fa00000 f:41100000 z:3 f:40c00000 f:41400000 f:40000000 f:3e4ccccd f:3f800000 f:3f19999a f:3f000000 f:3fc00000 f:41200000 z:63
+obj 0 rock res 48 hole 2 rect [505, 190, 545, 222] slot 2 reuse false span d:4041596d93d45540
+  rec f:3ed8785a f:3f4ccccd f:3f1bbce9 f:3f4b2dd1 f:3f61dc84 f:3c942b54 f:bef0d781 f:bef10511 f:3d0ad9b9 f:bf61b1d2 f:a2800000 f:3f7fcf9b f:3d1d60e4 f:3f800000 z:3 f:41292bfb f:42192bfb f:00000000
+  tpos f:c07c6281 f:bf26e8dc f:3e1d60e4 trot f:3e270870 f:3d1b4549 f:bf7c6281 f:bf7c923f f:3bcd5ec9 f:be26e8dc f:a2800000 f:3f7fcf9b f:3d1d60e4 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3ec1fe01 f:3f137d86 f:3d38378c z:3 [true, true, true, false, false, false]
+obj 1 rock res 96 hole 2 rect [290, 170, 367, 246] slot 3 reuse true span d:4051e3e4c61f1918
+  rec f:3ed8785a f:3fb33333 f:be68a7aa f:3f794e14 f:3f7d35e7 f:bc0ac371 f:3e1680fd f:3e16c0e8 f:3d691254 f:bf7cca8c f:00000000 f:3f7f9376 f:3d6ba3a2 f:3f800000 z:3 f:4046a841 f:4106a840 f:00000000
+  tpos f:c07eba93 f:3ea65784 f:3e6ba3a1 trot f:bda69e29 f:3d6adbaa f:bf7eba93 f:bf7f26c1 f:bb995daf f:3da65784 f:00000000 f:3f7f9376 f:3d6ba3a2 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3f146b78 f:3e9782d8 f:3dfe98de z:3 [true, true, true, false, false, false]
+obj 2 oak res 96 hole 2 rect [123, 154, 216, 239] slot 0 reuse false span d:40560bfdf7974f6f
+  rec f:3ea66666 f:3fd9999a f:bf677146 f:3edad189 f:3f440e98 f:bbcac423 f:3f249b24 f:3f249d17 f:3bf17f46 f:bf440c45 f:00000000 f:3f7ffcf7 f:3c1daaa5 f:3f800000 z:3 f:402643c9 f:40cc8793 f:00000000
+  tpos f:c0689a47 f:3fd5c8cb f:3d1daaa5 trot f:bed5cb54 f:3c0f435d f:bf689a47 f:bf689d09 f:bb83ac35 f:3ed5c8cb f:00000000 f:3f7ffcf7 f:3c1daaa5 ht f:3ea66666 rel f:3f44c958
+  sel [22, 30, 35, 22, 22, 22] f:3e58021d f:3f1b7291 f:3e3a339f z:3 [true, true, true, false, false, false]
+obj 3 pine res 48 hole 2 rect [410, 182, 462, 230] slot 4 reuse false span d:40477ca62afa3700
+  rec f:3e68f5c3 f:3f8ccccd f:3f1f21d5 f:3f48881d f:3f789a01 f:3c2dc189 f:be7428fc f:be7466c8 f:3d30bdf6 f:bf785b25 f:00000000 f:3f7fbf45 f:3d36007d f:3f800000 f:3dcccccd f:3dcccccd f:3e23d70a f:404468d7 f:410468d7 f:00000000
+  tpos f:c0687cb0 f:bfd521f2 f:3e36007d trot f:3ed557e3 f:3d2572ec f:bf687cb0 f:bf68b787 f:3c97ace4 f:bed521f2 f:00000000 f:3f7fbf45 f:3d36007d ht f:3e68f5c3 rel f:3f09c024
+  sel [12, 20, 25, 12, 12, 12] f:3ef28b10 f:3d0ff569 f:3efb7643 z:3 [true, true, true, false, false, false]
+obj 4 oak res 96 hole 2 rect [412, 189, 496, 268] slot 5 reuse false span d:4053e19ed097c3f8
+  rec f:3ea66666 f:3f4ccccd f:3f800000 f:00000000 f:3f757187 f:3d016796 f:be909c6f f:be91834e f:3dda45db f:bf73ec1a f:a2800000 f:3f7e69d3 f:3de3a929 f:3f800000 z:3 f:40305187 f:40e0a30d f:00000000
+  tpos f:bf909c6f f:c073ec1a f:3ee3a929 trot f:3f757187 f:3d016796 f:be909c6f f:be91834e f:3dda45db f:bf73ec1a f:a2800000 f:3f7e69d3 f:3de3a929 ht f:3ea66666 rel f:3f44c958
+  sel [15, 23, 28, 15, 15, 15] f:3de1ae46 f:3d88062b f:3f52c972 z:3 [true, true, true, false, false, false]
+obj 5 pine res 96 hole 2 rect [347, 182, 432, 267] slot 1 reuse false span d:40541af7b6538c80
+  rec f:3e68f5c3 f:3f800000 f:3f800000 f:00000000 f:3f7f40c3 f:3c0798b4 f:bd9b6bc3 f:bd9c57aa f:3ddd61cd f:bf7dbf9d f:00000000 f:3f7e7dba f:3dde07aa f:3f0ccccd f:00000000 f:3d23d70a f:3dcccccd f:3fce9e00 f:401d3c00 f:00000000
+  tpos f:be9b6bc3 f:c07dbf9d f:3ede07aa trot f:3f7f40c3 f:3c0798b4 f:bd9b6bc3 f:bd9c57aa f:3ddd61cd f:bf7dbf9d f:00000000 f:3f7e7dba f:3dde07aa ht f:3e68f5c3 rel f:3f09c024
+  sel [15, 23, 28, 15, 15, 15] f:3f3e0a9c f:3e413e08 f:3d8d2f0e z:3 [true, true, true, false, false, false]
+== light removed, no aim: 640x360, 6 objects, deferred 0
+head f:3f028f5c f:c0cccccd f:3fd9999a f:3f7be681 f:3c11f555 f:3e364bbd f:3e368622 f:bd496fb6 f:bf7b95e9 f:22000000 f:3f7fae19 f:bd4cb6f5 f:3f9f560c f:3f3340cd f:44200000 f:43b40000 f:40000000 f:3f333333 f:3c23d70a z:13 f:c0800000 f:40c00000 f:3f99999a f:3e4ccccd f:3f800000 f:3f333333 f:3f000000 f:3fa00000 f:41100000 z:3 f:40c00000 f:41400000 f:40000000 f:3e4ccccd f:3f800000 f:3f19999a f:3f000000 f:3fc00000 f:41200000 z:75
+obj 0 rock res 48 hole 2 rect [505, 190, 545, 222] slot 2 reuse true span d:4041596d93d45540
+  rec f:3ed8785a f:3f4ccccd f:3f1bbce9 f:3f4b2dd1 f:3f61dc84 f:3c942b54 f:bef0d781 f:bef10511 f:3d0ad9b9 f:bf61b1d2 f:a2800000 f:3f7fcf9b f:3d1d60e4 f:3f800000 z:3 f:41292bfa f:42192bfb f:00000000
+  tpos f:c07c6281 f:bf26e8dd f:3e1d60e4 trot f:3e270870 f:3d1b4549 f:bf7c6281 f:bf7c923f f:3bcd5ec9 f:be26e8dc f:a2800000 f:3f7fcf9b f:3d1d60e4 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3ec1fe01 f:3f137d86 f:3d38378c z:3 [true, true, true, false, false, false]
+obj 1 rock res 96 hole 2 rect [290, 170, 367, 246] slot 3 reuse true span d:4051e3e4c61f1918
+  rec f:3ed8785a f:3fb33333 f:be68a7aa f:3f794e14 f:3f7d35e7 f:bc0ac371 f:3e1680fd f:3e16c0e8 f:3d691254 f:bf7cca8c f:00000000 f:3f7f9376 f:3d6ba3a2 f:3f800000 z:3 f:4046a841 f:4106a840 f:00000000
+  tpos f:c07eba93 f:3ea65784 f:3e6ba3a1 trot f:bda69e29 f:3d6adbaa f:bf7eba93 f:bf7f26c1 f:bb995daf f:3da65784 f:00000000 f:3f7f9376 f:3d6ba3a2 ht f:3ed8785a rel f:3f800000
+  sel [9, 12, 17, 9, 9, 9] f:3f146b78 f:3e9782d8 f:3dfe98de z:3 [true, true, true, false, false, false]
+obj 2 oak res 96 hole 2 rect [123, 154, 216, 239] slot 0 reuse true span d:40560bfdf7974f6f
+  rec f:3ea66666 f:3fd9999a f:bf677146 f:3edad189 f:3f440e98 f:bbcac423 f:3f249b24 f:3f249d17 f:3bf17f46 f:bf440c45 f:00000000 f:3f7ffcf7 f:3c1daaa5 f:3f800000 z:3 f:402643ca f:40cc8793 f:00000000
+  tpos f:c0689a47 f:3fd5c8cb f:3d1daaa4 trot f:bed5cb54 f:3c0f435d f:bf689a47 f:bf689d09 f:bb83ac35 f:3ed5c8cb f:00000000 f:3f7ffcf7 f:3c1daaa5 ht f:3ea66666 rel f:3f44c958
+  sel [22, 30, 35, 22, 22, 22] f:3e58021d f:3f1b7291 f:3e3a339f z:3 [true, true, true, false, false, false]
+obj 3 pine res 48 hole 2 rect [410, 182, 462, 230] slot 4 reuse true span d:40477ca62afa3700
+  rec f:3e68f5c3 f:3f8ccccd f:3f1f21d5 f:3f48881d f:3f789a01 f:3c2dc189 f:be7428fc f:be7466c8 f:3d30bdf6 f:bf785b25 f:00000000 f:3f7fbf45 f:3d36007d f:3f800000 z:3 f:404468d7 f:410468d7 f:00000000
+  tpos f:c0687cb0 f:bfd521f2 f:3e36007d trot f:3ed557e3 f:3d2572ec f:bf687cb0 f:bf68b787 f:3c97ace4 f:bed521f2 f:00000000 f:3f7fbf45 f:3d36007d ht f:3e68f5c3 rel f:3f09c025
+  sel [12, 20, 25, 12, 12, 12] f:3ef28b10 f:3d0ff569 f:3efb7643 z:3 [true, true, true, false, false, false]
+obj 4 oak res 96 hole 2 rect [412, 189, 496, 268] slot 5 reuse true span d:4053e19ed097c3f8
+  rec f:3ea66666 f:3f4ccccd f:3f800000 f:00000000 f:3f757187 f:3d016796 f:be909c6f f:be91834e f:3dda45db f:bf73ec1a f:a2800000 f:3f7e69d3 f:3de3a929 f:3f800000 z:3 f:40305187 f:40e0a30d f:00000000
+  tpos f:bf909c6f f:c073ec1a f:3ee3a929 trot f:3f757187 f:3d016796 f:be909c6f f:be91834e f:3dda45db f:bf73ec1a f:a2800000 f:3f7e69d3 f:3de3a929 ht f:3ea66666 rel f:3f44c958
+  sel [15, 23, 28, 15, 15, 15] f:3de1ae46 f:3d88062b f:3f52c972 z:3 [true, true, true, false, false, false]
+obj 5 pine res 96 hole 2 rect [347, 182, 432, 267] slot 1 reuse true span d:40541af7b6538c80
+  rec f:3e68f5c3 f:3f800000 f:3f800000 f:00000000 f:3f7f40c3 f:3c0798b4 f:bd9b6bc3 f:bd9c57aa f:3ddd61cd f:bf7dbf9d f:00000000 f:3f7e7dba f:3dde07aa f:3f0ccccd f:00000000 f:3d23d70a f:3dcccccd f:3fce9e00 f:401d3c00 f:00000000
+  tpos f:be9b6bc3 f:c07dbf9d f:3ede07a9 trot f:3f7f40c3 f:3c0798b4 f:bd9b6bc3 f:bd9c57aa f:3ddd61cd f:bf7dbf9d f:00000000 f:3f7e7dba f:3dde07aa ht f:3e68f5c3 rel f:3f09c025
+  sel [15, 23, 28, 15, 15, 15] f:3f3e0a9c f:3e413e08 f:3d8d2f0e z:3 [true, true, true, false, false, false]

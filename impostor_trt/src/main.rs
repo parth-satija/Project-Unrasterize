@@ -1,17 +1,16 @@
-mod asset;
+// The engine lives in the workspace crates; these aliases keep the historical `crate::pipeline::...` paths of the app modules.
+use unr_assets::asset;
 #[cfg(feature = "dlss")]
-mod dlss;
-mod geom;
+use unr_gpu::dlss;
+use unr_gpu::{pipeline, trt};
+use unr_math::geom;
+use unr_render::{scene, sr_plan};
+
 mod gui;
-mod pipeline;
 mod prep;
-mod scene;
 mod session;
 mod settings;
-#[allow(dead_code)] // wired into scene mode together with the DLSS backend
-mod sr_plan;
 mod tools;
-mod trt;
 mod viewer;
 
 use anyhow::{bail, Context, Result};

@@ -147,7 +147,7 @@ fn trt_label(v: i32) -> String {
 
 impl GuiApp {
     fn new(paths: Paths, settings: Settings) -> Self {
-        let gpu = cudarc::driver::CudaContext::new(0).ok().and_then(|c| c.name().ok()).unwrap_or_else(|| "no CUDA GPU found".into());
+        let gpu = unr_gpu::device_name().unwrap_or_else(|| "no CUDA GPU found".into());
         let mut app = Self {
             gpu,
             trt_ver: crate::trt::version(),

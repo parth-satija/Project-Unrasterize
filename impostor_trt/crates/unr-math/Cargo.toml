@@ -1,0 +1,5 @@
+[package]
+name = "unr-math"
+version = "0.1.0"
+edition = "2021"
+description = "Vector / camera maths and view selection (no GPU, no I/O)"

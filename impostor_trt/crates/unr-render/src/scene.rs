@@ -14,30 +14,28 @@
 //!
 //! This file holds the world (objects, lights, player), collision, picking, and the per-frame planning that turns the world
 //! into a `SceneFrame` for `pipeline::scene_gpu`.
-use crate::asset::{Bounds, HostAsset};
-use crate::geom::{camera_axes, dot, norm, scale as vscale, sub, Selection, V3};
-use crate::pipeline::scene_gpu::{
+use unr_assets::asset::{Bounds, HostAsset};
+use unr_math::geom::{camera_axes, dot, norm, scale as vscale, sub, Selection, V3};
+use unr_gpu::pipeline::scene_gpu::{
     ObjDraw, SceneFrame, LIGHT_STRIDE, MAX_LIGHTS, MAX_OBJ, OBJ_STRIDE, SP_AMBIENT, SP_CAM_POS, SP_CAM_ROT, SP_FOG, SP_H, SP_LIGHTS,
     SP_NLIGHT, SP_OBJ, SP_TH_H, SP_TH_V, SP_W,
 };
-use crate::pipeline::FrameParams;
-use crate::session::{DIST_MAX, DIST_MIN, DIST_TRAIN};
+use unr_gpu::pipeline::FrameParams;
+use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
+use unr_world::components::{Camera, Collider, Controller, Environment, Light, NeuralSprite, PlayerRig, Transform};
+use unr_world::legacy;
+use unr_world::{Entity, World};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-pub const EYE_HEIGHT: f64 = 1.7;
-pub const PLAYER_RADIUS: f64 = 0.3;
-pub const PLAYER_HEIGHT: f64 = 1.8;
+pub use unr_world::legacy::{EYE_HEIGHT, LIGHT_SIZE, PLAYER_HEIGHT, PLAYER_RADIUS};
 pub const WALK_SPEED: f64 = 3.2;
 pub const SPRINT_SPEED: f64 = 6.5;
 pub const GRAVITY: f64 = 20.0;
 pub const JUMP_SPEED: f64 = 6.5;
-/// edge length of a light block in metres
-pub const LIGHT_SIZE: f64 = 0.4;
 /// how far you can place things
 pub const REACH: f64 = 12.0;
 /// how far you can aim at (remove) things
@@ -46,72 +44,23 @@ pub const MAX_DRAW_DIST: f64 = 120.0;
 pub const SNAP_STEP: f64 = 0.5;
 pub const MAX_LIGHT_BLOCKS: usize = 64;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Placed {
-    pub asset: String,
-    /// world position of the asset's local origin (the object is stood on the floor when placed)
-    pub pos: V3,
-    /// rotation about Z, radians
-    pub yaw: f64,
-    /// metres per R
-    pub scale: f64,
-}
+pub use unr_world::legacy::{LightBlock, Placed, Scene};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LightBlock {
-    /// centre of the cube
-    pub pos: V3,
-    pub color: [f32; 3],
-    pub intensity: f32,
-    pub range: f32,
-}
-
-/// The first-person player: a vertical capsule (circle in plan) with an eye 1.7 m above the feet.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Player {
+/// The player as the renderer and the HUD see it: feet position, heading, pitch, and the eye (the camera entity's world position).
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerPose {
     /// feet
     pub pos: V3,
     /// radians, 0 = looking along +X, counter-clockwise
     pub yaw: f64,
     pub pitch: f64,
-    #[serde(skip)]
-    pub vz: f64,
-    #[serde(skip)]
-    pub on_ground: bool,
+    pub eye: V3,
 }
 
-impl Default for Player {
-    fn default() -> Self {
-        Self { pos: [0.0, -7.0, 0.0], yaw: std::f64::consts::FRAC_PI_2, pitch: 0.0, vz: 0.0, on_ground: true }
-    }
-}
-
-impl Player {
-    pub fn eye(&self) -> V3 {
-        [self.pos[0], self.pos[1], self.pos[2] + EYE_HEIGHT]
-    }
+impl PlayerPose {
     pub fn forward(&self) -> V3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
         [cp * self.yaw.cos(), cp * self.yaw.sin(), sp]
-    }
-}
-
-/// What is saved to the scene file.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Scene {
-    pub objects: Vec<Placed>,
-    pub lights: Vec<LightBlock>,
-    pub player: Player,
-    pub fov_deg: f64,
-    /// 1 = the assets as trained, lower = darker (night), light blocks add on top
-    pub ambient: f32,
-    pub fog: f32,
-}
-
-impl Default for Scene {
-    fn default() -> Self {
-        Self { objects: Vec::new(), lights: Vec::new(), player: Player::default(), fov_deg: 75.0, ambient: 1.0, fog: 0.008 }
     }
 }
 
@@ -123,8 +72,8 @@ pub enum Item {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
-    Object(usize),
-    Light(usize),
+    Object(Entity),
+    Light(Entity),
 }
 
 /// What the crosshair points at.
@@ -145,7 +94,9 @@ pub struct MoveInput {
 }
 
 pub struct SceneState {
-    pub scene: Scene,
+    /// the world: objects, light blocks, the player and its camera are entities; ambient / fog are a resource.
+    /// Every write goes through `World`, so `ecs.version()` says whether anything the renderer reads has changed.
+    pub ecs: World,
     /// every asset that can currently be drawn: metadata + view selector (the pixels live in VRAM)
     pub hosts: HashMap<String, HostAsset>,
     pub item: Item,
@@ -250,7 +201,7 @@ impl Default for PopulateCfg {
 
 /// Sprite cache key of the placement ghost: it moves every frame, so it gets ONE entry (and one slot) of its own instead of a
 /// new one per position.
-pub(crate) const GHOST_KEY: u64 = 0x6768_6F73_7400_0001;
+pub const GHOST_KEY: u64 = 0x6768_6F73_7400_0001;
 
 /// Relative cost of one network pass at sprite resolution `res`: a fixed part (kernel launches, TensorRT enqueue) plus a part
 /// that grows with the pixel count. Only the ratios matter: `adapt_pass_budget` scales the budget to whatever the GPU manages.
@@ -570,7 +521,7 @@ fn dist2(a: V3, b: V3) -> f64 {
 impl SceneState {
     pub fn new() -> Self {
         Self {
-            scene: Scene::default(),
+            ecs: legacy::import(&Scene::default()),
             hosts: HashMap::new(),
             item: Item::Asset(String::new()),
             recent: Vec::new(),
@@ -623,46 +574,162 @@ impl SceneState {
     }
 
     pub fn names_used(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.scene.objects.iter().map(|o| o.asset.clone()).collect();
+        let mut v: Vec<String> = self.ecs.query::<NeuralSprite>().map(|(_, s)| s.asset.clone()).collect();
         v.sort();
         v.dedup();
         v
     }
 
-    pub fn camera(&self, aspect: f64) -> CamView {
-        let p = &self.scene.player;
-        let th_v = (self.scene.fov_deg.to_radians() * 0.5).tan();
-        CamView { pos: p.eye(), rot: camera_axes(p.forward()), th_h: th_v * aspect, th_v }
+    // ---- the world, as the app sees it -------------------------------------------------------------------------------------------
+
+    fn rig(&self) -> PlayerRig {
+        *self.ecs.resource::<PlayerRig>().expect("the world always has a player rig")
     }
 
-    fn push_out(&self, pos: &mut V3) {
-        for o in &self.scene.objects {
-            let r = self.footprint(&o.asset, o.scale) + PLAYER_RADIUS;
-            let (dx, dy) = (pos[0] - o.pos[0], pos[1] - o.pos[1]);
+    /// Player pose from the entities: feet and heading from the body, pitch from the camera, and the eye = the camera entity's
+    /// local position carried through the body's yaw (the camera is a child of the player).
+    pub fn player(&self) -> PlayerPose {
+        let rig = self.rig();
+        let body = self.ecs.get::<Transform>(rig.player).copied().unwrap_or_default();
+        let cam = self.ecs.get::<Transform>(rig.camera).copied().unwrap_or_default();
+        let (cy, sy) = (body.yaw.cos(), body.yaw.sin());
+        let o = cam.position;
+        let eye = [body.position[0] + o[0] * cy - o[1] * sy, body.position[1] + o[0] * sy + o[1] * cy, body.position[2] + o[2]];
+        PlayerPose { pos: body.position, yaw: body.yaw + cam.yaw, pitch: cam.pitch, eye }
+    }
+
+    /// Collision capsule (radius, height) of the player body.
+    fn player_capsule(&self) -> (f64, f64) {
+        match self.ecs.get::<Collider>(self.rig().player) {
+            Some(Collider::Capsule { radius, height }) => (*radius, *height),
+            _ => (PLAYER_RADIUS, PLAYER_HEIGHT),
+        }
+    }
+
+    /// Turns the player: yaw on the body, pitch on the camera. Only a real change is recorded as a write.
+    pub fn look(&mut self, dyaw: f64, dpitch: f64) {
+        let rig = self.rig();
+        self.ecs.modify::<Transform>(rig.player, |t| t.yaw = (t.yaw + dyaw).rem_euclid(std::f64::consts::TAU));
+        self.ecs.modify::<Transform>(rig.camera, |t| t.pitch = (t.pitch + dpitch).clamp(-1.5, 1.5));
+    }
+
+    /// Back to the start position, heading and pitch.
+    pub fn reset_player(&mut self) {
+        let rig = self.rig();
+        let d = legacy::Player::default();
+        self.ecs.modify::<Transform>(rig.player, |t| {
+            t.position = d.pos;
+            t.yaw = d.yaw;
+        });
+        self.ecs.modify::<Transform>(rig.camera, |t| t.pitch = d.pitch);
+        if let Some(c) = self.ecs.get_mut_quiet::<Controller>(rig.player) {
+            *c = Controller { vz: d.vz, on_ground: d.on_ground };
+        }
+    }
+
+    pub fn fov_deg(&self) -> f64 {
+        self.ecs.get::<Camera>(self.rig().camera).map_or(Camera::default().fov_deg, |c| c.fov_deg)
+    }
+
+    pub fn set_fov_deg(&mut self, v: f64) {
+        let cam = self.rig().camera;
+        self.ecs.modify::<Camera>(cam, |c| c.fov_deg = v);
+    }
+
+    pub fn environment(&self) -> Environment {
+        self.ecs.resource::<Environment>().copied().unwrap_or_default()
+    }
+
+    pub fn set_ambient(&mut self, v: f32) {
+        self.ecs.modify_resource::<Environment>(|e| e.ambient = v);
+    }
+
+    pub fn set_fog(&mut self, v: f32) {
+        self.ecs.modify_resource::<Environment>(|e| e.fog = v);
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.ecs.query::<NeuralSprite>().count()
+    }
+
+    pub fn light_count(&self) -> usize {
+        self.ecs.query::<Light>().count()
+    }
+
+    /// Placed objects in spawn order.
+    pub fn objects(&self) -> impl Iterator<Item = (Entity, Placed)> + '_ {
+        self.ecs.query::<NeuralSprite>().filter_map(move |(e, s)| {
+            let t = self.ecs.get::<Transform>(e)?;
+            Some((e, Placed { asset: s.asset.clone(), pos: t.position, yaw: t.yaw, scale: t.scale }))
+        })
+    }
+
+    /// Light blocks in spawn order: (entity, centre).
+    pub fn light_positions(&self) -> impl Iterator<Item = (Entity, V3)> + '_ {
+        self.light_parts().map(|(e, t, _)| (e, t.position))
+    }
+
+    fn light_parts(&self) -> impl Iterator<Item = (Entity, &Transform, &Light)> + '_ {
+        self.ecs.query::<Light>().filter_map(move |(e, l)| Some((e, self.ecs.get::<Transform>(e)?, l)))
+    }
+
+    /// The asset name of an object entity (for the HUD).
+    pub fn object_asset(&self, e: Entity) -> Option<String> {
+        self.ecs.get::<NeuralSprite>(e).map(|s| s.asset.clone())
+    }
+
+    pub fn clear_objects(&mut self) {
+        let all: Vec<Entity> = self.ecs.query::<NeuralSprite>().map(|(e, _)| e).collect();
+        for e in all {
+            self.ecs.despawn(e);
+        }
+    }
+
+    pub fn clear_lights(&mut self) {
+        let all: Vec<Entity> = self.ecs.query::<Light>().map(|(e, _)| e).collect();
+        for e in all {
+            self.ecs.despawn(e);
+        }
+    }
+
+    pub fn camera(&self, aspect: f64) -> CamView {
+        let p = self.player();
+        let th_v = (self.fov_deg().to_radians() * 0.5).tan();
+        CamView { pos: p.eye, rot: camera_axes(p.forward()), th_h: th_v * aspect, th_v }
+    }
+
+    fn push_out(&self, pos: &mut V3, radius: f64, height: f64) {
+        for (e, s) in self.ecs.query::<NeuralSprite>() {
+            if self.ecs.get::<Collider>(e) != Some(&Collider::FromAssetBounds) {
+                continue;
+            }
+            let Some(t) = self.ecs.get::<Transform>(e) else { continue };
+            let r = self.footprint(&s.asset, t.scale) + radius;
+            let (dx, dy) = (pos[0] - t.position[0], pos[1] - t.position[1]);
             let d2 = dx * dx + dy * dy;
             if d2 < r * r {
                 let d = d2.sqrt();
                 if d > 1e-6 {
-                    pos[0] = o.pos[0] + dx / d * r;
-                    pos[1] = o.pos[1] + dy / d * r;
+                    pos[0] = t.position[0] + dx / d * r;
+                    pos[1] = t.position[1] + dy / d * r;
                 } else {
-                    pos[0] = o.pos[0] + r;
+                    pos[0] = t.position[0] + r;
                 }
             }
         }
-        let half = LIGHT_SIZE / 2.0;
-        for l in &self.scene.lights {
-            if pos[2] < l.pos[2] + half && pos[2] + PLAYER_HEIGHT > l.pos[2] - half {
-                let r = half * 1.2 + PLAYER_RADIUS;
-                let (dx, dy) = (pos[0] - l.pos[0], pos[1] - l.pos[1]);
+        for (_, t, l) in self.light_parts() {
+            let half = l.size / 2.0;
+            if pos[2] < t.position[2] + half && pos[2] + height > t.position[2] - half {
+                let r = half * 1.2 + radius;
+                let (dx, dy) = (pos[0] - t.position[0], pos[1] - t.position[1]);
                 let d2 = dx * dx + dy * dy;
                 if d2 < r * r {
                     let d = d2.sqrt();
                     if d > 1e-6 {
-                        pos[0] = l.pos[0] + dx / d * r;
-                        pos[1] = l.pos[1] + dy / d * r;
+                        pos[0] = t.position[0] + dx / d * r;
+                        pos[1] = t.position[1] + dy / d * r;
                     } else {
-                        pos[0] = l.pos[0] + r;
+                        pos[0] = t.position[0] + r;
                     }
                 }
             }
@@ -671,8 +738,12 @@ impl SceneState {
 
     /// Walks / jumps the player for `dt` seconds, colliding with placed objects and light blocks.
     pub fn step(&mut self, mv: MoveInput, dt: f64) {
-        let mut pl = self.scene.player.clone();
-        let (cy, sy) = (pl.yaw.cos(), pl.yaw.sin());
+        let rig = self.rig();
+        let (Some(body), Some(ctl)) = (self.ecs.get::<Transform>(rig.player).copied(), self.ecs.get::<Controller>(rig.player).copied()) else { return };
+        let (radius, height) = self.player_capsule();
+        let (mut pos, yaw) = (body.position, body.yaw);
+        let (mut vz, mut on_ground) = (ctl.vz, ctl.on_ground);
+        let (cy, sy) = (yaw.cos(), yaw.sin());
         let mut wish = [cy * mv.fwd + sy * mv.strafe, sy * mv.fwd - cy * mv.strafe];
         let len = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
         if len > 1.0 {
@@ -683,44 +754,57 @@ impl SceneState {
         let (dx, dy) = (wish[0] * speed * dt, wish[1] * speed * dt);
         let steps = ((dx.hypot(dy) / 0.15).ceil() as usize).clamp(1, 16);
         for _ in 0..steps {
-            pl.pos[0] += dx / steps as f64;
-            pl.pos[1] += dy / steps as f64;
-            self.push_out(&mut pl.pos);
+            pos[0] += dx / steps as f64;
+            pos[1] += dy / steps as f64;
+            self.push_out(&mut pos, radius, height);
         }
-        if mv.jump && pl.on_ground {
-            pl.vz = JUMP_SPEED;
-            pl.on_ground = false;
+        if mv.jump && on_ground {
+            vz = JUMP_SPEED;
+            on_ground = false;
         }
-        pl.vz -= GRAVITY * dt;
-        pl.pos[2] += pl.vz * dt;
-        if pl.pos[2] <= 0.0 {
-            pl.pos[2] = 0.0;
-            pl.vz = 0.0;
-            pl.on_ground = true;
+        vz -= GRAVITY * dt;
+        pos[2] += vz * dt;
+        if pos[2] <= 0.0 {
+            pos[2] = 0.0;
+            vz = 0.0;
+            on_ground = true;
         }
-        self.scene.player = pl;
+        // Collision push-out can wobble in the last float bit while you stand still against an object. Only a move of at least
+        // 1 um (far below anything visible) counts as a change of the pose, so that never makes the scene re-render.
+        let q = |x: f64| (x * 1e6).round() as i64;
+        if (0..3).any(|i| q(pos[i]) != q(body.position[i])) {
+            if let Some(t) = self.ecs.get_mut::<Transform>(rig.player) {
+                t.position = pos;
+            }
+        }
+        // vertical speed / grounded flag are not read by the renderer: quiet write
+        if let Some(c) = self.ecs.get_mut_quiet::<Controller>(rig.player) {
+            c.vz = vz;
+            c.on_ground = on_ground;
+        }
     }
 
     /// Recomputes what the crosshair points at and whether the selected item fits at the floor point it targets.
     pub fn update_aim(&mut self) {
-        let eye = self.scene.player.eye();
-        let d = self.scene.player.forward();
+        let pl = self.player();
+        let (eye, d) = (pl.eye, pl.forward());
         let mut best: Option<(f64, Hit)> = None;
-        for (i, o) in self.scene.objects.iter().enumerate() {
-            let b = self.bounds(&o.asset);
+        for (e, s) in self.ecs.query::<NeuralSprite>() {
+            let Some(o) = self.ecs.get::<Transform>(e) else { continue };
+            let b = self.bounds(&s.asset);
             let r = (b.rad_xy * 0.9 * o.scale).max(0.15);
-            let z0 = o.pos[2] + b.zmin * o.scale;
-            let z1 = o.pos[2] + b.zmax * o.scale;
-            if let Some(t) = ray_cylinder(eye, d, [o.pos[0], o.pos[1]], r, z0, z1) {
+            let z0 = o.position[2] + b.zmin * o.scale;
+            let z1 = o.position[2] + b.zmax * o.scale;
+            if let Some(t) = ray_cylinder(eye, d, [o.position[0], o.position[1]], r, z0, z1) {
                 if t <= PICK_REACH && best.map_or(true, |(bt, _)| t < bt) {
-                    best = Some((t, Hit::Object(i)));
+                    best = Some((t, Hit::Object(e)));
                 }
             }
         }
-        for (i, l) in self.scene.lights.iter().enumerate() {
-            if let Some(t) = ray_box(eye, d, l.pos, LIGHT_SIZE * 0.5) {
+        for (e, o, l) in self.light_parts() {
+            if let Some(t) = ray_box(eye, d, o.position, l.size * 0.5) {
                 if t <= PICK_REACH && best.map_or(true, |(bt, _)| t < bt) {
-                    best = Some((t, Hit::Light(i)));
+                    best = Some((t, Hit::Light(e)));
                 }
             }
         }
@@ -742,9 +826,7 @@ impl SceneState {
                 Item::Light => LIGHT_SIZE * 0.7,
                 Item::Asset(n) => self.footprint(n, self.scale),
             };
-            valid = self.scene.objects.iter().all(|o| dist2(t, o.pos) >= (foot + self.footprint(&o.asset, o.scale)) * 0.8)
-                && self.scene.lights.iter().all(|l| dist2(t, l.pos) >= foot + LIGHT_SIZE * 0.5)
-                && dist2(t, self.scene.player.pos) >= foot * 0.9 + PLAYER_RADIUS;
+            valid = self.spot_free(t, foot);
         }
         self.aim = Aim { target, valid, hit: best.map(|b| b.1) };
     }
@@ -761,11 +843,12 @@ impl SceneState {
         }
         match self.item.clone() {
             Item::Light => {
-                if self.scene.lights.len() >= MAX_LIGHT_BLOCKS {
+                if self.light_count() >= MAX_LIGHT_BLOCKS {
                     self.say("Too many light blocks");
                     return;
                 }
-                self.scene.lights.push(LightBlock { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range });
+                let block = LightBlock { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range };
+                legacy::light_entity(&mut self.ecs, &block);
             }
             Item::Asset(name) => {
                 if !self.hosts.contains_key(&name) {
@@ -773,16 +856,18 @@ impl SceneState {
                     return;
                 }
                 let b = self.bounds(&name);
-                self.scene.objects.push(Placed { asset: name, pos: [t[0], t[1], -b.zmin * self.scale], yaw: self.yaw, scale: self.scale });
+                let placed = Placed { asset: name, pos: [t[0], t[1], -b.zmin * self.scale], yaw: self.yaw, scale: self.scale };
+                legacy::object_entity(&mut self.ecs, &placed);
             }
         }
     }
 
     /// Is there room for something with footprint radius `foot` at floor point `t`? (other objects, light blocks, the player)
     fn spot_free(&self, t: V3, foot: f64) -> bool {
-        self.scene.objects.iter().all(|o| dist2(t, o.pos) >= (foot + self.footprint(&o.asset, o.scale)) * 0.8)
-            && self.scene.lights.iter().all(|l| dist2(t, l.pos) >= foot + LIGHT_SIZE * 0.5)
-            && dist2(t, self.scene.player.pos) >= foot * 0.9 + PLAYER_RADIUS
+        let (player_radius, _) = self.player_capsule();
+        self.ecs.query::<NeuralSprite>().all(|(e, s)| self.ecs.get::<Transform>(e).map_or(true, |o| dist2(t, o.position) >= (foot + self.footprint(&s.asset, o.scale)) * 0.8))
+            && self.light_parts().all(|(_, o, l)| dist2(t, o.position) >= foot + l.size * 0.5)
+            && dist2(t, self.player().pos) >= foot * 0.9 + player_radius
     }
 
     /// Scatters random objects around the player, band by band: a uniformly random spot in the band's distance ring (uniform per
@@ -792,8 +877,8 @@ impl SceneState {
         if pool.is_empty() {
             return 0;
         }
-        let eye = self.scene.player.pos;
-        let heading = self.scene.player.yaw;
+        let pl = self.player();
+        let (eye, heading) = (pl.pos, pl.yaw);
         let half_arc = cfg.arc_deg.clamp(10.0, 360.0).to_radians() * 0.5;
         let mut placed = 0;
         for band in &cfg.bands {
@@ -814,7 +899,8 @@ impl SceneState {
                     }
                     let b = self.bounds(name);
                     let yaw = rng.f64() * std::f64::consts::TAU;
-                    self.scene.objects.push(Placed { asset: name.clone(), pos: [t[0], t[1], -b.zmin * scale], yaw, scale });
+                    let placed_obj = Placed { asset: name.clone(), pos: [t[0], t[1], -b.zmin * scale], yaw, scale };
+                    legacy::object_entity(&mut self.ecs, &placed_obj);
                     placed += 1;
                     break;
                 }
@@ -824,32 +910,32 @@ impl SceneState {
     }
 
     pub fn remove_aimed(&mut self) {
-        match self.aim.hit {
-            Some(Hit::Object(i)) if i < self.scene.objects.len() => {
-                self.scene.objects.remove(i);
-            }
-            Some(Hit::Light(i)) if i < self.scene.lights.len() => {
-                self.scene.lights.remove(i);
-            }
-            _ => {}
+        if let Some(Hit::Object(e) | Hit::Light(e)) = self.aim.hit {
+            self.ecs.despawn(e);
         }
         self.aim.hit = None;
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(&self.scene)?).with_context(|| format!("writing {}", path.display()))
+        std::fs::write(path, serde_json::to_string_pretty(&legacy::export(&self.ecs))?).with_context(|| format!("writing {}", path.display()))
     }
 
     /// Replaces the scene with the one in `path`; returns the assets it needs.
     pub fn load(&mut self, path: &Path) -> Result<Vec<String>> {
         let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        self.scene = serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
+        let scene: Scene = serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
+        let before = self.ecs.version();
+        self.ecs = legacy::import(&scene);
+        self.ecs.advance_version_to(before + 1); // a replaced world must never look unchanged to the fingerprint
         self.aim = Aim::default();
         Ok(self.names_used())
     }
 
-    /// Hash of everything `build_frame` reads (player, objects, lights, world settings, placement ghost, aim, resident assets).
-    /// The scene is only rendered when this changes: floats are hashed by their bits, so any real change re-renders and nothing else does.
+    /// Hash of everything `build_frame` reads. The scene is only rendered when this changes.
+    /// Everything in the world (player, camera, objects, light blocks, ambient / fog) is one write counter (`World::version`):
+    /// only recorded writes move it, and the player pose is only written when it moved by at least 1 um, so collision wobble
+    /// while you stand still never causes a redraw. The rest is editor state outside the world: the placement ghost, the crosshair
+    /// (quantised like the pose) and which assets are resident.
     pub fn fingerprint(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -858,24 +944,16 @@ impl SceneState {
             s.hash(&mut h);
             h.finish()
         }
+        fn eh(e: Entity) -> u64 {
+            let mut h = DefaultHasher::new();
+            e.hash(&mut h);
+            h.finish()
+        }
         let b = |x: f64| x.to_bits();
         let b32 = |x: f32| x.to_bits() as u64;
-        // player pose and aim point come out of collision push-out / ray maths, which can wobble in the last float bit while you
-        // stand still against an object; quantise them (1 um / 1 urad, far below anything visible) so that never causes a redraw
         let q = |x: f64| ((x * 1e6).round() as i64) as u64;
-        let sc = &self.scene;
-        let pl = &sc.player;
-        let mut v: Vec<u64> = Vec::with_capacity(64 + 8 * sc.objects.len() + 8 * sc.lights.len());
-        v.extend(pl.pos.iter().map(|x| q(*x)));
-        v.extend([q(pl.yaw), q(pl.pitch), b(sc.fov_deg), b32(sc.ambient), b32(sc.fog)]);
-        for o in &sc.objects {
-            v.extend([nh(&o.asset), b(o.pos[0]), b(o.pos[1]), b(o.pos[2]), b(o.yaw), b(o.scale), self.hosts.contains_key(&o.asset) as u64]);
-        }
-        v.push(u64::MAX);
-        for l in &sc.lights {
-            v.extend([b(l.pos[0]), b(l.pos[1]), b(l.pos[2]), b32(l.color[0]), b32(l.color[1]), b32(l.color[2]), b32(l.intensity), b32(l.range)]);
-        }
-        v.push(u64::MAX - 1);
+        let mut v: Vec<u64> = Vec::with_capacity(48);
+        v.extend([self.ecs.version(), self.ecs.len() as u64]);
         // placement ghost
         match &self.item {
             Item::Light => v.push(0),
@@ -889,8 +967,8 @@ impl SceneState {
         }
         v.push(self.aim.valid as u64);
         match self.aim.hit {
-            Some(Hit::Object(i)) => v.extend([1, i as u64]),
-            Some(Hit::Light(i)) => v.extend([2, i as u64]),
+            Some(Hit::Object(e)) => v.extend([1, eh(e)]),
+            Some(Hit::Light(e)) => v.extend([2, eh(e)]),
             None => v.push(0),
         }
         // which assets are resident (order independent)
@@ -964,7 +1042,7 @@ impl SceneState {
     pub fn build_frame(&self, bp: &BuildParams) -> SceneFrame {
         let (w, h) = (bp.w, bp.h);
         let cam = self.camera(w as f64 / h as f64);
-        let sc = &self.scene;
+        let env = self.environment();
 
         let mut head = vec![0f32; SP_OBJ];
         for i in 0..3 {
@@ -977,8 +1055,8 @@ impl SceneState {
         head[SP_TH_V] = cam.th_v as f32;
         head[SP_W] = w as f32;
         head[SP_H] = h as f32;
-        head[SP_AMBIENT] = sc.ambient;
-        head[SP_FOG] = sc.fog;
+        head[SP_AMBIENT] = env.ambient;
+        head[SP_FOG] = env.fog;
 
         // lights: the nearest ones (+ the placement ghost)
         struct L {
@@ -988,25 +1066,26 @@ impl SceneState {
             range: f32,
             mode: f32,
             d: f64,
+            /// half the cube's edge in metres
+            half: f32,
         }
         let ghost_light = matches!(self.item, Item::Light) && self.aim.target.is_some();
-        let mut ls: Vec<L> = sc
-            .lights
-            .iter()
-            .enumerate()
-            .map(|(i, l)| L {
-                pos: l.pos,
+        let mut ls: Vec<L> = self
+            .light_parts()
+            .map(|(e, t, l)| L {
+                pos: t.position,
                 color: l.color,
                 intensity: l.intensity,
                 range: l.range,
-                mode: if self.aim.hit == Some(Hit::Light(i)) { 2.0 } else { 0.0 },
-                d: norm(sub(l.pos, cam.pos)),
+                mode: if self.aim.hit == Some(Hit::Light(e)) { 2.0 } else { 0.0 },
+                d: norm(sub(t.position, cam.pos)),
+                half: (l.size / 2.0) as f32,
             })
             .collect();
         ls.sort_by(|a, b| a.d.partial_cmp(&b.d).unwrap_or(Ordering::Equal));
         ls.truncate(MAX_LIGHTS - ghost_light as usize);
         if let (true, Some(t)) = (ghost_light, self.aim.target) {
-            ls.push(L { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range, mode: 1.0, d: 0.0 });
+            ls.push(L { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range, mode: 1.0, d: 0.0, half: (LIGHT_SIZE / 2.0) as f32 });
         }
         for (i, l) in ls.iter().enumerate() {
             let o = SP_LIGHTS + i * LIGHT_STRIDE;
@@ -1014,7 +1093,7 @@ impl SceneState {
                 head[o + a] = l.pos[a] as f32;
                 head[o + 4 + a] = l.color[a];
             }
-            head[o + 3] = (LIGHT_SIZE / 2.0) as f32;
+            head[o + 3] = l.half;
             head[o + 7] = l.intensity;
             head[o + 8] = l.range;
             head[o + 9] = l.mode;
@@ -1029,9 +1108,10 @@ impl SceneState {
             }
             _ => None,
         };
+        let objs_placed: Vec<(Entity, Placed)> = self.objects().collect();
         let mut cands: Vec<(&Placed, [f32; 3], f32, u64)> = Vec::new();
-        for (i, o) in sc.objects.iter().enumerate() {
-            let add = if self.aim.hit == Some(Hit::Object(i)) { [0.10, 0.10, 0.16] } else { [0.0; 3] };
+        for (e, o) in &objs_placed {
+            let add = if self.aim.hit == Some(Hit::Object(*e)) { [0.10, 0.10, 0.16] } else { [0.0; 3] };
             cands.push((o, add, 1.0, placed_key(o)));
         }
         if let Some(g) = &ghost_placed {

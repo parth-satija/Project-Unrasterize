@@ -118,7 +118,7 @@ pub fn locate_dir(explicit: Option<&Path>) -> Result<PathBuf> {
             cands.push(d.to_path_buf());
         }
     }
-    for base in [std::env::current_dir().ok(), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))].into_iter().flatten() {
+    for base in [std::env::current_dir().ok(), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))].into_iter().flatten() {
         cands.push(base.join("third_party").join("streamline").join("bin").join("x64"));
     }
     for c in &cands {

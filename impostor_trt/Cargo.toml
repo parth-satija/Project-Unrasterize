@@ -1,3 +1,12 @@
+[workspace]
+members = [".", "crates/unr-math", "crates/unr-world", "crates/unr-assets", "crates/unr-gpu", "crates/unr-render"]
+
+# The app (this package: GUI, session, viewer, tools) sits on top of the engine crates:
+#   unr-math    vectors, camera axes, view selection             (no dependencies)
+#   unr-world   entities, components, hierarchy, change ticks    -> unr-math
+#   unr-assets  baked asset loading                              -> unr-math
+#   unr-gpu     CUDA / TensorRT / DLSS, the only `unsafe`        -> unr-assets, unr-math
+#   unr-render  scene planning (CPU side)                        -> unr-world, unr-gpu, unr-assets, unr-math
 [package]
 name = "impostor_trt"
 version = "0.1.0"
@@ -5,10 +14,12 @@ edition = "2021"
 description = "Rust + TensorRT runner for the neural impostor (replacement for view_impostor_3d.py)"
 
 [dependencies]
+unr-math = { path = "crates/unr-math" }
+unr-assets = { path = "crates/unr-assets" }
+unr-gpu = { path = "crates/unr-gpu" }
+unr-render = { path = "crates/unr-render" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-# Driver API + NVRTC, loaded at run time (no CUDA toolkit needed to *compile* the Rust side).
-cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
 # Desktop GUI (checkpoint -> ONNX -> TensorRT engine -> viewer, all in one window). Only the OpenGL backend is needed.
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 half = "2"
@@ -17,17 +28,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 softbuffer = "0.4"
 winit = "0.30"
-zstd = "0.13"
 
 [features]
 # NVIDIA DLSS Super Resolution / Multi Frame Generation through Streamline (Windows + RTX only; needs the Streamline DLLs at run time)
-dlss = ["dep:windows"]
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
-
-[build-dependencies]
-cc = "1"
+dlss = ["unr-gpu/dlss"]
 
 [profile.release]
 opt-level = 3
