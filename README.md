@@ -18,6 +18,7 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 
 ## Demo Videos (current)
 Video showing past scene representation: https://www.youtube.com/watch?v=mvlTu_DMaM8
+
 Video showing single object rendered by Model 1: https://www.youtube.com/watch?v=E0vxXI5CKW4
 
 ## Project status
