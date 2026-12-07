@@ -16,6 +16,9 @@ pose). Everything they produce is a **G-buffer** for a new camera: `rgb`, world-
 >
 > **Engineering direction: refinement stages M4 and M5** (section 6b), planned next to the signature model. Where Model 3 asks *whether a 512-number code can replace the source views*, M4 and M5 ask *how to make the proven warp-based Model 1 look sharp and detailed at screen sizes above its 256 px cap*, as cheaply as the scene renderer allows. **Design only: nothing in 6b is implemented, trained or measured yet.**
 
+## Demo Videos (current)
+Video showing past scene representation: https://www.youtube.com/watch?v=mvlTu_DMaM8
+Video showing single object rendered by Model 1: https://www.youtube.com/watch?v=E0vxXI5CKW4
 
 ## Project status
 
