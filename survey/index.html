@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Input Latency Perception Survey</title>
+<style>
+  :root{
+    --bg:#f4f6fa; --card:#ffffff; --ink:#1b2430; --muted:#667085; --line:#e3e8ef;
+    --accent:#2f6fed; --accent-soft:#eaf1ff; --ok:#1e9e6a; --warn:#d98a00; --bad:#d64545;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    font-family:Inter,"Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;
+    background:var(--bg); color:var(--ink); display:flex; flex-direction:column;
+    -webkit-font-smoothing:antialiased;
+  }
+  header{
+    display:flex; align-items:center; justify-content:space-between; gap:16px;
+    padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line);
+  }
+  .brand{font-weight:650; letter-spacing:.2px; font-size:15px; display:flex; align-items:center; gap:10px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--accent)}
+  .progress-wrap{display:flex; align-items:center; gap:12px; min-width:0; flex:1; max-width:420px}
+  .progress-label{font-size:13px; color:var(--muted); white-space:nowrap}
+  .bar{flex:1; height:6px; background:var(--line); border-radius:99px; overflow:hidden}
+  .bar > i{display:block; height:100%; width:0; background:var(--accent); transition:width .3s ease}
+
+  main{flex:1; min-height:0; display:flex; flex-direction:column}
+  .stage{position:relative; flex:1; min-height:200px; background:#eaf0f7; overflow:hidden}
+  canvas{display:block; width:100%; height:100%; touch-action:none; cursor:grab}
+  canvas:active{cursor:grabbing}
+
+  .hud{
+    position:absolute; left:14px; bottom:14px; width:132px; height:132px;
+    border:1px solid var(--line); border-radius:12px; pointer-events:none;
+    box-shadow:0 2px 10px rgba(30,45,70,.08);
+  }
+  .hud span{
+    position:absolute; left:-1px; top:-26px; font-size:11px; color:var(--muted);
+    background:rgba(255,255,255,.92); border:1px solid var(--line); border-radius:8px; padding:3px 8px; white-space:nowrap;
+  }
+  .hint{
+    position:absolute; top:14px; left:50%; transform:translateX(-50%);
+    background:rgba(255,255,255,.94); border:1px solid var(--line); border-radius:99px;
+    padding:7px 16px; font-size:13px; color:var(--muted); pointer-events:none; white-space:nowrap;
+    box-shadow:0 2px 10px rgba(30,45,70,.06);
+  }
+  .fps{position:absolute; right:14px; top:14px; font:12px ui-monospace,Consolas,monospace; color:var(--muted); display:none}
+  body.debug .fps{display:block}
+
+  .panel{background:var(--card); border-top:1px solid var(--line); padding:16px 20px calc(16px + env(safe-area-inset-bottom))}
+  .panel h2{margin:0 0 4px; font-size:16px; font-weight:650}
+  .panel p{margin:0 0 12px; font-size:13px; color:var(--muted)}
+  .choices{display:grid; grid-template-columns:repeat(3,1fr); gap:10px}
+  .choice{
+    appearance:none; border:1.5px solid var(--line); background:#fff; color:var(--ink);
+    border-radius:12px; padding:14px 12px; font:inherit; font-size:14px; font-weight:550; cursor:pointer;
+    display:flex; align-items:center; justify-content:center; gap:10px; text-align:left;
+    transition:border-color .15s, background .15s, transform .05s, opacity .15s;
+  }
+  .choice kbd{
+    font:600 11px ui-monospace,Consolas,monospace; background:#f0f3f8; border:1px solid var(--line);
+    border-radius:6px; padding:2px 7px; color:var(--muted); flex:none;
+  }
+  .choice:hover:not(:disabled){border-color:var(--accent); background:var(--accent-soft)}
+  .choice:active:not(:disabled){transform:scale(.99)}
+  .choice:disabled{opacity:.45; cursor:not-allowed}
+  .choice:focus-visible{outline:3px solid rgba(47,111,237,.35); outline-offset:2px}
+
+  /* Overlay screens */
+  .screen{
+    position:fixed; inset:0; background:var(--bg); display:none; align-items:center; justify-content:center;
+    padding:24px; z-index:10; overflow:auto;
+  }
+  .screen.active{display:flex}
+  .card{
+    background:var(--card); border:1px solid var(--line); border-radius:18px; padding:32px;
+    width:100%; max-width:600px; box-shadow:0 8px 30px rgba(30,45,70,.06);
+  }
+  .card h1{margin:0 0 8px; font-size:24px; letter-spacing:-.2px}
+  .card p, .card li{color:#3d4857; line-height:1.55; font-size:15px}
+  .card ul{padding-left:20px; margin:12px 0 20px}
+  .field{margin:18px 0}
+  .field label{display:block; font-size:13px; font-weight:600; margin-bottom:6px}
+  select{
+    width:100%; padding:11px 12px; border:1.5px solid var(--line); border-radius:10px; font:inherit; background:#fff; color:var(--ink);
+  }
+  select:focus{outline:none; border-color:var(--accent)}
+  .check{display:flex; gap:10px; align-items:flex-start; font-size:13px; color:var(--muted); margin:14px 0 22px}
+  .check input{margin-top:3px}
+  .btn{
+    appearance:none; border:0; background:var(--accent); color:#fff; font:inherit; font-weight:600; font-size:15px;
+    padding:13px 22px; border-radius:12px; cursor:pointer; transition:filter .15s, opacity .15s;
+  }
+  .btn:hover:not(:disabled){filter:brightness(1.07)}
+  .btn:disabled{opacity:.45; cursor:not-allowed}
+  .btn.secondary{background:#fff; color:var(--ink); border:1.5px solid var(--line)}
+  .row{display:flex; gap:10px; flex-wrap:wrap}
+  .status{margin:16px 0; padding:12px 14px; border-radius:10px; font-size:14px; background:var(--accent-soft); color:#264c9c}
+  .status.ok{background:#e7f7ef; color:#16724c}
+  .status.err{background:#fdecec; color:#a33232}
+  .err-banner{display:none; background:#fff6e0; border:1px solid #f3dfa5; color:#7a5600; padding:10px 14px; border-radius:10px; font-size:13px; margin-bottom:16px}
+
+  @media (max-width:720px){
+    .choices{grid-template-columns:1fr}
+    .choice{justify-content:flex-start}
+    header{padding:10px 14px}
+    .panel{padding:12px 14px calc(12px + env(safe-area-inset-bottom))}
+    .card{padding:24px}
+    .hud{width:96px;height:96px}
+    .hint{font-size:12px; padding:6px 12px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand"><span class="dot"></span>Latency Perception Survey</div>
+  <div class="progress-wrap">
+    <span class="progress-label" id="progressLabel">Case 0 / 16</span>
+    <div class="bar"><i id="progressBar"></i></div>
+  </div>
+</header>
+
+<main>
+  <div class="stage" id="stage">
+    <canvas id="gl"></canvas>
+    <div class="hud"><span>Reference (always smooth)</span></div>
+    <div class="hint" id="hint">Drag, or use ← → / A D, to move around the object</div>
+    <div class="fps" id="fps"></div>
+  </div>
+  <div class="panel">
+    <h2>Do the objects keep up with your movement?</h2>
+    <p>Move around the central object and watch the group closely. Everything else moves instantly; judge whether the objects seem to update late.</p>
+    <div class="choices">
+      <button class="choice" data-r="not_noticeable" disabled><kbd>1</kbd>I can't notice it</button>
+      <button class="choice" data-r="acceptable" disabled><kbd>2</kbd>I can notice it, but it's acceptable in games</button>
+      <button class="choice" data-r="unacceptable" disabled><kbd>3</kbd>It's unacceptable in games</button>
+    </div>
+  </div>
+</main>
+
+<!-- Intro -->
+<section class="screen active" id="introScreen">
+  <div class="card">
+    <h1>Input latency perception study</h1>
+    <p>This short survey takes about 5 minutes. You will see <strong>16 short cases</strong> in random order.</p>
+    <ul>
+      <li>A central object is surrounded by a crowd of others, a few close by and many far away. You can move around the center on a circle, always facing it.</li>
+      <li>Move with the <strong>mouse or touch drag</strong>, or the <strong>← → / A D</strong> keys.</li>
+      <li>The small box in the corner is a reference that always runs smoothly, so the frame rate itself is never the issue.</li>
+      <li>Your own movement and the environment always respond instantly, but the objects' appearance may sometimes update a little late. For each case, tell us whether you notice that, and whether it would be acceptable in a game.</li>
+    </ul>
+    <div class="field">
+      <label for="exp">How often do you play real-time games (shooters, racing, action)?</label>
+      <select id="exp">
+        <option value="">Select…</option>
+        <option>Never</option>
+        <option>Occasionally (a few times a month)</option>
+        <option>Regularly (weekly)</option>
+        <option>Daily / competitive</option>
+      </select>
+    </div>
+    <label class="check"><input type="checkbox" id="consent"> I agree to my anonymous responses and basic device information (screen size, browser) being stored for research.</label>
+    <div class="err-banner" id="cfgBanner">Storage is not configured: set <code>CONFIG.SCRIPT_URL</code> in index.html. Results can still be downloaded as CSV at the end.</div>
+    <button class="btn" id="startBtn" disabled>Start survey</button>
+  </div>
+</section>
+
+<!-- End -->
+<section class="screen" id="endScreen">
+  <div class="card">
+    <h1>Thank you!</h1>
+    <p>All 16 cases are complete.</p>
+    <div class="status" id="endStatus">Submitting your responses…</div>
+    <div class="row">
+      <button class="btn" id="retryBtn" style="display:none">Retry sending</button>
+      <button class="btn secondary" id="csvBtn" style="display:none">Download CSV</button>
+    </div>
+  </div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  'use strict';
+
+  /* ---------------- Configuration ---------------- */
+  const CONFIG = {
+    // Paste your deployed Google Apps Script Web App URL here (see apps-script.gs)
+    SCRIPT_URL: '',
+    LATENCIES_MS: [80, 100, 120, 140],
+    DISTANCES: [6, 9, 13, 19],     // camera-to-object distance (scene units)
+    TARGET_FPS: 60,
+    MIN_MOVE_DEG: 45,                // required exploration before answering
+    MIN_SECONDS: 3
+  };
+
+  const $ = id => document.getElementById(id);
+  if (new URLSearchParams(location.search).has('debug')) document.body.classList.add('debug');
+  if (!CONFIG.SCRIPT_URL) $('cfgBanner').style.display = 'block';
+
+  if (typeof THREE === 'undefined') {
+    document.querySelector('#introScreen .card').insertAdjacentHTML('afterbegin',
+      '<div class="status err">Could not load the 3D library (three.js). Check your internet connection and reload.</div>');
+    $('startBtn').remove();
+    return;
+  }
+
+  /* ---------------- Three.js scene ---------------- */
+  const stage = $('stage'), canvas = $('gl');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+
+  const BG = 0xeaf0f7;
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(BG);
+  scene.fog = new THREE.Fog(BG, 24, 70);
+
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 150);
+  const CAM_H = 3.2, LOOK_Y = 1.9;
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xb9c6d8, 0.85));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+  sun.position.set(5, 10, 6);
+  scene.add(sun);
+
+  // Floor + grid give strong motion/parallax cues
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(60, 48),
+    new THREE.MeshBasicMaterial({ color: 0xf6f9fc }));
+  floor.rotation.x = -Math.PI / 2;
+  scene.add(floor);
+  const grid = new THREE.GridHelper(120, 60, 0xb4c1d3, 0xd5dde8);
+  grid.position.y = 0.01;
+  scene.add(grid);
+
+  // Orbit path indicator
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.985, 1, 128),
+    new THREE.MeshBasicMaterial({ color: 0x2f6fed, transparent: true, opacity: 0.35, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.02;
+  scene.add(ring);
+
+  // Distant landmarks
+  const pillarMat = new THREE.MeshLambertMaterial({ color: 0xc3cfdf });
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2, r = 52 + (i % 3) * 3, h = 2 + ((i * 7) % 5);
+    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, h, 12), pillarMat);
+    p.position.set(Math.sin(a) * r, h / 2, Math.cos(a) * r);
+    scene.add(p);
+  }
+
+  // Main object with stripe texture (makes rotation easy to perceive)
+  const tex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = '#2f6fed'; g.fillRect(0, 0, 128, 128);
+    g.fillStyle = '#ffffff';
+    for (let i = 0; i < 128; i += 32) g.fillRect(i, 0, 12, 128);
+    g.fillStyle = '#1a3f94'; g.fillRect(0, 56, 128, 16);
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(8, 1);
+    t.anisotropy = 4;
+    return t;
+  })();
+  const obj = new THREE.Mesh(new THREE.TorusKnotGeometry(1, 0.3, 140, 18),
+    new THREE.MeshPhongMaterial({ map: tex, shininess: 40 }));
+  obj.position.set(0, 0, 0);       // re-used for every sprite render (see renderSprite)
+
+  /* Every object is drawn like in impostor_trt: not as live 3D geometry but as a cached SPRITE (a picture of the object
+     rendered from the view the sprite was last refreshed at). A billboard always faces the eye and shows that picture. */
+  const objScene = new THREE.Scene();
+  objScene.add(obj);
+  objScene.add(new THREE.HemisphereLight(0xffffff, 0xb9c6d8, 0.85));
+  const objSun = new THREE.DirectionalLight(0xffffff, 0.8);
+  objSun.position.set(5, 10, 6);
+  objScene.add(objSun);
+
+  const SPRITE_R = 2.0, LADDER = [96, 128, 192, 256, 384]; // half extent per unit of scale; sprite resolution ladder (px), like res_list
+  const SPRITE_TOL = THREE.MathUtils.degToRad(0.5);          // like sprite_tol_deg: reuse a sprite until the view moved this far
+  const spriteCam = new THREE.PerspectiveCamera(30, 1, 0.1, 150);
+  let refreshes = 0;
+
+  function makeRT(px) {
+    const t = (renderer.capabilities.isWebGL2 && THREE.WebGLMultisampleRenderTarget)
+      ? new THREE.WebGLMultisampleRenderTarget(px, px)
+      : new THREE.WebGLRenderTarget(px, px);
+    t.texture.generateMipmaps = false;
+    t.texture.minFilter = t.texture.magFilter = THREE.LinearFilter;
+    t.scissorTest = true;   // every render only fills the corner of the texture that its LOD resolution needs
+    return t;
+  }
+
+  /* The scene: a focus object in the middle, a few close companions and a large crowd far away. Together they are more sprites
+     than the scheduler can refresh at once, which is the situation in which it falls behind (a lone object is always served first). */
+  const sprites = [];
+  /* Cheap 3D image rotation ("warp"). The sprite comes with a small depth image (the real engine's network outputs depth too).
+     A stale picture is turned about the vertical axis by the angle d the view has moved since the sprite was rendered: every point
+     of the picture, h units in front of the object's centre plane, moves sideways by x' = x cos(d) - h sin(d). No re-render:
+     one texture read and a few multiplications per vertex of a 40 x 40 mesh. */
+  const WARP_GLSL = `
+    vec3 transformed = vec3( position );
+    float wh = ( texture2D( uDepth, uv ).r - 0.5 ) * 2.0 * uR;
+    transformed.x = position.x * cos( uDelta ) - wh * sin( uDelta );`;
+  // depth pass: writes how far in front of (+) or behind (-) the centre plane each pixel is, in units of the sprite's half extent
+  const depthMat = new THREE.ShaderMaterial({
+    uniforms: { uDist: { value: 9 }, uR: { value: 2 } },
+    vertexShader: 'varying float vZ; void main() { vec4 mv = modelViewMatrix * vec4( position, 1.0 ); vZ = -mv.z; gl_Position = projectionMatrix * mv; }',
+    fragmentShader: 'uniform float uDist; uniform float uR; varying float vZ; void main() { gl_FragColor = vec4( (uDist - vZ) / uR * 0.5 + 0.5, 0.0, 0.0, 1.0 ); }'
+  });
+  function makeDepthRT(px) {
+    const t = new THREE.WebGLRenderTarget(px, px);
+    t.texture.generateMipmaps = false;
+    t.texture.minFilter = t.texture.magFilter = THREE.LinearFilter;
+    return t;
+  }
+  function addSprite(x, z, s, tint, rx, ry, px) {
+    const rt = makeRT(px), rtD = makeDepthRT(Math.max(96, px >> 1)), R = SPRITE_R * s;
+    const uDelta = { value: 0 }, uR = { value: R }, uDepth = { value: rtD.texture };
+    // alpha-to-coverage: smooth silhouettes on the MSAA canvas instead of a hard alpha cut-off that crawls from frame to frame
+    const mat = new THREE.MeshBasicMaterial({ map: rt.texture, alphaTest: 0.02, alphaToCoverage: true });
+    mat.onBeforeCompile = shader => {
+      shader.uniforms.uDelta = uDelta;
+      shader.uniforms.uR = uR;
+      shader.uniforms.uDepth = uDepth;
+      shader.vertexShader = shader.vertexShader
+        .replace('void main() {', 'uniform float uDelta;\nuniform float uR;\nuniform sampler2D uDepth;\nvoid main() {')
+        .replace('#include <begin_vertex>', WARP_GLSL);
+    };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(R * 2, R * 2, 40, 40), mat);
+    const pos = new THREE.Vector3(x, LOOK_Y * s, z);
+    mesh.position.copy(pos);
+    scene.add(mesh);
+    sprites.push({ pos, s, R, tint, rx, ry, px, rt, rtD, mesh, uDelta, theta0: 0, lastUpdate: 0, wscore: 0,
+      dir: new THREE.Vector3(), ang: 0, dist: 1, res: 0, since: null, score: 0 });
+  }
+  const TINTS = [0xffe0b0, 0xb8ecd0, 0xf0c0d8, 0xc8d4ff, 0xffe9a8, 0xd0f0ff, 0xe4d0ff, 0xffd0c0];
+  addSprite(0, 0, 1, 0xffffff, 0.35, 0.6, 384);          // the focus object
+  for (let i = 0; i < 7; i++) {                           // close companions (inside the camera's orbit)
+    const a = (i / 7) * Math.PI * 2 + 0.3, r = 3.2 + (i % 2) * 0.5;
+    addSprite(Math.sin(a) * r, Math.cos(a) * r, 0.38 + 0.06 * (i % 3), TINTS[i % 8], 0.2 + 0.15 * (i % 4), i * 0.9, 384);
+  }
+  for (let i = 0; i < 18; i++) {                          // far crowd (outside the camera's orbit)
+    const a = (i / 18) * Math.PI * 2 + 0.17 * (i % 3), r = 26 + ((i * 7) % 5) * 4;
+    addSprite(Math.sin(a) * r, Math.cos(a) * r, 1.7 + 0.2 * ((i * 3) % 5), TINTS[(i + 3) % 8], 0.15 + 0.12 * (i % 5), i * 0.7, 256);
+  }
+
+  // LOD: the smallest resolution on the ladder that gives about one texel per screen pixel of the sprite frame (capped per sprite)
+  function needRes(sp, dist) {
+    const span = (sp.R / dist) / Math.tan(camera.fov * Math.PI / 360) * ch;
+    for (const r of LADDER) if (r <= sp.px && r >= span) return r;
+    return sp.px;
+  }
+
+  // One "network pass": re-render one object's picture from the player's current eye position.
+  const _d = new THREE.Vector3();
+  function renderSprite(sp, eye, now) {
+    _d.copy(eye).sub(sp.pos);
+    const dist = _d.length(), res = needRes(sp, dist);
+    spriteCam.fov = THREE.MathUtils.radToDeg(2 * Math.atan(sp.R / dist));
+    spriteCam.updateProjectionMatrix();
+    spriteCam.position.copy(_d);
+    spriteCam.lookAt(0, 0, 0);
+    obj.scale.setScalar(sp.s);
+    obj.rotation.set(sp.rx, sp.ry, 0);
+    obj.material.color.setHex(sp.tint);
+    sp.rt.viewport.set(0, 0, res, res);
+    sp.rt.scissor.set(0, 0, res, res);
+    sp.rt.texture.repeat.set(res / sp.px, res / sp.px);
+    renderer.setScissorTest(false);
+    renderer.setRenderTarget(sp.rt);
+    renderer.setClearColor(0x2f6fed, 0);
+    renderer.clear();
+    renderer.render(objScene, spriteCam);
+    // depth image for the warp
+    renderer.setRenderTarget(sp.rtD);
+    depthMat.uniforms.uDist.value = dist; depthMat.uniforms.uR.value = sp.R;
+    objScene.overrideMaterial = depthMat;
+    renderer.setClearColor(0x800000, 1);
+    renderer.clear();
+    renderer.render(objScene, spriteCam);
+    objScene.overrideMaterial = null;
+    renderer.setRenderTarget(null);
+    sp.dir.copy(_d).divideScalar(dist);
+    sp.res = res;
+    sp.since = null;
+    sp.theta0 = Math.atan2(_d.x, _d.z);   // horizontal viewing angle this picture was rendered from
+    sp.uDelta.value = 0; sp.lastUpdate = now;
+    refreshes++;
+  }
+
+  // Reference HUD: separate tiny scene, never delayed
+  const HUD = 132;
+  const hudScene = new THREE.Scene();
+  hudScene.background = new THREE.Color(0xffffff);
+  const hudCam = new THREE.PerspectiveCamera(40, 1, 0.1, 20);
+  hudCam.position.set(0, 0, 5);
+  hudScene.add(new THREE.AmbientLight(0xffffff, 0.8));
+  const hl = new THREE.DirectionalLight(0xffffff, 0.6); hl.position.set(2, 3, 4); hudScene.add(hl);
+  const hudObj = new THREE.Group();
+  hudObj.add(new THREE.Mesh(new THREE.TorusGeometry(1.3, 0.07, 10, 48), new THREE.MeshPhongMaterial({ color: 0xc3cfdf })));
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.14, 0.14), new THREE.MeshPhongMaterial({ color: 0x2f6fed }));
+  hudObj.add(bar);
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(0.2, 16, 12), new THREE.MeshPhongMaterial({ color: 0xd64545 }));
+  ball.position.x = 1.3; hudObj.add(ball);
+  hudScene.add(hudObj);
+
+  let cw = 1, ch = 1, hudSize = HUD;
+  function resize() {
+    cw = Math.max(1, stage.clientWidth); ch = Math.max(1, stage.clientHeight);
+    renderer.setSize(cw, ch, false);
+    camera.aspect = cw / ch; camera.updateProjectionMatrix();
+    hudSize = parseInt(getComputedStyle(document.querySelector('.hud')).width, 10) || HUD;
+  }
+  window.addEventListener('resize', resize);
+  new ResizeObserver(resize).observe(stage);
+
+  /* ---------------- Input: free movement on a circle ---------------- */
+  let target = 0;            // user-intended angle (radians)
+  let movedRad = 0;
+  const keys = new Set();
+  const inputs = new Set();
+  let dragging = false, lastX = 0;
+  const DRAG_SPEED = 0.0075, KEY_SPEED = 0.9; // rad/px, rad/s
+  // Game-like turn rate: the player can never swing faster than MAX_TURN, so a stale sprite is off by a bounded amount
+  // (turn rate x latency, e.g. ~5 deg at 80 ms, ~12 deg at 240 ms) instead of by a huge flick.
+  const MAX_TURN = 0.9, MAX_GAP = 0.5;        // rad/s, rad (how far the pointer may run ahead)
+  let desired = 0;                            // where the input wants the player to be
+
+  canvas.addEventListener('pointerdown', e => {
+    dragging = true; lastX = e.clientX; canvas.setPointerCapture(e.pointerId);
+    inputs.add(e.pointerType === 'touch' ? 'touch' : 'mouse');
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX; lastX = e.clientX;
+    desired -= dx * DRAG_SPEED;
+  });
+  ['pointerup', 'pointercancel'].forEach(t => canvas.addEventListener(t, () => dragging = false));
+
+  window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (['arrowleft', 'arrowright', 'a', 'd'].includes(k)) {
+      if (!$('introScreen').classList.contains('active') && !$('endScreen').classList.contains('active')) {
+        keys.add(k); inputs.add('keyboard'); e.preventDefault();
+      }
+    } else if (['1', '2', '3'].includes(k) && !e.repeat) {
+      const b = document.querySelectorAll('.choice')[+k - 1];
+      if (b && !b.disabled) b.click();
+    }
+  });
+  window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+  window.addEventListener('blur', () => keys.clear());
+
+  /* ---------------- Sprite scheduler (the latency under test) ----------------
+     Mirrors the pass-budget governor, decided anew every frame:
+       * stale = the view moved past the tolerance, or the sprite no longer has enough pixels for its LOD;
+       * every sprite render ("network pass") costs PASS_MS = 3 ms of GPU time;
+       * the frame's budget is computed from the live queue so that a stale sprite waits about `latency` ms
+         (queue length x 3 ms spread over `latency`), and never exceeds one frame's worth of time (the frame-time ceiling);
+         latency 0 = unlimited budget, everything is refreshed the same frame;
+       * the queue is served by a combined priority: waiting time AND proximity. score = (time waited + 1 frame) / distance,
+         so near sprites go first, but a far sprite that has waited long enough overtakes them (no starvation).
+     Until a sprite's turn comes its old picture stays on screen (no smoothing); the pass then renders the player's CURRENT view. */
+  const PASS_MS = 3, FRAME_MS = 1000 / 60;
+  let budgetMs = 0;
+  const _n = new THREE.Vector3();
+  function runScheduler(now, dt, eye, latency) {
+    const stale = [];
+    for (const sp of sprites) {
+      _n.copy(eye).sub(sp.pos);
+      const dist = _n.length();
+      _n.divideScalar(dist);
+      sp.dist = dist;
+      sp.ang = Math.acos(Math.min(1, _n.dot(sp.dir)));
+      if (sp.ang > SPRITE_TOL || needRes(sp, dist) > sp.res) {
+        if (sp.since === null) sp.since = now;
+        sp.score = (now - sp.since + FRAME_MS) / dist;
+        stale.push(sp);
+      } else sp.since = null;
+    }
+    if (!stale.length) { budgetMs = Math.min(budgetMs, PASS_MS); return stale; }
+    stale.sort((a, b) => b.score - a.score);
+    let n = stale.length;
+    if (latency > 0) {
+      budgetMs = Math.min(budgetMs + stale.length * PASS_MS * dt * 1000 / latency, FRAME_MS);
+      n = Math.min(n, Math.floor(budgetMs / PASS_MS));
+      budgetMs -= n * PASS_MS;
+    }
+    for (let i = 0; i < n; i++) renderSprite(stale[i], eye, now);
+    return stale.slice(n);                 // sprites that are still stale after this frame's passes
+  }
+
+  /* Warps: cheap "image rotation" updates for sprites that are still stale. The stale picture is rotated in 3D to the view of this
+     moment (see WARP_GLSL) instead of staying frozen. They are budgeted like the passes, but per frame and in time:
+     WARP_BUDGET_MS (0.5 ms) / cost of one warp (measured by calibrate()) = how many sprites can be warped this frame.
+     Order: same idea as the pass queue, (time since the sprite's last update + 1 frame) / distance, so near sprites and sprites
+     that were warped longest ago come first. A sprite that gets no warp this frame keeps its previous rotation. */
+  const WARP_BUDGET_MS = 0.5, WARP_DEFAULT_MS = 0.05;
+  let warpCostMs = WARP_DEFAULT_MS, warpsPerFrame = Math.floor(WARP_BUDGET_MS / WARP_DEFAULT_MS), warpsDone = 0;
+  function runWarps(now, eye, queue, latency) {
+    if (latency <= 0 || !queue.length || warpsPerFrame <= 0) return;
+    for (const sp of queue) sp.wscore = (now - sp.lastUpdate + FRAME_MS) / sp.dist;
+    queue.sort((a, b) => b.wscore - a.wscore);
+    const n = Math.min(queue.length, warpsPerFrame);
+    for (let i = 0; i < n; i++) {
+      const sp = queue[i];
+      _n.copy(eye).sub(sp.pos);
+      let d = Math.atan2(_n.x, _n.z) - sp.theta0;
+      d -= 2 * Math.PI * Math.round(d / (2 * Math.PI));
+      sp.uDelta.value = d;
+      sp.lastUpdate = now;
+      warpsDone++;
+    }
+  }
+
+  /* ---------------- Trials ---------------- */
+  function shuffle(a) {
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+  const trials = shuffle(CONFIG.LATENCIES_MS.flatMap(l => CONFIG.DISTANCES.map(d => ({ latency: l, distance: d }))));
+  const TOTAL = trials.length;
+  const sessionId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+  const results = [];
+  let idx = -1, cur = null, trialStart = 0, running = false, canAnswer = false;
+  let frames = 0, slow = 0, lastRenderT = 0, trialFrameStart = 0;
+  let experience = '';
+
+  const buttons = [...document.querySelectorAll('.choice')];
+  const hint = $('hint');
+
+  function setProgress() {
+    $('progressLabel').textContent = `Case ${Math.max(idx + 1, 0)} / ${TOTAL}`;
+    $('progressBar').style.width = `${(Math.max(idx, 0) / TOTAL) * 100}%`;
+  }
+
+  function renderSprite0(dist) {
+    budgetMs = 0;
+    const eye0 = new THREE.Vector3(0, CAM_H, dist), t0 = performance.now();
+    sprites.forEach(sp => renderSprite(sp, eye0, t0));
+    refreshes = 0; warpsDone = 0;
+  }
+
+  function startTrial() {
+    idx++;
+    if (idx >= TOTAL) return finish();
+    cur = trials[idx];
+    target = 0; desired = 0; movedRad = 0; keys.clear(); inputs.clear(); dragging = false;
+    ring.scale.set(cur.distance, cur.distance, 1);
+    renderSprite0(cur.distance);
+    canAnswer = false; buttons.forEach(b => b.disabled = true);
+    trialStart = performance.now(); trialFrameStart = trialStart; frames = 0; slow = 0; lastRenderT = 0;
+    hint.textContent = 'Drag, or use ← → / A D, to move around the object';
+    setProgress();
+  }
+
+  function updateGate() {
+    if (canAnswer) return;
+    const deg = movedRad * 180 / Math.PI, secs = (performance.now() - trialStart) / 1000;
+    if (deg >= CONFIG.MIN_MOVE_DEG && secs >= CONFIG.MIN_SECONDS) {
+      canAnswer = true; buttons.forEach(b => b.disabled = false);
+      hint.textContent = 'Choose the option that best describes what you saw';
+    } else {
+      hint.textContent = `Keep moving around the object… ${Math.min(100, Math.round(Math.min(deg / CONFIG.MIN_MOVE_DEG, secs / CONFIG.MIN_SECONDS) * 100))}%`;
+    }
+  }
+
+  buttons.forEach(b => b.addEventListener('click', () => {
+    if (!canAnswer) return;
+    canAnswer = false; buttons.forEach(x => x.disabled = true);
+    const secs = (performance.now() - trialStart) / 1000;
+    const row = {
+      rowId: `${sessionId}-${idx + 1}`,
+      timestamp: new Date().toISOString(),
+      sessionId, experience,
+      trial: idx + 1,
+      latencyMs: cur.latency,
+      distance: cur.distance,
+      response: b.dataset.r,
+      trialSeconds: +secs.toFixed(2),
+      moveDegrees: Math.round(movedRad * 180 / Math.PI),
+      avgFps: +(frames / Math.max(0.001, (performance.now() - trialFrameStart) / 1000)).toFixed(1),
+      slowFrames: slow,
+      refreshes,
+      avgPassMs: +(refreshes * PASS_MS / Math.max(1, frames)).toFixed(2),
+      warps: warpsDone,
+      warpCostMs: r4(warpCostMs),
+      warpsPerFrame,
+      benchMethod: bench.method,
+      refreshHz: bench.refreshHz ?? '',
+      frameDivisor: bench.frameDivisor ?? '',
+      benchPassMs: r4(bench.passMs),
+      benchWarpFrameMs: r4(bench.warpFrameMs),
+      benchWarpNoiseMs: r4(bench.warpNoiseMs),
+      benchWarpSpriteUs: r4(bench.warpSpriteUs),
+      benchWarpEventUs: r4(bench.warpEventUs),
+      inputType: [...inputs].join('+'),
+      screen: `${screen.width}x${screen.height}`,
+      dpr: window.devicePixelRatio || 1,
+      userAgent: navigator.userAgent
+    };
+    results.push(row);
+    try { localStorage.setItem('latencySurvey:' + sessionId, JSON.stringify(results)); } catch (_) {}
+    send(row);
+    startTrial();
+  }));
+
+  /* ---------------- Storage: Google Apps Script ---------------- */
+  const pending = new Map(); // rowId -> Promise
+  const failed = new Set();
+  function send(row) {
+    if (!CONFIG.SCRIPT_URL) { failed.add(row.rowId); return Promise.resolve(false); }
+    const p = fetch(CONFIG.SCRIPT_URL, {
+      method: 'POST', mode: 'no-cors', keepalive: true,
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ rows: [row] })
+    }).then(() => { failed.delete(row.rowId); return true; })
+      .catch(() => { failed.add(row.rowId); return false; });
+    pending.set(row.rowId, p);
+    return p;
+  }
+
+  async function finish() {
+    running = false;
+    $('progressBar').style.width = '100%';
+    $('progressLabel').textContent = `Case ${TOTAL} / ${TOTAL}`;
+    $('endScreen').classList.add('active');
+    await reportStatus();
+  }
+  async function reportStatus() {
+    const st = $('endStatus');
+    st.className = 'status'; st.textContent = 'Submitting your responses…';
+    await Promise.all(pending.values());
+    const bad = results.filter(r => failed.has(r.rowId));
+    if (!CONFIG.SCRIPT_URL) {
+      st.className = 'status err';
+      st.textContent = 'Storage is not configured, so nothing was sent. Please download your results below.';
+    } else if (bad.length) {
+      st.className = 'status err';
+      st.textContent = `${bad.length} response(s) could not be sent. Please retry or download your results.`;
+    } else {
+      st.className = 'status ok';
+      st.textContent = 'Your responses were submitted successfully.';
+    }
+    $('retryBtn').style.display = CONFIG.SCRIPT_URL && bad.length ? '' : 'none';
+    $('csvBtn').style.display = bad.length || !CONFIG.SCRIPT_URL ? '' : 'none';
+  }
+  $('retryBtn').addEventListener('click', async () => {
+    results.filter(r => failed.has(r.rowId)).forEach(send);
+    await reportStatus();
+  });
+  $('csvBtn').addEventListener('click', () => {
+    const cols = Object.keys(results[0] || {});
+    const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [cols.join(','), ...results.map(r => cols.map(c => esc(r[c])).join(','))].join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `latency-survey-${sessionId.slice(0, 8)}.csv`;
+    a.click(); URL.revokeObjectURL(a.href);
+  });
+
+  /* ---------------- Intro ---------------- */
+  function checkIntro() { $('startBtn').disabled = !($('exp').value && $('consent').checked); }
+  $('exp').addEventListener('change', checkIntro);
+  $('consent').addEventListener('change', checkIntro);
+  /* ---------------- Calibration ----------------
+     Measures on this device what a sprite pass and the warp really cost, to compare with the simulated 3 ms.
+     Uses GPU timer queries when the browser offers them, otherwise wall-clock time with a forced GPU sync (coarser). */
+  const bench = { method: 'none', passMs: null, warpFrameMs: null, warpNoiseMs: null, warpSpriteUs: null, warpEventUs: null };
+  const r4 = v => (v == null ? '' : +v.toFixed(4));
+  const median = a => { const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
+
+  async function calibrate() {
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    bench.method = ext ? 'gpu-timer' : 'wall-clock';
+    const nextFrame = () => new Promise(r => requestAnimationFrame(r));
+    const px = new Uint8Array(4);
+
+    // 0) display refresh rate -> an even frame divisor (60 fps on 60/120/180/240 Hz, 48 on 144 Hz, 55 on 165 Hz, ...)
+    const stamps = [];
+    for (let i = 0; i < 45; i++) stamps.push(await nextFrame());
+    const gaps = stamps.slice(1).map((t, i) => t - stamps[i]);
+    const hz = 1000 / median(gaps);
+    let div = Math.max(1, Math.ceil(hz / CONFIG.TARGET_FPS - 0.08));
+    if (div > 1 && hz / div < 45) div -= 1;     // e.g. 75 Hz: 37 fps would be worse than running at 75
+    frameDivisor = div; tick = 0;
+    bench.refreshHz = +hz.toFixed(1); bench.frameDivisor = div;
+    const sync = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+
+    // time fn() in ms of GPU time (timer query) or of wall-clock time with a sync
+    async function timeIt(fn) {
+      if (ext) {
+        const q = gl.createQuery();
+        gl.beginQuery(ext.TIME_ELAPSED_EXT, q); fn(); gl.endQuery(ext.TIME_ELAPSED_EXT);
+        for (let i = 0; i < 90; i++) {
+          await nextFrame();
+          if (gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) {
+            const bad = gl.getParameter(ext.GPU_DISJOINT_EXT);
+            const ns = gl.getQueryParameter(q, gl.QUERY_RESULT);
+            gl.deleteQuery(q);
+            return bad ? null : ns / 1e6;
+          }
+        }
+        gl.deleteQuery(q);
+        return null;
+      }
+      const t = performance.now(); fn(); sync();
+      const ms = performance.now() - t;
+      await nextFrame();
+      return ms;
+    }
+
+    // 1) one sprite pass, averaged over every sprite of the scene at its LOD resolution
+    const eye = new THREE.Vector3(0, CAM_H, 9), REPS = 2;
+    const passRun = () => { for (let r = 0; r < REPS; r++) for (const sp of sprites) renderSprite(sp, eye, 0); };
+    passRun(); sync();
+    const pass = [];
+    for (let i = 0; i < 7; i++) {
+      const ms = await timeIt(passRun);
+      if (ms != null) pass.push(ms / (REPS * sprites.length));
+    }
+    bench.passMs = pass.length ? median(pass) : null;
+
+    // 2) the warp: isolate its vertex math (1x1 px viewport, every billboard drawn, plain shader vs warping shader)
+    const meshes = sprites.map(s => s.mesh);
+    const savedVis = scene.children.map(o => o.visible), savedCull = meshes.map(m => m.frustumCulled);
+    scene.children.forEach(o => { if (!o.isLight && !meshes.includes(o)) o.visible = false; });
+    meshes.forEach(m => { m.frustumCulled = false; });
+    camera.position.set(0, CAM_H, 9); camera.lookAt(0, LOOK_Y, 0);
+    meshes.forEach(m => m.lookAt(camera.position));
+    sprites.forEach(sp => { sp.uDelta.value = 0.35; });
+    const warpMats = meshes.map(m => m.material);
+    const plainMats = sprites.map(sp => new THREE.MeshBasicMaterial({ map: sp.rt.texture, alphaTest: 0.5 }));
+    renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1); renderer.setViewport(0, 0, 1, 1);
+    const K = 60, drawAll = () => { for (let k = 0; k < K; k++) renderer.render(scene, camera); };
+    const use = mats => meshes.forEach((m, i) => { m.material = mats[i]; });
+    use(plainMats); drawAll(); sync();
+    use(warpMats); drawAll(); sync();                      // compile + warm up both variants
+    const diffs = [];
+    for (let i = 0; i < 7; i++) {
+      use(warpMats);  const a = await timeIt(drawAll);
+      use(plainMats); const b = await timeIt(drawAll);
+      if (a != null && b != null) diffs.push((a - b) / K);
+    }
+    use(warpMats);
+    plainMats.forEach(m => m.dispose());
+    scene.children.forEach((o, i) => { o.visible = savedVis[i]; });
+    meshes.forEach((m, i) => { m.frustumCulled = savedCull[i]; });
+    sprites.forEach(sp => { sp.uDelta.value = 0; });
+    renderer.setScissorTest(false); renderer.setViewport(0, 0, cw, ch);
+    bench.warpFrameMs = diffs.length ? median(diffs) : null;   // may be slightly negative: that means "below the noise floor"
+    bench.warpNoiseMs = diffs.length ? (Math.max(...diffs) - Math.min(...diffs)) / 2 : null;
+    bench.warpSpriteUs = bench.warpFrameMs == null ? null : bench.warpFrameMs * 1000 / sprites.length;
+
+    // 3) CPU cost of one warp event (the JS that picks the sprite and stores its new rotation angle)
+    const N = 2000, w0 = warpsDone, t0 = performance.now();
+    for (let i = 0; i < N; i++) {
+      for (const sp of sprites) { sp.dist = 9; sp.lastUpdate = -1e9; }
+      runWarps(0, camera.position, sprites.slice(), 100);
+    }
+    bench.warpEventUs = (performance.now() - t0) * 1000 / Math.max(1, warpsDone - w0);
+    sprites.forEach(sp => { sp.uDelta.value = 0; sp.since = null; });
+    warpsDone = 0;
+
+    // 4) as many warps per frame as fit in the warp budget, now that the cost of one warp is known.
+    //    Cost of one warp = the larger of the measured median and the noise floor (so noise can never make warps look free).
+    const perWarp = bench.warpFrameMs == null ? null : Math.max(bench.warpFrameMs, bench.warpNoiseMs || 0) / sprites.length;
+    warpCostMs = perWarp == null ? WARP_DEFAULT_MS : Math.max(perWarp, 0.002);
+    warpsPerFrame = Math.floor(WARP_BUDGET_MS / warpCostMs);
+    bench.warpCostMs = warpCostMs; bench.warpsPerFrame = warpsPerFrame;
+    console.log('[calibration]', JSON.stringify(bench));
+  }
+
+  $('startBtn').addEventListener('click', async () => {
+    experience = $('exp').value;
+    $('startBtn').disabled = true; $('startBtn').textContent = 'Preparing…';
+    resize();
+    try { await calibrate(); } catch (e) { console.warn('calibration failed', e); }
+    $('introScreen').classList.remove('active');
+    resize();
+    running = true; nextT = 0;
+    startTrial();
+  });
+
+  /* ---------------- Render loop (capped at 60 FPS) ---------------- */
+  const INTERVAL = 1000 / CONFIG.TARGET_FPS;
+  let nextT = 0, lastT = 0, fpsAcc = 0, fpsN = 0, frameDivisor = 0, tick = 0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!running) return;
+    // Even pacing: render every `frameDivisor`-th display refresh (set by calibrate() from the measured refresh rate).
+    // Skipping by time instead would show frames for 2 and 3 refreshes alternately on e.g. a 144 Hz display, which is visible judder.
+    if (frameDivisor) { if (++tick % frameDivisor !== 0) return; }
+    else {
+      if (now < nextT - 2) return;
+      nextT = (nextT === 0 || now - nextT > INTERVAL * 2) ? now + INTERVAL : nextT + INTERVAL;
+    }
+
+    const dt = lastT ? Math.min((now - lastT) / 1000, 0.1) : INTERVAL / 1000;
+    lastT = now;
+
+    // keyboard movement
+    let dir = 0;
+    if (keys.has('arrowleft') || keys.has('a')) dir -= 1;
+    if (keys.has('arrowright') || keys.has('d')) dir += 1;
+    if (dir) desired += dir * KEY_SPEED * dt;
+    desired = target + Math.max(-MAX_GAP, Math.min(MAX_GAP, desired - target));
+    const stepMax = MAX_TURN * dt;
+    const step = Math.max(-stepMax, Math.min(stepMax, desired - target));
+    target += step; movedRad += Math.abs(step);
+
+    // main object stays still; only the reference box spins (never delayed)
+    hudObj.rotation.z += dt * 3.0;
+
+    // player + environment always respond instantly to input
+    camera.position.set(Math.sin(target) * cur.distance, CAM_H, Math.cos(target) * cur.distance);
+    camera.lookAt(0, LOOK_Y, 0);
+    // every object is a sprite facing the eye; its picture is refreshed late (the latency under test)
+    for (const sp of sprites) sp.mesh.lookAt(camera.position);
+    const queue = runScheduler(now, dt, camera.position, cur.latency);
+    runWarps(now, camera.position, queue, cur.latency);
+
+    // main pass
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, cw, ch);
+    renderer.render(scene, camera);
+    // reference pass
+    renderer.setScissorTest(true);
+    renderer.setViewport(14, 14, hudSize, hudSize);
+    renderer.setScissor(14, 14, hudSize, hudSize);
+    renderer.render(hudScene, hudCam);
+    renderer.setScissorTest(false);
+
+    // stats
+    frames++;
+    if (lastRenderT && now - lastRenderT > INTERVAL * 1.5) slow++;
+    lastRenderT = now;
+    fpsAcc += dt; fpsN++;
+    if (fpsAcc >= 0.5) { $('fps').textContent = Math.round(fpsN / fpsAcc) + ' FPS'; fpsAcc = 0; fpsN = 0; }
+
+    updateGate();
+  }
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

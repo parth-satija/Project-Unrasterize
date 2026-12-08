@@ -106,7 +106,7 @@ impl Settings {
             dynamic_res: false,
             dynamic_min: 32,
             scene_scale: 0.6,
-            scene_file: s(p.crate_dir.join("scene.json")),
+            scene_file: s(p.crate_dir.join("scene.uscn")),
             vsync: false,
             dlss_sdk_dir: String::new(),
             dlss_sr: false,
@@ -124,7 +124,13 @@ impl Settings {
                 }
             }
         }
-        serde_json::from_value(base).unwrap_or_else(|_| Self::defaults(p))
+        let mut st = serde_json::from_value(base).unwrap_or_else(|_| Self::defaults(p));
+        // scenes are `.uscn` now: an old setting that names a `scene.json` points at its `.uscn` sibling (Load still finds the old
+        // `.json` while the `.uscn` does not exist yet, and imports it; the first Save writes the `.uscn`)
+        if Path::new(&st.scene_file).extension().map_or(false, |e| e.eq_ignore_ascii_case("json")) {
+            st.scene_file = Path::new(&st.scene_file).with_extension("uscn").to_string_lossy().into_owned();
+        }
+        st
     }
 
     pub fn save(&self, p: &Paths) {

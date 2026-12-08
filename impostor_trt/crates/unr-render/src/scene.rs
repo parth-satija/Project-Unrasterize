@@ -1,207 +1,64 @@
-//! Scene mode, CPU side: a first-person player walking through a world of placed assets and light blocks.
+//! Scene mode, render side: turns a world of placed assets and light blocks into the GPU work of one frame.
 //!
 //! Nothing is rasterised. Every placed asset is drawn by the same neural impostor the orbit viewer uses (CUDA warp of the
 //! K nearest source views + TensorRT network), once per visible object per frame:
 //!
 //!   * an object's local frame is the asset's own frame (origin = the point all dataset cameras look at, units of R);
 //!     a placed object is (position, yaw, scale) in a Z-up world measured in metres (1 R = `scale` metres);
-//!   * the "sprite camera" sits exactly at the player's eye (so the result re-projects onto the screen with a pure rotation,
-//!     no parallax error) and looks at the object's origin. Its pose, expressed in the object's local frame, is the target
-//!     camera of the unchanged warp / network. Far objects use a virtual camera at <= DIST_MAX R (the range the models
+//!   * the "sprite camera" sits exactly at the eye of the ACTIVE CAMERA entity (so the result re-projects onto the screen with a
+//!     pure rotation, no parallax error) and looks at the object's origin. Its pose, expressed in the object's local frame, is the
+//!     target camera of the unchanged warp / network. Far objects use a virtual camera at <= DIST_MAX R (the range the models
 //!     are happy with) and the sprite is zoomed back to its true size;
 //!   * the network's rgb / normal / alpha / depth are composited into the first-person image with a z-buffer and lit by the
 //!     light blocks using the network's own normals (kernels.cu `k_sprite`).
 //!
-//! This file holds the world (objects, lights, player), collision, picking, and the per-frame planning that turns the world
-//! into a `SceneFrame` for `pipeline::scene_gpu`.
+//! What this file owns (`RenderState`): the resident assets, the sprite cache (which object's network output sits in which GPU
+//! slot), the pass-budget governor, and `build_frame`, which reads the world and plans the frame. It does NOT own the world, the
+//! player, the editor or any input: the camera is whatever `ActiveCamera` points at (a fixed default view when there is none), and
+//! per-object look (highlight tint, translucency, cache key, pass priority) comes from each entity's `RenderPolicy`.
+use anyhow::Result;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use unr_assets::asset::{Bounds, HostAsset};
-use unr_math::geom::{camera_axes, dot, norm, scale as vscale, sub, Selection, V3};
+use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
 use unr_gpu::pipeline::scene_gpu::{
-    ObjDraw, SceneFrame, LIGHT_STRIDE, MAX_LIGHTS, MAX_OBJ, OBJ_STRIDE, SP_AMBIENT, SP_CAM_POS, SP_CAM_ROT, SP_FOG, SP_H, SP_LIGHTS,
+    ObjDraw, SceneFrame, SrMode, LIGHT_STRIDE, MAX_LIGHTS, MAX_OBJ, OBJ_STRIDE, SP_AMBIENT, SP_CAM_POS, SP_CAM_ROT, SP_FOG, SP_H, SP_LIGHTS,
     SP_NLIGHT, SP_OBJ, SP_TH_H, SP_TH_V, SP_W,
 };
 use unr_gpu::pipeline::FrameParams;
-use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
-use unr_world::components::{Camera, Collider, Controller, Environment, Light, NeuralSprite, PlayerRig, Transform};
-use unr_world::legacy;
-use unr_world::{Entity, World};
-use anyhow::{Context, Result};
-use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
+use unr_math::geom::{camera_axes, dot, norm, scale as vscale, sub, Selection, V3};
+use unr_world::components::{Camera, Environment, Light, Lod, NeuralSprite, RenderLayers, RenderPolicy, SrMode as PolicySr, Transform};
+use unr_world::pose::{active_camera, world_pose, Pose};
+use unr_world::spatial::{Extent, Extents};
+use unr_world::World;
 
-pub use unr_world::legacy::{EYE_HEIGHT, LIGHT_SIZE, PLAYER_HEIGHT, PLAYER_RADIUS};
-pub const WALK_SPEED: f64 = 3.2;
-pub const SPRINT_SPEED: f64 = 6.5;
-pub const GRAVITY: f64 = 20.0;
-pub const JUMP_SPEED: f64 = 6.5;
-/// how far you can place things
-pub const REACH: f64 = 12.0;
-/// how far you can aim at (remove) things
-pub const PICK_REACH: f64 = 16.0;
+pub use unr_world::legacy::{LightBlock, Placed, Scene, EYE_HEIGHT, LIGHT_SIZE, PLAYER_HEIGHT, PLAYER_RADIUS};
+
+/// objects farther than this (metres) are not drawn
 pub const MAX_DRAW_DIST: f64 = 120.0;
-pub const SNAP_STEP: f64 = 0.5;
-pub const MAX_LIGHT_BLOCKS: usize = 64;
 
-pub use unr_world::legacy::{LightBlock, Placed, Scene};
+/// The view used when the world has no camera: standing at the old player start looking along +Y.
+pub const DEFAULT_VIEW: Pose = Pose { pos: [0.0, -7.0, EYE_HEIGHT], yaw: std::f64::consts::FRAC_PI_2, pitch: 0.0 };
 
-/// The player as the renderer and the HUD see it: feet position, heading, pitch, and the eye (the camera entity's world position).
-#[derive(Clone, Copy, Debug)]
-pub struct PlayerPose {
-    /// feet
-    pub pos: V3,
-    /// radians, 0 = looking along +X, counter-clockwise
-    pub yaw: f64,
-    pub pitch: f64,
-    pub eye: V3,
-}
+/// The assets that can be drawn right now, as the spatial services and the scatter generators see them: their extents come from the
+/// baked bounds, and "loaded" means "resident".
+pub struct ResidentExtents<'a>(pub &'a HashMap<String, HostAsset>);
 
-impl PlayerPose {
-    pub fn forward(&self) -> V3 {
-        let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
-        [cp * self.yaw.cos(), cp * self.yaw.sin(), sp]
+impl Extents for ResidentExtents<'_> {
+    fn extent(&self, asset: &str) -> Extent {
+        self.0.get(asset).map_or_else(Extent::default, |h| Extent { zmin: h.bounds.zmin, zmax: h.bounds.zmax, rad_xy: h.bounds.rad_xy, rad: h.bounds.rad })
+    }
+
+    fn loaded(&self, asset: &str) -> bool {
+        self.0.contains_key(asset)
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub enum Item {
-    Light,
-    Asset(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Hit {
-    Object(Entity),
-    Light(Entity),
-}
-
-/// What the crosshair points at.
-#[derive(Clone, Debug, Default)]
-pub struct Aim {
-    /// floor point where the selected item would be placed
-    pub target: Option<V3>,
-    pub valid: bool,
-    pub hit: Option<Hit>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MoveInput {
-    pub fwd: f64,
-    pub strafe: f64,
-    pub sprint: bool,
-    pub jump: bool,
-}
-
-pub struct SceneState {
-    /// the world: objects, light blocks, the player and its camera are entities; ambient / fog are a resource.
-    /// Every write goes through `World`, so `ecs.version()` says whether anything the renderer reads has changed.
-    pub ecs: World,
-    /// every asset that can currently be drawn: metadata + view selector (the pixels live in VRAM)
-    pub hosts: HashMap<String, HostAsset>,
-    pub item: Item,
-    /// most recently selected assets (hotbar slots 2..)
-    pub recent: Vec<String>,
-    /// placement ghost
-    pub yaw: f64,
-    pub scale: f64,
-    pub light_height: f64,
-    pub light_color: [f32; 3],
-    pub light_intensity: f32,
-    pub light_range: f32,
-    pub snap: bool,
-    pub aim: Aim,
-    pub msg: Option<(String, Instant)>,
-    /// which object's network output sits in which GPU sprite slot
-    pub sprites: SpriteCache,
-    /// a cached sprite is reused while its virtual camera moved less than this many degrees (0 = only when exactly unchanged)
-    pub sprite_tol_deg: f64,
-    /// most network passes per frame for sprites that went stale or are new (0 = no limit); see `build_frame`
-    pub sprite_budget: usize,
-    /// max time one scene frame may take (ms, 0 = off). A CEILING, not a target: when a frame runs over, the number of network
-    /// passes of the following frames is cut; short frames are never padded. Applies together with `sprite_budget` (the stricter
-    /// of the two wins); see `adapt_pass_budget`
-    pub frame_ms_target: f64,
-    /// adaptive limit for the summed weight of the network passes of a frame (see `pass_weight`); steered by `adapt_pass_budget`
-    pub pass_budget_w: f64,
-    /// smoothed measured cost of a scene frame in ms (CPU work + waiting for the GPU), for the HUD
-    pub work_ms: f64,
-    /// settings of the random population (Populate in the scene panel)
-    pub populate: PopulateCfg,
-}
-
-/// Small deterministic PRNG (splitmix64): `populate` has to be repeatable from a seed and needs nothing more than this.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    /// uniform in [0, 1)
-    pub fn f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    /// uniform in 0..n
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n.max(1) as u64) as usize
-    }
-    pub fn shuffle<T>(&mut self, v: &mut [T]) {
-        for i in (1..v.len()).rev() {
-            let j = self.below(i + 1);
-            v.swap(i, j);
-        }
+impl unr_scene::AssetCatalog for ResidentExtents<'_> {
+    fn bounds(&self, asset: &str) -> Option<Bounds> {
+        self.0.get(asset).map(|h| h.bounds)
     }
 }
-
-/// One distance band of the random population: `count` objects, horizontal distance from the player in [min_m, max_m].
-#[derive(Clone, Debug)]
-pub struct Band {
-    pub label: String,
-    pub count: usize,
-    pub min_m: f64,
-    pub max_m: f64,
-}
-
-/// Settings of "populate the scene with random assets".
-#[derive(Clone, Debug)]
-pub struct PopulateCfg {
-    pub bands: Vec<Band>,
-    /// how many different assets to draw from (each costs VRAM: at most `MAX_RESIDENT` fit)
-    pub variety: usize,
-    /// random size factor in [1 - v, 1 + v] around the current scale slider
-    pub size_var: f64,
-    /// 360 = all around the player; less = a wedge centred on where the player looks now
-    pub arc_deg: f64,
-    /// remove the existing objects first (the player's light blocks always stay)
-    pub clear_first: bool,
-    /// 0 = a new arrangement every time, anything else repeats the same one
-    pub seed: u64,
-}
-
-impl Default for PopulateCfg {
-    fn default() -> Self {
-        let band = |l: &str, count, min_m, max_m| Band { label: l.to_string(), count, min_m, max_m };
-        Self {
-            bands: vec![band("near", 5, 4.0, 10.0), band("medium", 10, 10.0, 25.0), band("distant", 50, 25.0, 60.0), band("very far", 100, 60.0, 115.0)],
-            variety: 6,
-            size_var: 0.25,
-            arc_deg: 360.0,
-            clear_first: true,
-            seed: 0,
-        }
-    }
-}
-
-/// Sprite cache key of the placement ghost: it moves every frame, so it gets ONE entry (and one slot) of its own instead of a
-/// new one per position.
-pub const GHOST_KEY: u64 = 0x6768_6F73_7400_0001;
 
 /// Relative cost of one network pass at sprite resolution `res`: a fixed part (kernel launches, TensorRT enqueue) plus a part
 /// that grows with the pixel count. Only the ratios matter: `adapt_pass_budget` scales the budget to whatever the GPU manages.
@@ -305,6 +162,12 @@ impl SpriteCache {
     }
 }
 
+impl Default for SpriteCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct BuildParams {
     pub w: u32,
     pub h: u32,
@@ -326,6 +189,8 @@ pub struct CamView {
     pub rot: [f64; 9],
     pub th_h: f64,
     pub th_v: f64,
+    /// the render layers this camera draws (`Camera::layers`)
+    pub layers: RenderLayers,
 }
 
 pub struct ObjView {
@@ -357,8 +222,49 @@ pub fn pick_res(list: &[usize], span_px: f64, scale: f64, fallback: usize) -> us
     list.iter().copied().find(|r| *r as f64 >= need).unwrap_or(top)
 }
 
+/// Applies an object's own LOD policy to the resolution the ladder picked for it. `list` is the ascending ladder; the result is
+/// always one of its entries (or `picked` when there is no ladder). A pin wins over everything, then max over min.
+pub fn apply_lod(list: &[usize], picked: usize, lod: &Lod) -> usize {
+    let (Some(&first), Some(&last)) = (list.first(), list.last()) else { return picked };
+    let at_least = |want: usize| list.iter().copied().find(|r| *r >= want).unwrap_or(last);
+    let at_most = |cap: usize| list.iter().copied().rev().find(|r| *r <= cap).unwrap_or(first);
+    if let Some(pin) = lod.pin_res {
+        return at_least(pin);
+    }
+    let mut r = picked;
+    if let Some(lo) = lod.min_res {
+        r = r.max(at_least(lo));
+    }
+    if let Some(hi) = lod.max_res {
+        r = r.min(at_most(hi));
+    }
+    r
+}
+
+/// The render side's copy of an object's SR policy.
+fn sr_of(m: PolicySr) -> SrMode {
+    match m {
+        PolicySr::Auto => SrMode::Auto,
+        PolicySr::Off => SrMode::Off,
+        PolicySr::Force => SrMode::Force,
+    }
+}
+
 fn rz_inv(c: f64, s: f64, v: V3) -> V3 {
     [c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]]
+}
+
+/// The camera of a world: the active camera entity's world pose, field of view and render layers, or `DEFAULT_VIEW` (75 degrees, every
+/// layer) when the world has no camera. `aspect` = width / height.
+pub fn camera_view(world: &World, aspect: f64) -> CamView {
+    let (pose, fov_deg, layers) = active_camera(world)
+        .and_then(|c| {
+            let cam = world.get::<Camera>(c)?;
+            Some((world_pose(world, c)?, cam.fov_deg, cam.layers))
+        })
+        .unwrap_or((DEFAULT_VIEW, Camera::default().fov_deg, RenderLayers::ALL));
+    let th_v = (fov_deg.to_radians() * 0.5).tan();
+    CamView { pos: pose.pos, rot: camera_axes(pose.forward()), th_h: th_v * aspect, th_v, layers }
 }
 
 /// Plans one object: sprite camera, sprite extent and the screen rectangle it can cover. `None` = not visible.
@@ -455,97 +361,41 @@ pub fn object_view(cam: &CamView, w: u32, h: u32, pos: V3, yaw: f64, scale: f64,
     Some(ObjView { tpos, trot, rs, dir, ht, zoom_inv: dist_r / dprime, dshift: dist_r - dprime, rect, span_px, depth })
 }
 
-fn ray_cylinder(o: V3, d: V3, c: [f64; 2], r: f64, z0: f64, z1: f64) -> Option<f64> {
-    let mut best: Option<f64> = None;
-    let mut take = |t: f64| {
-        if t > 0.0 && best.map_or(true, |b| t < b) {
-            best = Some(t);
-        }
-    };
-    let (ox, oy) = (o[0] - c[0], o[1] - c[1]);
-    let a = d[0] * d[0] + d[1] * d[1];
-    if a > 1e-12 {
-        let b = 2.0 * (ox * d[0] + oy * d[1]);
-        let cc = ox * ox + oy * oy - r * r;
-        let disc = b * b - 4.0 * a * cc;
-        if disc >= 0.0 {
-            let sq = disc.sqrt();
-            for t in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
-                let z = o[2] + t * d[2];
-                if t > 0.0 && z >= z0 && z <= z1 {
-                    take(t);
-                    break;
-                }
-            }
-        }
-    }
-    if d[2].abs() > 1e-12 {
-        for zc in [z0, z1] {
-            let t = (zc - o[2]) / d[2];
-            if t > 0.0 {
-                let (x, y) = (o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1]);
-                if x * x + y * y <= r * r {
-                    take(t);
-                }
-            }
-        }
-    }
-    best
+/// The render side of scene mode: resident assets, the sprite cache and the pass-budget governor. The world it draws is passed to
+/// `build_frame` / `fingerprint`; this struct never owns or edits it.
+pub struct RenderState {
+    /// every asset that can currently be drawn: metadata + view selector (the pixels live in VRAM)
+    pub hosts: HashMap<String, HostAsset>,
+    /// which object's network output sits in which GPU sprite slot
+    pub sprites: SpriteCache,
+    /// a cached sprite is reused while its virtual camera moved less than this many degrees (0 = only when exactly unchanged)
+    pub sprite_tol_deg: f64,
+    /// most network passes per frame for sprites that went stale or are new (0 = no limit); see `build_frame`
+    pub sprite_budget: usize,
+    /// max time one scene frame may take (ms, 0 = off). A CEILING, not a target: when a frame runs over, the number of network
+    /// passes of the following frames is cut; short frames are never padded. Applies together with `sprite_budget` (the stricter
+    /// of the two wins); see `adapt_pass_budget`
+    pub frame_ms_target: f64,
+    /// adaptive limit for the summed weight of the network passes of a frame (see `pass_weight`); steered by `adapt_pass_budget`
+    pub pass_budget_w: f64,
+    /// smoothed measured cost of a scene frame in ms (CPU work + waiting for the GPU), for the HUD
+    pub work_ms: f64,
 }
 
-fn ray_box(o: V3, d: V3, c: V3, h: f64) -> Option<f64> {
-    let (mut tmin, mut tmax) = (f64::NEG_INFINITY, f64::INFINITY);
-    for a in 0..3 {
-        if d[a].abs() < 1e-12 {
-            if (o[a] - c[a]).abs() > h {
-                return None;
-            }
-            continue;
-        }
-        let inv = 1.0 / d[a];
-        let (t1, t2) = ((c[a] - h - o[a]) * inv, (c[a] + h - o[a]) * inv);
-        tmin = tmin.max(t1.min(t2));
-        tmax = tmax.min(t1.max(t2));
-    }
-    if tmin <= tmax && tmax > 0.0 {
-        Some(tmin.max(0.0))
-    } else {
-        None
+impl Default for RenderState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-fn dist2(a: V3, b: V3) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
-}
-
-impl SceneState {
+impl RenderState {
     pub fn new() -> Self {
-        Self {
-            ecs: legacy::import(&Scene::default()),
-            hosts: HashMap::new(),
-            item: Item::Asset(String::new()),
-            recent: Vec::new(),
-            yaw: 0.0,
-            scale: 1.0,
-            light_height: 1.6,
-            light_color: [1.0, 0.82, 0.55],
-            light_intensity: 1.2,
-            light_range: 12.0,
-            snap: false,
-            aim: Aim::default(),
-            msg: None,
-            sprites: SpriteCache::new(),
-            sprite_tol_deg: 0.5,
-            sprite_budget: 8,
-            frame_ms_target: 25.0,
-            pass_budget_w: 16.0,
-            work_ms: 0.0,
-            populate: PopulateCfg::default(),
-        }
+        Self { hosts: HashMap::new(), sprites: SpriteCache::new(), sprite_tol_deg: 0.5, sprite_budget: 8, frame_ms_target: 25.0, pass_budget_w: 16.0, work_ms: 0.0 }
     }
 
-    pub fn say(&mut self, m: impl Into<String>) {
-        self.msg = Some((m.into(), Instant::now()));
+    /// The resident assets as spatial queries and scatter generators see them.
+    pub fn extents(&self) -> ResidentExtents<'_> {
+        ResidentExtents(&self.hosts)
     }
 
     pub fn bounds(&self, name: &str) -> Bounds {
@@ -557,386 +407,11 @@ impl SceneState {
         (self.bounds(name).rad_xy * 0.95).max(0.9) * scale
     }
 
-    pub fn select(&mut self, item: Item) {
-        if let Item::Asset(n) = &item {
-            self.recent.retain(|x| x != n);
-            self.recent.insert(0, n.clone());
-            self.recent.truncate(8);
-        }
-        self.item = item;
-    }
-
-    /// slot 1 = light block, slots 2.. = the most recently used assets
-    pub fn hotbar(&self) -> Vec<Item> {
-        let mut v = vec![Item::Light];
-        v.extend(self.recent.iter().cloned().map(Item::Asset));
-        v
-    }
-
-    pub fn names_used(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.ecs.query::<NeuralSprite>().map(|(_, s)| s.asset.clone()).collect();
-        v.sort();
-        v.dedup();
-        v
-    }
-
-    // ---- the world, as the app sees it -------------------------------------------------------------------------------------------
-
-    fn rig(&self) -> PlayerRig {
-        *self.ecs.resource::<PlayerRig>().expect("the world always has a player rig")
-    }
-
-    /// Player pose from the entities: feet and heading from the body, pitch from the camera, and the eye = the camera entity's
-    /// local position carried through the body's yaw (the camera is a child of the player).
-    pub fn player(&self) -> PlayerPose {
-        let rig = self.rig();
-        let body = self.ecs.get::<Transform>(rig.player).copied().unwrap_or_default();
-        let cam = self.ecs.get::<Transform>(rig.camera).copied().unwrap_or_default();
-        let (cy, sy) = (body.yaw.cos(), body.yaw.sin());
-        let o = cam.position;
-        let eye = [body.position[0] + o[0] * cy - o[1] * sy, body.position[1] + o[0] * sy + o[1] * cy, body.position[2] + o[2]];
-        PlayerPose { pos: body.position, yaw: body.yaw + cam.yaw, pitch: cam.pitch, eye }
-    }
-
-    /// Collision capsule (radius, height) of the player body.
-    fn player_capsule(&self) -> (f64, f64) {
-        match self.ecs.get::<Collider>(self.rig().player) {
-            Some(Collider::Capsule { radius, height }) => (*radius, *height),
-            _ => (PLAYER_RADIUS, PLAYER_HEIGHT),
-        }
-    }
-
-    /// Turns the player: yaw on the body, pitch on the camera. Only a real change is recorded as a write.
-    pub fn look(&mut self, dyaw: f64, dpitch: f64) {
-        let rig = self.rig();
-        self.ecs.modify::<Transform>(rig.player, |t| t.yaw = (t.yaw + dyaw).rem_euclid(std::f64::consts::TAU));
-        self.ecs.modify::<Transform>(rig.camera, |t| t.pitch = (t.pitch + dpitch).clamp(-1.5, 1.5));
-    }
-
-    /// Back to the start position, heading and pitch.
-    pub fn reset_player(&mut self) {
-        let rig = self.rig();
-        let d = legacy::Player::default();
-        self.ecs.modify::<Transform>(rig.player, |t| {
-            t.position = d.pos;
-            t.yaw = d.yaw;
-        });
-        self.ecs.modify::<Transform>(rig.camera, |t| t.pitch = d.pitch);
-        if let Some(c) = self.ecs.get_mut_quiet::<Controller>(rig.player) {
-            *c = Controller { vz: d.vz, on_ground: d.on_ground };
-        }
-    }
-
-    pub fn fov_deg(&self) -> f64 {
-        self.ecs.get::<Camera>(self.rig().camera).map_or(Camera::default().fov_deg, |c| c.fov_deg)
-    }
-
-    pub fn set_fov_deg(&mut self, v: f64) {
-        let cam = self.rig().camera;
-        self.ecs.modify::<Camera>(cam, |c| c.fov_deg = v);
-    }
-
-    pub fn environment(&self) -> Environment {
-        self.ecs.resource::<Environment>().copied().unwrap_or_default()
-    }
-
-    pub fn set_ambient(&mut self, v: f32) {
-        self.ecs.modify_resource::<Environment>(|e| e.ambient = v);
-    }
-
-    pub fn set_fog(&mut self, v: f32) {
-        self.ecs.modify_resource::<Environment>(|e| e.fog = v);
-    }
-
-    pub fn object_count(&self) -> usize {
-        self.ecs.query::<NeuralSprite>().count()
-    }
-
-    pub fn light_count(&self) -> usize {
-        self.ecs.query::<Light>().count()
-    }
-
-    /// Placed objects in spawn order.
-    pub fn objects(&self) -> impl Iterator<Item = (Entity, Placed)> + '_ {
-        self.ecs.query::<NeuralSprite>().filter_map(move |(e, s)| {
-            let t = self.ecs.get::<Transform>(e)?;
-            Some((e, Placed { asset: s.asset.clone(), pos: t.position, yaw: t.yaw, scale: t.scale }))
-        })
-    }
-
-    /// Light blocks in spawn order: (entity, centre).
-    pub fn light_positions(&self) -> impl Iterator<Item = (Entity, V3)> + '_ {
-        self.light_parts().map(|(e, t, _)| (e, t.position))
-    }
-
-    fn light_parts(&self) -> impl Iterator<Item = (Entity, &Transform, &Light)> + '_ {
-        self.ecs.query::<Light>().filter_map(move |(e, l)| Some((e, self.ecs.get::<Transform>(e)?, l)))
-    }
-
-    /// The asset name of an object entity (for the HUD).
-    pub fn object_asset(&self, e: Entity) -> Option<String> {
-        self.ecs.get::<NeuralSprite>(e).map(|s| s.asset.clone())
-    }
-
-    pub fn clear_objects(&mut self) {
-        let all: Vec<Entity> = self.ecs.query::<NeuralSprite>().map(|(e, _)| e).collect();
-        for e in all {
-            self.ecs.despawn(e);
-        }
-    }
-
-    pub fn clear_lights(&mut self) {
-        let all: Vec<Entity> = self.ecs.query::<Light>().map(|(e, _)| e).collect();
-        for e in all {
-            self.ecs.despawn(e);
-        }
-    }
-
-    pub fn camera(&self, aspect: f64) -> CamView {
-        let p = self.player();
-        let th_v = (self.fov_deg().to_radians() * 0.5).tan();
-        CamView { pos: p.eye, rot: camera_axes(p.forward()), th_h: th_v * aspect, th_v }
-    }
-
-    fn push_out(&self, pos: &mut V3, radius: f64, height: f64) {
-        for (e, s) in self.ecs.query::<NeuralSprite>() {
-            if self.ecs.get::<Collider>(e) != Some(&Collider::FromAssetBounds) {
-                continue;
-            }
-            let Some(t) = self.ecs.get::<Transform>(e) else { continue };
-            let r = self.footprint(&s.asset, t.scale) + radius;
-            let (dx, dy) = (pos[0] - t.position[0], pos[1] - t.position[1]);
-            let d2 = dx * dx + dy * dy;
-            if d2 < r * r {
-                let d = d2.sqrt();
-                if d > 1e-6 {
-                    pos[0] = t.position[0] + dx / d * r;
-                    pos[1] = t.position[1] + dy / d * r;
-                } else {
-                    pos[0] = t.position[0] + r;
-                }
-            }
-        }
-        for (_, t, l) in self.light_parts() {
-            let half = l.size / 2.0;
-            if pos[2] < t.position[2] + half && pos[2] + height > t.position[2] - half {
-                let r = half * 1.2 + radius;
-                let (dx, dy) = (pos[0] - t.position[0], pos[1] - t.position[1]);
-                let d2 = dx * dx + dy * dy;
-                if d2 < r * r {
-                    let d = d2.sqrt();
-                    if d > 1e-6 {
-                        pos[0] = t.position[0] + dx / d * r;
-                        pos[1] = t.position[1] + dy / d * r;
-                    } else {
-                        pos[0] = t.position[0] + r;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Walks / jumps the player for `dt` seconds, colliding with placed objects and light blocks.
-    pub fn step(&mut self, mv: MoveInput, dt: f64) {
-        let rig = self.rig();
-        let (Some(body), Some(ctl)) = (self.ecs.get::<Transform>(rig.player).copied(), self.ecs.get::<Controller>(rig.player).copied()) else { return };
-        let (radius, height) = self.player_capsule();
-        let (mut pos, yaw) = (body.position, body.yaw);
-        let (mut vz, mut on_ground) = (ctl.vz, ctl.on_ground);
-        let (cy, sy) = (yaw.cos(), yaw.sin());
-        let mut wish = [cy * mv.fwd + sy * mv.strafe, sy * mv.fwd - cy * mv.strafe];
-        let len = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
-        if len > 1.0 {
-            wish[0] /= len;
-            wish[1] /= len;
-        }
-        let speed = if mv.sprint { SPRINT_SPEED } else { WALK_SPEED };
-        let (dx, dy) = (wish[0] * speed * dt, wish[1] * speed * dt);
-        let steps = ((dx.hypot(dy) / 0.15).ceil() as usize).clamp(1, 16);
-        for _ in 0..steps {
-            pos[0] += dx / steps as f64;
-            pos[1] += dy / steps as f64;
-            self.push_out(&mut pos, radius, height);
-        }
-        if mv.jump && on_ground {
-            vz = JUMP_SPEED;
-            on_ground = false;
-        }
-        vz -= GRAVITY * dt;
-        pos[2] += vz * dt;
-        if pos[2] <= 0.0 {
-            pos[2] = 0.0;
-            vz = 0.0;
-            on_ground = true;
-        }
-        // Collision push-out can wobble in the last float bit while you stand still against an object. Only a move of at least
-        // 1 um (far below anything visible) counts as a change of the pose, so that never makes the scene re-render.
-        let q = |x: f64| (x * 1e6).round() as i64;
-        if (0..3).any(|i| q(pos[i]) != q(body.position[i])) {
-            if let Some(t) = self.ecs.get_mut::<Transform>(rig.player) {
-                t.position = pos;
-            }
-        }
-        // vertical speed / grounded flag are not read by the renderer: quiet write
-        if let Some(c) = self.ecs.get_mut_quiet::<Controller>(rig.player) {
-            c.vz = vz;
-            c.on_ground = on_ground;
-        }
-    }
-
-    /// Recomputes what the crosshair points at and whether the selected item fits at the floor point it targets.
-    pub fn update_aim(&mut self) {
-        let pl = self.player();
-        let (eye, d) = (pl.eye, pl.forward());
-        let mut best: Option<(f64, Hit)> = None;
-        for (e, s) in self.ecs.query::<NeuralSprite>() {
-            let Some(o) = self.ecs.get::<Transform>(e) else { continue };
-            let b = self.bounds(&s.asset);
-            let r = (b.rad_xy * 0.9 * o.scale).max(0.15);
-            let z0 = o.position[2] + b.zmin * o.scale;
-            let z1 = o.position[2] + b.zmax * o.scale;
-            if let Some(t) = ray_cylinder(eye, d, [o.position[0], o.position[1]], r, z0, z1) {
-                if t <= PICK_REACH && best.map_or(true, |(bt, _)| t < bt) {
-                    best = Some((t, Hit::Object(e)));
-                }
-            }
-        }
-        for (e, o, l) in self.light_parts() {
-            if let Some(t) = ray_box(eye, d, o.position, l.size * 0.5) {
-                if t <= PICK_REACH && best.map_or(true, |(bt, _)| t < bt) {
-                    best = Some((t, Hit::Light(e)));
-                }
-            }
-        }
-        let mut target = None;
-        if d[2] < -1e-4 {
-            let t = -eye[2] / d[2];
-            if t > 0.3 && t <= REACH {
-                let (mut x, mut y) = (eye[0] + t * d[0], eye[1] + t * d[1]);
-                if self.snap {
-                    x = (x / SNAP_STEP).round() * SNAP_STEP;
-                    y = (y / SNAP_STEP).round() * SNAP_STEP;
-                }
-                target = Some([x, y, 0.0]);
-            }
-        }
-        let mut valid = false;
-        if let Some(t) = target {
-            let foot = match &self.item {
-                Item::Light => LIGHT_SIZE * 0.7,
-                Item::Asset(n) => self.footprint(n, self.scale),
-            };
-            valid = self.spot_free(t, foot);
-        }
-        self.aim = Aim { target, valid, hit: best.map(|b| b.1) };
-    }
-
-    /// Places the selected item at the crosshair's floor point.
-    pub fn place(&mut self) {
-        let Some(t) = self.aim.target else {
-            self.say("Aim at the floor (within 12 m) to place");
-            return;
-        };
-        if !self.aim.valid {
-            self.say("Can't place here: too close to another object or to you");
-            return;
-        }
-        match self.item.clone() {
-            Item::Light => {
-                if self.light_count() >= MAX_LIGHT_BLOCKS {
-                    self.say("Too many light blocks");
-                    return;
-                }
-                let block = LightBlock { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range };
-                legacy::light_entity(&mut self.ecs, &block);
-            }
-            Item::Asset(name) => {
-                if !self.hosts.contains_key(&name) {
-                    self.say("That asset is not loaded yet");
-                    return;
-                }
-                let b = self.bounds(&name);
-                let placed = Placed { asset: name, pos: [t[0], t[1], -b.zmin * self.scale], yaw: self.yaw, scale: self.scale };
-                legacy::object_entity(&mut self.ecs, &placed);
-            }
-        }
-    }
-
-    /// Is there room for something with footprint radius `foot` at floor point `t`? (other objects, light blocks, the player)
-    fn spot_free(&self, t: V3, foot: f64) -> bool {
-        let (player_radius, _) = self.player_capsule();
-        self.ecs.query::<NeuralSprite>().all(|(e, s)| self.ecs.get::<Transform>(e).map_or(true, |o| dist2(t, o.position) >= (foot + self.footprint(&s.asset, o.scale)) * 0.8))
-            && self.light_parts().all(|(_, o, l)| dist2(t, o.position) >= foot + l.size * 0.5)
-            && dist2(t, self.player().pos) >= foot * 0.9 + player_radius
-    }
-
-    /// Scatters random objects around the player, band by band: a uniformly random spot in the band's distance ring (uniform per
-    /// area, so a wide ring is not crowded near its inner edge), a random asset from `pool` (all must be resident), a random
-    /// yaw and a size around the current scale. Spots that collide with something are retried; returns how many were placed.
-    pub fn populate_objects(&mut self, cfg: &PopulateCfg, pool: &[String], rng: &mut Rng) -> usize {
-        if pool.is_empty() {
-            return 0;
-        }
-        let pl = self.player();
-        let (eye, heading) = (pl.pos, pl.yaw);
-        let half_arc = cfg.arc_deg.clamp(10.0, 360.0).to_radians() * 0.5;
-        let mut placed = 0;
-        for band in &cfg.bands {
-            let lo = band.min_m.min(band.max_m).clamp(1.0, MAX_DRAW_DIST - 2.0);
-            let hi = band.min_m.max(band.max_m).clamp(lo, MAX_DRAW_DIST - 1.0);
-            for _ in 0..band.count {
-                for _attempt in 0..60 {
-                    let name = &pool[rng.below(pool.len())];
-                    if !self.hosts.contains_key(name) {
-                        continue;
-                    }
-                    let scale = (self.scale * (1.0 + cfg.size_var * (rng.f64() * 2.0 - 1.0))).clamp(0.05, 20.0);
-                    let r = (lo * lo + rng.f64() * (hi * hi - lo * lo)).sqrt();
-                    let a = heading + (rng.f64() * 2.0 - 1.0) * half_arc;
-                    let t = [eye[0] + r * a.cos(), eye[1] + r * a.sin(), 0.0];
-                    if !self.spot_free(t, self.footprint(name, scale)) {
-                        continue;
-                    }
-                    let b = self.bounds(name);
-                    let yaw = rng.f64() * std::f64::consts::TAU;
-                    let placed_obj = Placed { asset: name.clone(), pos: [t[0], t[1], -b.zmin * scale], yaw, scale };
-                    legacy::object_entity(&mut self.ecs, &placed_obj);
-                    placed += 1;
-                    break;
-                }
-            }
-        }
-        placed
-    }
-
-    pub fn remove_aimed(&mut self) {
-        if let Some(Hit::Object(e) | Hit::Light(e)) = self.aim.hit {
-            self.ecs.despawn(e);
-        }
-        self.aim.hit = None;
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(&legacy::export(&self.ecs))?).with_context(|| format!("writing {}", path.display()))
-    }
-
-    /// Replaces the scene with the one in `path`; returns the assets it needs.
-    pub fn load(&mut self, path: &Path) -> Result<Vec<String>> {
-        let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let scene: Scene = serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
-        let before = self.ecs.version();
-        self.ecs = legacy::import(&scene);
-        self.ecs.advance_version_to(before + 1); // a replaced world must never look unchanged to the fingerprint
-        self.aim = Aim::default();
-        Ok(self.names_used())
-    }
-
-    /// Hash of everything `build_frame` reads. The scene is only rendered when this changes.
-    /// Everything in the world (player, camera, objects, light blocks, ambient / fog) is one write counter (`World::version`):
-    /// only recorded writes move it, and the player pose is only written when it moved by at least 1 um, so collision wobble
-    /// while you stand still never causes a redraw. The rest is editor state outside the world: the placement ghost, the crosshair
-    /// (quantised like the pose) and which assets are resident.
-    pub fn fingerprint(&self) -> u64 {
+    /// Hash of everything `build_frame` reads. The scene is only rendered when this changes. Everything in the world (camera,
+    /// objects, light blocks, per-object render policy, ambient / fog, the editor tool's resource) is one write counter
+    /// (`World::version`): only recorded writes move it, and scripts only record real changes, so standing still never causes a
+    /// redraw. The rest is render state outside the world: which assets are resident.
+    pub fn fingerprint(&self, world: &World) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         fn nh(s: &str) -> u64 {
@@ -944,41 +419,12 @@ impl SceneState {
             s.hash(&mut h);
             h.finish()
         }
-        fn eh(e: Entity) -> u64 {
-            let mut h = DefaultHasher::new();
-            e.hash(&mut h);
-            h.finish()
-        }
-        let b = |x: f64| x.to_bits();
-        let b32 = |x: f32| x.to_bits() as u64;
-        let q = |x: f64| ((x * 1e6).round() as i64) as u64;
-        let mut v: Vec<u64> = Vec::with_capacity(48);
-        v.extend([self.ecs.version(), self.ecs.len() as u64]);
-        // placement ghost
-        match &self.item {
-            Item::Light => v.push(0),
-            Item::Asset(n) => v.extend([1, nh(n), self.hosts.contains_key(n) as u64]),
-        }
-        v.extend([b(self.yaw), b(self.scale), b(self.light_height), b32(self.light_color[0]), b32(self.light_color[1]), b32(self.light_color[2]), b32(self.light_intensity), b32(self.light_range)]);
-        // crosshair
-        match self.aim.target {
-            Some(t) => v.extend([1, q(t[0]), q(t[1]), q(t[2])]),
-            None => v.push(0),
-        }
-        v.push(self.aim.valid as u64);
-        match self.aim.hit {
-            Some(Hit::Object(e)) => v.extend([1, eh(e)]),
-            Some(Hit::Light(e)) => v.extend([2, eh(e)]),
-            None => v.push(0),
-        }
-        // which assets are resident (order independent)
-        let mut hx = 0u64;
+        let mut hx = 0u64; // order independent
         for k in self.hosts.keys() {
             hx ^= nh(k);
         }
-        v.extend([hx, self.hosts.len() as u64]);
         let mut h = DefaultHasher::new();
-        v.hash(&mut h);
+        [world.version(), world.len() as u64, hx, self.hosts.len() as u64].hash(&mut h);
         h.finish()
     }
 
@@ -1039,10 +485,16 @@ impl SceneState {
     }
 
     /// Turns the world into the GPU work for one frame: scene header, lights, and every visible object (far to near).
-    pub fn build_frame(&self, bp: &BuildParams) -> SceneFrame {
+    ///
+    /// Reads from the world: the active camera (`Transform` through its parents, `Camera`), the `Environment`, every `Light` and
+    /// every `NeuralSprite` with its `Transform`, and each one's `RenderPolicy` (highlight tint, alpha below 1 = the translucent
+    /// preview, `slot_key` = one shared cache entry, `priority` above 0 = its network pass comes first, `visible` / `draw_distance`
+    /// = whether it is drawn at all, `lod` = its resolution, `tolerance_deg` / `always_render` = how long its sprite is reused).
+    pub fn build_frame(&self, world: &World, bp: &BuildParams) -> SceneFrame {
         let (w, h) = (bp.w, bp.h);
-        let cam = self.camera(w as f64 / h as f64);
-        let env = self.environment();
+        let cam = camera_view(world, w as f64 / h as f64);
+        let env = world.resource::<Environment>().copied().unwrap_or_default();
+        let policy = |e| world.get::<RenderPolicy>(e).copied().unwrap_or_default();
 
         let mut head = vec![0f32; SP_OBJ];
         for i in 0..3 {
@@ -1058,35 +510,34 @@ impl SceneState {
         head[SP_AMBIENT] = env.ambient;
         head[SP_FOG] = env.fog;
 
-        // lights: the nearest ones (+ the placement ghost)
+        // lights: the nearest ones, then the translucent preview ones (always kept)
         struct L {
             pos: V3,
             color: [f32; 3],
             intensity: f32,
             range: f32,
+            /// 0 = normal, 1 = translucent preview, 2 = highlighted
             mode: f32,
             d: f64,
             /// half the cube's edge in metres
             half: f32,
         }
-        let ghost_light = matches!(self.item, Item::Light) && self.aim.target.is_some();
-        let mut ls: Vec<L> = self
-            .light_parts()
-            .map(|(e, t, l)| L {
-                pos: t.position,
-                color: l.color,
-                intensity: l.intensity,
-                range: l.range,
-                mode: if self.aim.hit == Some(Hit::Light(e)) { 2.0 } else { 0.0 },
-                d: norm(sub(t.position, cam.pos)),
-                half: (l.size / 2.0) as f32,
-            })
-            .collect();
-        ls.sort_by(|a, b| a.d.partial_cmp(&b.d).unwrap_or(Ordering::Equal));
-        ls.truncate(MAX_LIGHTS - ghost_light as usize);
-        if let (true, Some(t)) = (ghost_light, self.aim.target) {
-            ls.push(L { pos: [t[0], t[1], self.light_height], color: self.light_color, intensity: self.light_intensity, range: self.light_range, mode: 1.0, d: 0.0, half: (LIGHT_SIZE / 2.0) as f32 });
+        let (mut ls, mut previews): (Vec<L>, Vec<L>) = (Vec::new(), Vec::new());
+        for (e, l) in world.query::<Light>() {
+            let Some(t) = world.get::<Transform>(e) else { continue };
+            let p = policy(e);
+            if !p.visible || !cam.layers.intersects(p.layers) {
+                continue; // hidden, or on no layer this camera draws: it neither shows nor lights
+            }
+            let preview = p.alpha < 1.0;
+            let mode = if preview { 1.0 } else if p.tint_add != [0.0; 3] { 2.0 } else { 0.0 };
+            let item = L { pos: t.position, color: l.color, intensity: l.intensity, range: l.range, mode, d: if preview { 0.0 } else { norm(sub(t.position, cam.pos)) }, half: (l.size / 2.0) as f32 };
+            if preview { previews.push(item) } else { ls.push(item) }
         }
+        ls.sort_by(|a, b| a.d.partial_cmp(&b.d).unwrap_or(Ordering::Equal));
+        previews.truncate(MAX_LIGHTS);
+        ls.truncate(MAX_LIGHTS - previews.len());
+        ls.extend(previews);
         for (i, l) in ls.iter().enumerate() {
             let o = SP_LIGHTS + i * LIGHT_STRIDE;
             for a in 0..3 {
@@ -1100,22 +551,25 @@ impl SceneState {
         }
         head[SP_NLIGHT] = ls.len() as f32;
 
-        // objects (+ the placement ghost)
-        let ghost_placed = match (&self.item, self.aim.target) {
-            (Item::Asset(n), Some(t)) if self.hosts.contains_key(n) => {
-                let b = self.bounds(n);
-                Some(Placed { asset: n.clone(), pos: [t[0], t[1], -b.zmin * self.scale], yaw: self.yaw, scale: self.scale })
-            }
-            _ => None,
-        };
-        let objs_placed: Vec<(Entity, Placed)> = self.objects().collect();
-        let mut cands: Vec<(&Placed, [f32; 3], f32, u64)> = Vec::new();
-        for (e, o) in &objs_placed {
-            let add = if self.aim.hit == Some(Hit::Object(*e)) { [0.10, 0.10, 0.16] } else { [0.0; 3] };
-            cands.push((o, add, 1.0, placed_key(o)));
+        // objects, in spawn order (the draw list is sorted by depth below)
+        struct Cand {
+            o: Placed,
+            add: [f32; 3],
+            alpha: f32,
+            key: u64,
+            priority: f32,
+            pol: RenderPolicy,
         }
-        if let Some(g) = &ghost_placed {
-            cands.push((g, if self.aim.valid { [0.0, 0.04, 0.10] } else { [0.45, 0.0, 0.0] }, 0.55, GHOST_KEY));
+        let mut cands: Vec<Cand> = Vec::new();
+        for (e, s) in world.query::<NeuralSprite>() {
+            let Some(t) = world.get::<Transform>(e) else { continue };
+            let o = Placed { asset: s.asset.clone(), pos: t.position, yaw: t.yaw, scale: t.scale };
+            let p = policy(e);
+            if !p.visible || !cam.layers.intersects(p.layers) || p.draw_distance.map_or(false, |d| norm(sub(t.position, cam.pos)) > d) {
+                continue;
+            }
+            let key = p.slot_key.unwrap_or_else(|| placed_key(&o));
+            cands.push(Cand { o, add: p.tint_add, alpha: p.alpha, key, priority: p.priority, pol: p });
         }
         let tol = self.sprite_tol_deg.max(0.0).to_radians();
         let cfg = cache_cfg(bp);
@@ -1127,6 +581,8 @@ impl SceneState {
             add: [f32; 3],
             alpha: f32,
             key: u64,
+            priority: f32,
+            sr_mode: SrMode,
             v0: ObjView,
             sel: Selection,
             res_o: usize,
@@ -1138,28 +594,33 @@ impl SceneState {
             render: bool,
         }
         let mut pre: Vec<Pre> = Vec::new();
-        for (o, add, alpha, key) in cands {
+        for c in &cands {
+            let (o, add, alpha, key) = (&c.o, c.add, c.alpha, c.key);
             let Some(host) = self.hosts.get(&o.asset) else { continue };
             let Some(v0) = object_view(&cam, w, h, o.pos, o.yaw, o.scale, &host.bounds, host.half_ext, bp.h_full, bp.multires, None) else { continue };
             let sel = host.sel.select(v0.dir, bp.k);
-            let res_o = pick_res(&bp.res_list, v0.span_px, bp.lod_scale, bp.res);
+            let res_o = apply_lod(&bp.res_list, pick_res(&bp.res_list, v0.span_px, bp.lod_scale * c.pol.lod.bias as f64, bp.res), &c.pol.lod);
+            // an object that is forced through DLSS is rendered at the highest native resolution (what the SR planner expects)
+            let res_o = if c.pol.sr == PolicySr::Force { bp.res_list.last().copied().unwrap_or(res_o) } else { res_o };
             // Sprite cache: the network output only depends on the sprite camera (pose in the object's frame, which turning your
             // head does not change), the selected source views and the resolution. If the cached sprite still matches, skip the
             // network and composite it from its own crop / virtual distance (pure re-projection, so walking toward it just rescales it).
             let tp = [v0.tpos[0] as f32, v0.tpos[1] as f32, v0.tpos[2] as f32];
             let entry = if stale { None } else { self.sprites.entries.get(&key).filter(|e| e.asset == o.asset) };
+            let tol_o = c.pol.tolerance_deg.map_or(tol, |d| d.max(0.0).to_radians());
             let urgency = match entry {
-                Some(e) => e.staleness(tp, &sel, res_o, tol),
+                _ if c.pol.always_render => Some(f64::INFINITY),
+                Some(e) => e.staleness(tp, &sel, res_o, tol_o),
                 None => Some(f64::INFINITY),
             };
-            pre.push(Pre { o, host, add, alpha, key, v0, sel, res_o, entry, urgency, render: urgency.is_some() });
+            pre.push(Pre { o, host, add, alpha, key, priority: c.priority, sr_mode: sr_of(c.pol.sr), v0, sel, res_o, entry, urgency, render: urgency.is_some() });
         }
         // Pass 2: the network-pass budget. Walking moves every object's sprite camera a little, so many sprites go stale in the
         // same frame, and turning brings new objects into view; re-rendering them all at once is what makes moving stutter. Only the
-        // most important ones get a pass now: the placement ghost, then objects that have no sprite at all (biggest on screen first),
-        // then stale ones by how far past the tolerance they are, weighted by their size on screen. The rest keep showing their
-        // slightly older sprite (composited with the current camera) and get their turn in the next frames; new objects that did not
-        // get a pass appear a few frames later.
+        // most important ones get a pass now: objects whose policy asks for priority (the placement ghost), then objects that have no
+        // sprite at all (biggest on screen first), then stale ones by how far past the tolerance they are, weighted by their size on
+        // screen. The rest keep showing their slightly older sprite (composited with the current camera) and get their turn in the
+        // next frames; new objects that did not get a pass appear a few frames later.
         let timed = self.frame_ms_target > 0.0;
         let budget = if self.sprite_budget == 0 { usize::MAX } else { self.sprite_budget };
         let weight_cap = if timed { self.pass_budget_w } else { f64::INFINITY };
@@ -1169,8 +630,8 @@ impl SceneState {
         if want.len() > budget || total_w > weight_cap {
             let score = |p: &Pre| -> f64 {
                 let size = p.v0.span_px.min(2000.0);
-                if p.key == GHOST_KEY {
-                    1e18
+                if p.priority > 0.0 {
+                    1e18 + p.priority as f64
                 } else if p.entry.is_none() {
                     1e12 + size
                 } else {
@@ -1233,7 +694,7 @@ impl SceneState {
             rec[14..17].copy_from_slice(&add);
             rec[17] = v.zoom_inv as f32;
             rec[18] = v.dshift as f32;
-            draws.push((v.depth, ObjDraw { asset: o.asset.clone(), fp, hole_iters, res: res_draw, rect: v.rect, rec, slot: usize::MAX, reuse, key, span_px, sr: None }));
+            draws.push((v.depth, ObjDraw { asset: o.asset.clone(), fp, hole_iters, res: res_draw, rect: v.rect, rec, slot: usize::MAX, reuse, key, span_px, sr: None, sr_mode: p.sr_mode }));
         }
         draws.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)); // far -> near
         if draws.len() > MAX_OBJ {
@@ -1277,15 +738,24 @@ impl SceneState {
     }
 }
 
+/// Keeps `anyhow` in the dependency list for the GPU-facing callers of this module (frame building itself cannot fail).
+#[allow(dead_code)]
+type FrameResult = Result<SceneFrame>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unr_world::components::ActiveCamera;
 
     fn sel(a: usize) -> Selection {
         Selection { idx: [a, a + 1, a + 2, 0, 0, 0], bary: [0.4, 0.3, 0.3, 0.0, 0.0, 0.0], valid: [true, true, true, false, false, false] }
     }
     fn entry() -> SpriteEntry {
         SpriteEntry { slot: 0, asset: "a".into(), tpos: [0.0, -3.0, 0.0], ht: 0.4, sel: sel(1), res: 128, last_used: 0 }
+    }
+
+    fn bp() -> BuildParams {
+        BuildParams { w: 640, h: 360, h_full: (0.8f64 / 2.0).tan(), k: 3, multires: true, res: 128, src_res: 256, res_list: vec![32, 64, 128, 256], lod_scale: 1.0 }
     }
 
     #[test]
@@ -1309,5 +779,139 @@ mod tests {
         assert!(!entry().reusable("a", [0.0, -3.0, 0.0], &sel(1), 192, t)); // needs more pixels than were rendered
         assert!(!entry().reusable("a", [0.0, -3.0, 0.0], &sel(1), 48, t)); // cached sprite is more than 2x too big: would alias
         assert!(entry().reusable("a", [0.0, -3.0, 0.0], &sel(1), 96, t));
+    }
+
+    #[test]
+    fn a_world_without_a_camera_is_drawn_from_the_default_view() {
+        let w = World::new();
+        let v = camera_view(&w, 16.0 / 9.0);
+        assert_eq!(v.pos, DEFAULT_VIEW.pos);
+        let f = RenderState::new().build_frame(&w, &bp());
+        assert_eq!(f.head[SP_CAM_POS + 2], EYE_HEIGHT as f32);
+    }
+
+    #[test]
+    fn the_view_follows_whichever_camera_is_active() {
+        let mut w = World::new();
+        let (a, b) = (w.spawn(), w.spawn());
+        for (e, x) in [(a, 1.0), (b, 5.0)] {
+            w.insert(e, Transform::at([x, 0.0, 2.0]));
+            w.insert(e, Camera::default());
+        }
+        assert_eq!(camera_view(&w, 1.0).pos[0], 1.0, "no ActiveCamera: the first camera");
+        w.insert_resource(ActiveCamera(b));
+        assert_eq!(camera_view(&w, 1.0).pos[0], 5.0);
+        w.despawn(b);
+        assert_eq!(camera_view(&w, 1.0).pos[0], 1.0, "a dead active camera falls back to the first camera");
+    }
+
+    #[test]
+    fn translucent_preview_lights_survive_the_light_cap_and_highlights_get_their_mode() {
+        let mut w = World::new();
+        for i in 0..(MAX_LIGHTS + 3) {
+            let e = w.spawn();
+            w.insert(e, Transform::at([i as f64, 3.0, 1.0]));
+            w.insert(e, Light { size: 0.4, color: [1.0; 3], intensity: 1.0, range: 8.0 });
+        }
+        let first = w.query::<Light>().next().unwrap().0;
+        w.insert(first, RenderPolicy { tint_add: [0.1, 0.1, 0.16], ..RenderPolicy::default() });
+        let ghost = w.spawn();
+        w.insert(ghost, Transform::at([50.0, 50.0, 1.6]));
+        w.insert(ghost, Light { size: 0.4, color: [1.0; 3], intensity: 1.0, range: 8.0 });
+        w.insert(ghost, RenderPolicy { alpha: 0.55, ..RenderPolicy::default() });
+        let f = RenderState::new().build_frame(&w, &bp());
+        let n = f.head[SP_NLIGHT] as usize;
+        assert_eq!(n, MAX_LIGHTS);
+        let mode = |i: usize| f.head[SP_LIGHTS + i * LIGHT_STRIDE + 9];
+        assert_eq!(mode(n - 1), 1.0, "the preview is last and always kept, however far it is");
+        assert!((0..n - 1).any(|i| mode(i) == 2.0), "the tinted light is drawn highlighted");
+    }
+
+    fn one_object(policy: RenderPolicy) -> (RenderState, World) {
+        let mut st = RenderState::new();
+        st.hosts.insert("a".into(), HostAsset::synthetic("a", 24, Bounds { zmin: -0.5, zmax: 0.5, rad_xy: 0.5, rad: 0.8 }, 0.5));
+        let mut w = World::new();
+        let e = w.spawn();
+        w.insert(e, Transform::at([0.0, 5.0, 0.0])); // 12 m ahead of the default view
+        w.insert(e, NeuralSprite { asset: "a".into() });
+        w.insert(e, policy);
+        (st, w)
+    }
+
+    #[test]
+    fn lod_policy_picks_from_the_ladder() {
+        let l = [32, 64, 128, 256];
+        let none = Lod::default();
+        assert_eq!(apply_lod(&l, 64, &none), 64);
+        assert_eq!(apply_lod(&l, 64, &Lod { pin_res: Some(100), ..none }), 128);
+        assert_eq!(apply_lod(&l, 64, &Lod { pin_res: Some(999), ..none }), 256);
+        assert_eq!(apply_lod(&l, 32, &Lod { min_res: Some(100), ..none }), 128);
+        assert_eq!(apply_lod(&l, 256, &Lod { max_res: Some(100), ..none }), 64);
+        assert_eq!(apply_lod(&l, 256, &Lod { max_res: Some(10), ..none }), 32);
+        assert_eq!(apply_lod(&l, 256, &Lod { min_res: Some(256), max_res: Some(64), ..none }), 64, "max wins over min");
+        assert_eq!(apply_lod(&[], 77, &Lod { pin_res: Some(256), ..none }), 77, "no ladder: nothing to choose from");
+    }
+
+    #[test]
+    fn policy_decides_whether_and_how_an_object_is_drawn() {
+        let draw = |p: RenderPolicy| {
+            let (st, w) = one_object(p);
+            st.build_frame(&w, &bp()).objs
+        };
+        assert_eq!(draw(RenderPolicy::default()).len(), 1);
+        assert!(draw(RenderPolicy { visible: false, ..RenderPolicy::default() }).is_empty());
+        assert!(draw(RenderPolicy { draw_distance: Some(5.0), ..RenderPolicy::default() }).is_empty());
+        assert_eq!(draw(RenderPolicy { draw_distance: Some(50.0), ..RenderPolicy::default() }).len(), 1);
+        let pinned = draw(RenderPolicy { lod: Lod { pin_res: Some(256), ..Lod::default() }, ..RenderPolicy::default() });
+        assert_eq!(pinned[0].res, 256);
+        let capped = draw(RenderPolicy { lod: Lod { max_res: Some(32), ..Lod::default() }, ..RenderPolicy::default() });
+        assert_eq!(capped[0].res, 32);
+    }
+
+    #[test]
+    fn layers_decide_what_a_camera_draws_and_lights() {
+        let (st, mut w2) = one_object(RenderPolicy { layers: RenderLayers(0b10), ..RenderPolicy::default() });
+        let n = |st: &RenderState, w: &World| st.build_frame(w, &bp()).objs.len();
+        assert_eq!(n(&st, &w2), 1, "no camera: every layer");
+        // the same object seen through a camera that does not draw its layer
+        let e = w2.spawn();
+        w2.insert(e, Transform::at([0.0, -7.0, 1.7]));
+        w2.insert(e, Camera { layers: RenderLayers(0b01), ..Camera::default() });
+        w2.insert_resource(unr_world::components::ActiveCamera(e));
+        assert_eq!(n(&st, &w2), 0);
+        w2.insert(e, Camera { layers: RenderLayers(0b11), ..Camera::default() });
+        assert_eq!(n(&st, &w2), 1);
+        // a hidden light block neither shows nor lights
+        let l = w2.spawn();
+        w2.insert(l, Transform::at([0.0, 0.0, 1.0]));
+        w2.insert(l, Light { size: 0.4, color: [1.0; 3], intensity: 1.0, range: 8.0 });
+        assert_eq!(st.build_frame(&w2, &bp()).head[SP_NLIGHT], 1.0);
+        w2.insert(l, RenderPolicy { visible: false, ..RenderPolicy::default() });
+        assert_eq!(st.build_frame(&w2, &bp()).head[SP_NLIGHT], 0.0);
+    }
+
+    #[test]
+    fn the_sr_policy_reaches_the_planner_and_force_renders_at_the_cap() {
+        let draw = |m: PolicySr| {
+            let (st, w) = one_object(RenderPolicy { sr: m, ..RenderPolicy::default() });
+            st.build_frame(&w, &bp()).objs.remove(0)
+        };
+        assert_eq!(draw(PolicySr::Auto).sr_mode, SrMode::Auto);
+        assert_eq!(draw(PolicySr::Off).sr_mode, SrMode::Off);
+        let forced = draw(PolicySr::Force);
+        assert_eq!((forced.sr_mode, forced.res), (SrMode::Force, 256));
+    }
+
+    #[test]
+    fn always_render_defeats_the_sprite_cache() {
+        let second_frame_reuses = |p: RenderPolicy| {
+            let (mut st, w) = one_object(p);
+            let f1 = st.build_frame(&w, &bp());
+            assert!(!f1.objs[0].reuse);
+            st.commit_sprites(&f1, |_| true);
+            st.build_frame(&w, &bp()).objs[0].reuse
+        };
+        assert!(second_frame_reuses(RenderPolicy::default()));
+        assert!(!second_frame_reuses(RenderPolicy { always_render: true, ..RenderPolicy::default() }));
     }
 }

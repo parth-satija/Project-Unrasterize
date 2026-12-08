@@ -509,19 +509,9 @@ __global__ void k_compose(const u16* o_rgb, const u16* o_nrm, const u16* o_alpha
 // Nothing here is rasterised: the floor / sky / light cubes are ray-traced analytically per pixel, and every placed
 // asset arrives as the network output (rgb, normal, alpha, depth) of ITS OWN warp + TensorRT run (k_sprite).
 // ------------------------------------------------------------------------------------------------------------
-// scene parameter block (float[]), uploaded once per frame; layout mirrored in pipeline/scene_gpu.rs
-#define SP_CAM_POS 0     // eye position (world, metres)                 [3]
-#define SP_CAM_ROT 3     // camera axes, row-major, columns = x/y/z axes [9]  (looks down -Z, +Y up)
-#define SP_TH_H 12       // tan(horizontal half fov)
-#define SP_TH_V 13       // tan(vertical half fov)
-#define SP_W 14          // image size
-#define SP_H 15
-#define SP_NLIGHT 16     // number of light blocks (<= MAX_LIGHTS)
-#define SP_AMBIENT 17    // ambient light (1 = the asset as trained)
-#define SP_FOG 18        // exponential fog density
-#define SP_LIGHTS 32     // light records                                 [MAX_LIGHTS * LIGHT_STRIDE]
-#define LIGHT_STRIDE 12  // pos[3], half size, colour[3], intensity, range, mode (0 normal, 1 ghost, 2 highlighted), pad[2]
-#define MAX_LIGHTS 8
+// scene parameter block (float[]), uploaded once per frame. SP_*, LIGHT_STRIDE, MAX_LIGHTS and the other caps come from the generated
+// header (unr-gpu/src/scene_layout.rs). A light record is: pos[3], half size, colour[3], intensity, range,
+// mode (0 normal, 1 ghost, 2 highlighted), pad[2]
 
 __device__ __forceinline__ float3 add3(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
 __device__ __forceinline__ float3 scl3(float3 a, float s) { return make_float3(a.x * s, a.y * s, a.z * s); }
@@ -632,8 +622,11 @@ __global__ void k_scene_base(const float* P, float* sc, float* sz) {
 // O = per-object record: [0] ht (sprite half extent, tangent), [1] object scale, [2] cos(yaw), [3] sin(yaw),
 //     [4..13) sprite camera axes in WORLD space (row-major), [13] alpha multiplier, [14..17) additive tint,
 //     [17] D/D' (real distance / virtual distance of the sprite camera), [18] D - D' in R units.
+// aov: 0 = the lit picture; 1 = the surface NORMAL in world space (0.5 + 0.5 n); 2 = the sprite's ALPHA as grey. Both debug views still
+// depth-test against the scene z, so they show exactly the pixels the lit picture would have covered (the Depth view needs no mode: it
+// is `k_aov_depth` over the scene z after compositing).
 __global__ void k_sprite(const float* P, const float* O, const u16* o_rgb, const u16* o_nrm, const u16* o_alpha, const u16* o_depth,
-                         float* sc, float* sz, int Wt, int x0, int y0, int bw, int bh) {
+                         float* sc, float* sz, int Wt, int x0, int y0, int bw, int bh, int aov) {
     int bx = blockIdx.x * blockDim.x + threadIdx.x;
     int by = blockIdx.y * blockDim.y + threadIdx.y;
     if (bx >= bw || by >= bh) return;
@@ -705,11 +698,40 @@ __global__ void k_sprite(const float* P, const float* O, const u16* o_rgb, const
     col = mix3(col, make_float3(0.70f * sk, 0.78f * sk, 0.88f * sk), f);
 
     float alpha = fminf(asum, 1.f) * O[13];
+    if (aov == 1) {
+        col = make_float3(N.x * 0.5f + 0.5f, N.y * 0.5f + 0.5f, N.z * 0.5f + 0.5f);
+        alpha = fminf(asum, 1.f);
+    } else if (aov == 2) {
+        col = make_float3(1.f, 1.f, 1.f);
+        alpha = fminf(asum, 1.f);
+    }
     float* dst = sc + 3 * idx;
     dst[0] = dst[0] * (1.f - alpha) + col.x * alpha;
     dst[1] = dst[1] * (1.f - alpha) + col.y * alpha;
     dst[2] = dst[2] * (1.f - alpha) + col.z * alpha;
     if (asum >= 0.5f) sz[idx] = t;
+}
+
+// debug views of the scene buffers (`ScenePass::Aov`): fill the colour buffer with one grey level (the background of the normal / alpha
+// views: the base pass's z is kept, so sprites still depth-test against the floor and the light cubes)
+__global__ void k_aov_fill(float* sc, float v, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 3 * n) sc[i] = v;
+}
+
+// Depth view: the scene z-depth (metres along the camera axis) as a palette, near = bright, `range` metres = black. Pixels nothing covers
+// (sky, z = inf) are black. Reads the z the base and composite passes produced, so it is exactly what the picture was depth-tested with.
+__global__ void k_aov_depth(const float* sz, float* sc, int W, int H, float range) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int i = y * W + x;
+    float z = sz[i];
+    float3 c = make_float3(0.f, 0.f, 0.f);
+    if (z < range) c = heat(1.f - fmaxf(z, 0.f) / range);
+    sc[3 * i + 0] = c.x;
+    sc[3 * i + 1] = c.y;
+    sc[3 * i + 2] = c.z;
 }
 
 // ------------------------------------------------------------------------------------------------------------

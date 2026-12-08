@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Example scene: move with IJKL</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #10141c; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; color: #dfe6f1;
+    font: 14px/1.5 system-ui, sans-serif; background: rgba(0,0,0,.45);
+    padding: 8px 12px; border-radius: 8px; pointer-events: none;
+  }
+  kbd { background: #2b3342; border-radius: 4px; padding: 1px 6px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="hud">
+  Move the cube: <kbd>I</kbd> forward &nbsp; <kbd>K</kbd> back &nbsp; <kbd>J</kbd> left &nbsp; <kbd>L</kbd> right<br>
+  <span id="pos"></span>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- renderer / scene / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x10141c);
+scene.fog = new THREE.Fog(0x10141c, 25, 60);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(0, 7, 10);
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xbcd2ff, 0x2a2f3a, 0.8));
+const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+sun.position.set(8, 14, 6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20 });
+scene.add(sun);
+
+// ---------- ground ----------
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(60, 60),
+  new THREE.MeshStandardMaterial({ color: 0x2c3442, roughness: 0.95 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+scene.add(new THREE.GridHelper(60, 60, 0x55627a, 0x3a4456));
+
+// ---------- the controllable asset: a small "robot" cube ----------
+const player = new THREE.Group();
+const body = new THREE.Mesh(
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshStandardMaterial({ color: 0xff8a3d, roughness: 0.4, metalness: 0.1 })
+);
+body.position.y = 0.5;
+body.castShadow = true;
+player.add(body);
+// a little "nose" so you can see which way it faces
+const nose = new THREE.Mesh(
+  new THREE.BoxGeometry(0.3, 0.3, 0.3),
+  new THREE.MeshStandardMaterial({ color: 0xffffff })
+);
+nose.position.set(0, 0.6, -0.55);
+nose.castShadow = true;
+player.add(nose);
+scene.add(player);
+
+// ---------- some static scenery ----------
+const rng = (a, b) => a + Math.random() * (b - a);
+const palette = [0x4fb0ff, 0x7be08a, 0xc68bff, 0xffd166];
+
+// pillars
+for (let i = 0; i < 10; i++) {
+  const h = rng(1.5, 4);
+  const pillar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.5, 0.5, h, 24),
+    new THREE.MeshStandardMaterial({ color: palette[i % palette.length], roughness: 0.6 })
+  );
+  const a = (i / 10) * Math.PI * 2;
+  pillar.position.set(Math.cos(a) * 12, h / 2, Math.sin(a) * 12);
+  pillar.castShadow = pillar.receiveShadow = true;
+  scene.add(pillar);
+}
+
+// floating spheres to bump around
+const spheres = [];
+for (let i = 0; i < 6; i++) {
+  const s = new THREE.Mesh(
+    new THREE.SphereGeometry(0.4, 32, 16),
+    new THREE.MeshStandardMaterial({ color: palette[i % palette.length], roughness: 0.3, metalness: 0.2 })
+  );
+  s.position.set(rng(-8, 8), 0.4, rng(-8, 8));
+  s.castShadow = true;
+  s.userData.v = new THREE.Vector3();
+  scene.add(s);
+  spheres.push(s);
+}
+
+// a slowly spinning torus knot as an ambient prop
+const knot = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(0.8, 0.25, 128, 16),
+  new THREE.MeshStandardMaterial({ color: 0xff5d8f, roughness: 0.25, metalness: 0.4 })
+);
+knot.position.set(-6, 2, -6);
+knot.castShadow = true;
+scene.add(knot);
+
+// ---------- input (IJKL) ----------
+const keys = new Set();
+addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
+addEventListener('keyup',   e => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());
+
+const SPEED = 6;           // units / second
+const dir = new THREE.Vector3();
+const camTarget = new THREE.Vector3();
+const camOffset = new THREE.Vector3(0, 6, 9);
+const posEl = document.getElementById('pos');
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // I = forward (-z), K = back (+z), J = left (-x), L = right (+x)
+  dir.set(
+    (keys.has('l') ? 1 : 0) - (keys.has('j') ? 1 : 0),
+    0,
+    (keys.has('k') ? 1 : 0) - (keys.has('i') ? 1 : 0)
+  );
+
+  if (dir.lengthSq() > 0) {
+    dir.normalize();
+    player.position.addScaledVector(dir, SPEED * dt);
+    player.position.x = THREE.MathUtils.clamp(player.position.x, -28, 28);
+    player.position.z = THREE.MathUtils.clamp(player.position.z, -28, 28);
+
+    // smoothly turn to face the direction of travel
+    const targetYaw = Math.atan2(-dir.x, -dir.z);
+    let diff = targetYaw - player.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    player.rotation.y += diff * Math.min(1, 12 * dt);
+
+    // little hop animation while moving
+    body.position.y = 0.5 + Math.abs(Math.sin(t * 12)) * 0.12;
+  } else {
+    body.position.y += (0.5 - body.position.y) * Math.min(1, 10 * dt);
+  }
+
+  // push spheres when the cube touches them
+  for (const s of spheres) {
+    const d = s.position.clone().sub(player.position).setY(0);
+    const dist = d.length();
+    if (dist < 0.95) {
+      s.userData.v.add(d.normalize().multiplyScalar(6));
+    }
+    s.position.addScaledVector(s.userData.v, dt);
+    s.userData.v.multiplyScalar(Math.pow(0.02, dt)); // friction
+    s.rotation.x += s.userData.v.z * dt;
+    s.rotation.z -= s.userData.v.x * dt;
+  }
+
+  knot.rotation.x = t * 0.5;
+  knot.rotation.y = t * 0.8;
+
+  // follow camera
+  camTarget.copy(player.position).add(camOffset);
+  camera.position.lerp(camTarget, 1 - Math.pow(0.001, dt));
+  camera.lookAt(player.position.x, 0.5, player.position.z);
+
+  posEl.textContent = `x: ${player.position.x.toFixed(1)}  z: ${player.position.z.toFixed(1)}`;
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

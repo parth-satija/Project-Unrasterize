@@ -27,11 +27,12 @@ pub mod scene_gpu;
 pub mod sr_backend;
 
 pub const NPARAMS: usize = 40;
-const KERNELS: &str = include_str!("kernels.cu");
+// the scene layout header generated from scene_layout.rs, then the kernels
+const KERNELS: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/scene_layout.h")), include_str!("kernels.cu"));
 /// Largest output image (3x2 tiles of up to 1024^2 pixels).
 pub const MAX_TILE_PX: usize = 3 * 2 * 1024 * 1024;
 /// Upper bound for hole-closing passes (tight crops of small objects need more than the classic 2).
-const MAX_HOLE_ITERS: usize = 16;
+pub const MAX_HOLE_ITERS: usize = 16;
 
 /// <engine>.meta.json written next to the ONNX by tools/export_onnx.py
 #[derive(Deserialize, Clone, Debug)]
@@ -352,16 +353,22 @@ pub struct FrameOut<'a> {
 }
 
 fn compile(ctx: &Arc<CudaContext>) -> Result<Arc<cudarc::driver::CudaModule>> {
+    compile_source(ctx, KERNELS, "kernels.cu")
+}
+
+/// NVRTC-compiles `source` for this GPU (its own architecture first, then the newest ones that are known to work) and loads it.
+/// `what` names the source in the error (`kernels.cu`, `custom kernel "tint"`).
+fn compile_source(ctx: &Arc<CudaContext>, source: &str, what: &str) -> Result<Arc<cudarc::driver::CudaModule>> {
     let (maj, min) = ctx.compute_capability()?;
     let mut tried = Vec::new();
     for cand in [format!("compute_{maj}{min}"), "compute_90".to_string(), "compute_80".to_string()] {
         let arch: &'static str = Box::leak(cand.clone().into_boxed_str());
-        match compile_ptx_with_opts(KERNELS, CompileOptions { arch: Some(arch), ..Default::default() }) {
+        match compile_ptx_with_opts(source, CompileOptions { arch: Some(arch), ..Default::default() }) {
             Ok(ptx) => return Ok(ctx.load_module(ptx)?),
             Err(e) => tried.push(format!("{cand}: {e:?}")),
         }
     }
-    bail!("NVRTC failed to compile kernels.cu:\n{}", tried.join("\n"))
+    bail!("NVRTC failed to compile {what}:\n{}", tried.join("\n"))
 }
 
 impl Pipeline {

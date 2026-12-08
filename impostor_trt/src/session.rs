@@ -8,14 +8,18 @@
 //! selectable resolution. `CropMode` / `loosen` pick the crop, `set_target_res` the resolution.
 use crate::asset::{self, HostAsset};
 use crate::geom::{azel_to_dir, camera_axes, dot, scale, V3};
-use crate::pipeline::scene_gpu::{SceneFrame, SrDraw};
+use crate::pipeline::scene_gpu::{SceneFrame, ScenePass, SrDraw, DEFAULT_SCENE_PASSES};
 use crate::pipeline::{DispCfg, FrameParams, Meta, Pipeline};
-use crate::scene::{BuildParams, Item, Rng, SceneState};
+use crate::scene::{BuildParams, RenderState};
 use crate::sr_plan::{self, SrCfg, SrTracker};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use unr_render::aov::{Aov, Overlay};
+use unr_render::graph::{self, Graph, ModelCaps};
+use unr_runtime::Engine;
+use unr_script::builder::{self, BuilderState, Item, PopulateCfg, Rng};
 
 pub use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
 pub const EL_MAX: f64 = 88.0;
@@ -75,6 +79,9 @@ struct Pending {
     w: u32,
     h: u32,
     info: Info,
+    /// the debug view to paint onto this frame's image when it comes back (scene mode; the plan belongs to THIS frame, not to the one
+    /// being planned by the time the image is shown)
+    overlay: Option<Overlay>,
 }
 
 /// A finished frame, packed 0x00RRGGBB.
@@ -152,9 +159,18 @@ pub struct Session {
     pub fps: f64,
     pub gpu_ms: f32,
     pub last_info: String,
-    /// scene mode: first-person world of placed neural assets (see scene.rs)
-    pub world: SceneState,
+    /// scene mode: the engine (world, scripts, input, time, scene file) and what is drawn from it (resident assets, sprite cache, pass
+    /// budget). The player, the camera and the editor tool are scripts and entities of `engine.world`.
+    pub engine: Engine,
+    pub scene: RenderState,
+    /// settings of the random population (Populate in the scene panel)
+    pub populate: PopulateCfg,
     pub scene_mode: bool,
+    /// scene mode: the render graph validated against this model when scene mode was entered; the scene renderer runs its passes
+    graph: Option<Graph>,
+    /// scene mode: the debug view painted over the picture (`Beauty` = none). Set by the graph's `builtin:aov` pass when scene mode is
+    /// entered, by a script (`engine().render().set_aov`) or by the UI (`set_aov`)
+    pub aov: Aov,
     /// scene mode: every object picks its own network resolution from its size on screen (multires models only)
     pub lod: bool,
     /// network pixels per screen pixel of an object's sprite (1 = sharp 1:1; lower = faster and softer)
@@ -204,11 +220,15 @@ impl Session {
             az: 35.0, el: 20.0, dist: DIST_TRAIN, auto_orbit: false,
             chan: 0, src: 0, snap: false, hold: true, smooth: true, tile: tile.max(64),
             crop: CropMode::Tight, loosen: 0.0, dirty: true,
-            fps: 0.0, gpu_ms: 0.0, last_info: String::new(), world: SceneState::new(), scene_mode: false, lod: true, lod_scale: 1.0,
+            fps: 0.0, gpu_ms: 0.0, last_info: String::new(), engine: Engine::new(), scene: RenderState::new(), populate: PopulateCfg::default(), scene_mode: false, graph: None, aov: Aov::Beauty, lod: true, lod_scale: 1.0,
             sr_cfg: SrCfg::default(), sr_tracker: SrTracker::default(), sr_stats: SrStats::default(),
             sr_sdk_dir: None, sr_error: None, sr_settle: 0,
             pending: None, next_slot: 0, last_tick: now, last_frame: now, scene_key_last: None,
         };
+        // key bindings: `input.kdl` next to Cargo.toml, if there is one (it only lists what differs from the defaults)
+        if let Err(e) = s.engine.load_input_map(&crate::settings::Paths::detect().crate_dir.join("input.kdl")) {
+            eprintln!("[input] {e:#} (using the default bindings)");
+        }
         let c = s.disp_cfg();
         s.pipe.set_display(c)?;
         let (fp, _) = s.make_frame()?;
@@ -296,7 +316,10 @@ impl Session {
     fn present(&mut self, p: Pending) -> Result<Shown> {
         let out = self.pipe.wait_n(p.slot, (p.w * p.h) as usize)?;
         self.gpu_ms = self.gpu_ms * 0.9 + out.gpu_ms * 0.1;
-        let pixels = out.pixels.to_vec();
+        let mut pixels = out.pixels.to_vec();
+        if let Some(o) = &p.overlay {
+            o.paint(&mut pixels);
+        }
         self.last_info = format!(
             "view {} ({:.1}° off{}) src {:?}",
             p.info.view,
@@ -339,7 +362,7 @@ impl Session {
         self.next_slot ^= 1;
         self.pipe.submit(&fp, slot)?;
         let (w, h) = self.disp_cfg().size();
-        let cur = Pending { slot, w, h, info };
+        let cur = Pending { slot, w, h, info, overlay: None };
         let shown = if sync {
             let stale = self.flush()?;
             drop(stale);
@@ -366,31 +389,31 @@ impl Session {
     /// `ensure_resident`, but the assets in `keep` are never freed to make room (they may not be placed yet, so nothing else says
     /// they are in use).
     pub fn ensure_resident_keep(&mut self, name: &str, keep: &[String]) -> Result<()> {
-        if self.world.hosts.contains_key(name) && self.pipe.has_resident(name) {
+        if self.scene.hosts.contains_key(name) && self.pipe.has_resident(name) {
             return Ok(());
         }
         let _ = self.flush()?;
-        if self.world.hosts.len() >= MAX_RESIDENT {
+        if self.scene.hosts.len() >= MAX_RESIDENT {
             // free assets nothing uses
-            let mut used: Vec<String> = self.world.names_used();
+            let mut used: Vec<String> = self.engine.assets_used();
             used.extend(keep.iter().cloned());
-            if let Item::Asset(n) = &self.world.item {
+            if let Item::Asset(n) = &BuilderState::read(&self.engine.world).item {
                 used.push(n.clone());
             }
-            let unused: Vec<String> = self.world.hosts.keys().filter(|k| !used.contains(k)).cloned().collect();
+            let unused: Vec<String> = self.scene.hosts.keys().filter(|k| !used.contains(k)).cloned().collect();
             for n in unused {
                 self.pipe.drop_resident(&n);
-                self.world.hosts.remove(&n);
-                self.world.sprites.drop_asset(&n);
+                self.scene.hosts.remove(&n);
+                self.scene.sprites.drop_asset(&n);
             }
-            if self.world.hosts.len() >= MAX_RESIDENT {
+            if self.scene.hosts.len() >= MAX_RESIDENT {
                 bail!("scene mode keeps at most {MAX_RESIDENT} different assets in memory; remove all placed copies of one first");
             }
         }
         let mut a = asset::load_asset(name, &self.dirs.cache_dir, &self.dirs.data_root, &self.dirs.calib_dir, self.meta.src_res(), self.meta.fov_rad)?;
         self.pipe.add_resident(&a)?;
         a.raw = Vec::new(); // the pixels live on the GPU now
-        self.world.hosts.insert(name.to_string(), a);
+        self.scene.hosts.insert(name.to_string(), a);
         self.dirty = true;
         Ok(())
     }
@@ -399,14 +422,14 @@ impl Session {
     /// The assets come from a random subset of the cache: the ones already placed (when the scene is kept) topped up with random
     /// ones, at most `variety`, because only MAX_RESIDENT different assets fit in VRAM (and the selected item stays resident too).
     pub fn populate(&mut self) -> Result<(usize, usize)> {
-        let cfg = self.world.populate.clone();
+        let cfg = self.populate.clone();
         let wanted: usize = cfg.bands.iter().map(|b| b.count).sum();
         if wanted == 0 {
             return Ok((0, 0));
         }
         let _ = self.flush()?;
         if cfg.clear_first {
-            self.world.clear_objects();
+            builder::clear_objects(&mut self.engine.world);
         }
         let seed = if cfg.seed != 0 {
             cfg.seed
@@ -414,8 +437,9 @@ impl Session {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         };
         let mut rng = Rng::new(seed);
-        let mut pool: Vec<String> = self.world.names_used();
-        let reserve = match &self.world.item {
+        let mut pool: Vec<String> = self.engine.assets_used();
+        let st = BuilderState::read(&self.engine.world);
+        let reserve = match &st.item {
             Item::Asset(n) if !n.is_empty() && !pool.contains(n) => 1,
             _ => 0,
         };
@@ -442,15 +466,41 @@ impl Session {
         if loaded.is_empty() {
             return Err(first_err.unwrap_or_else(|| anyhow::anyhow!("no assets to populate the scene with")));
         }
-        let placed = self.world.populate_objects(&cfg, &loaded, &mut rng);
+        let ext = self.scene.extents();
+        let placed = builder::populate_objects(&mut self.engine.world, &ext, &cfg, st.scale, &loaded, &mut rng);
         self.dirty = true;
         Ok((placed, wanted))
     }
 
-    pub fn enter_scene(&mut self) -> Result<()> {
-        if self.pipe.is_signature() {
-            bail!(crate::pipeline::scene_gpu::SIG_SCENE_MSG);
+    /// Saves the scene as a `.uscn` file (`SceneState::save`: the file the scene came from is edited in place).
+    pub fn save_scene(&mut self, path: &Path) -> Result<unr_runtime::SaveReport> {
+        self.engine.save(path)
+    }
+
+    /// Loads a scene (`.uscn`; an old `.json` goes through the importer), makes the assets it needs resident and runs its scatter
+    /// generators. Returns the file that was read and the problems that did not stop the load (an asset that would not load, ...).
+    pub fn load_scene(&mut self, path: &Path) -> Result<(PathBuf, Vec<String>)> {
+        let _ = self.flush()?;
+        let names = self.engine.load(path)?;
+        self.scene.sprites = Default::default();
+        let mut warnings = Vec::new();
+        for n in &names {
+            if let Err(e) = self.ensure_resident_keep(n, &names) {
+                warnings.push(format!("{n}: {e:#}"));
+            }
         }
+        if let Err(e) = self.engine.run_pending_generators(&self.scene.extents()) {
+            warnings.push(format!("scatter: {e:#}"));
+        }
+        self.dirty = true;
+        Ok((unr_runtime::scene_load_path(path), warnings))
+    }
+
+    pub fn enter_scene(&mut self) -> Result<()> {
+        // the render graph says what the scene renderer runs and whether this model can do it (a signature model cannot: `ModelCaps`)
+        let graph = self.load_graph()?;
+        self.aov = graph.aov();
+        self.graph = Some(graph);
         let _ = self.flush()?;
         let cur = self.host.name.clone();
         self.ensure_resident(&cur)?;
@@ -459,12 +509,69 @@ impl Session {
             // initialise every resolution the LOD may pick now, not in the middle of the first frames
             self.pipe.warm_resolutions(&rs)?;
         }
-        if matches!(&self.world.item, Item::Asset(n) if n.is_empty()) {
-            self.world.select(Item::Asset(cur));
+        let mut st = BuilderState::read(&self.engine.world);
+        if matches!(&st.item, Item::Asset(n) if n.is_empty()) {
+            st.select(Item::Asset(cur));
+            BuilderState::write(&mut self.engine.world, st);
         }
         self.scene_mode = true;
         self.dirty = true;
         Ok(())
+    }
+
+    /// The render graph of scene mode: `graphs/default.ugraph` next to Cargo.toml when there is one, else the built-in default. A graph
+    /// that does not parse, or does not suit the model, is an error (naming the file when it came from one).
+    fn load_graph(&self) -> Result<Graph> {
+        let file = crate::settings::Paths::detect().crate_dir.join("graphs").join("default.ugraph");
+        let (text, from_file) = match std::fs::read_to_string(&file) {
+            Ok(t) => (t, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (graph::DEFAULT_GRAPH.to_string(), false),
+            Err(e) => bail!("{}: {e}", file.display()),
+        };
+        graph::parse(&text, ModelCaps::of(&self.meta)).map_err(|e| if from_file { anyhow!("{}: {e}", file.display()) } else { anyhow!(e) })
+    }
+
+    /// The passes of this frame: the graph's enabled passes, with DLSS following the app's DLSS setting (see
+    /// `Graph::scene_passes_with_superres`).
+    fn scene_pass_list(&self) -> Vec<ScenePass> {
+        match &self.graph {
+            Some(g) => g.scene_passes_with_superres(self.sr_cfg.enabled),
+            None => DEFAULT_SCENE_PASSES.to_vec(),
+        }
+    }
+
+    /// The render graph of scene mode (None until the scene was entered).
+    pub fn graph(&self) -> Option<&Graph> {
+        self.graph.as_ref()
+    }
+
+    /// Switches one pass on or off. An edit that breaks the graph is refused and the running graph stays.
+    pub fn set_pass(&mut self, pass: &str, on: bool) -> Result<()> {
+        let Some(g) = &self.graph else { return Ok(()) };
+        let models = graph::ModelSet::single(ModelCaps::of(&self.meta));
+        let next = g.edited(&[graph::Edit::Enable { pass: pass.to_string(), on }], &models).map_err(|e| anyhow!(e))?;
+        self.graph = Some(next);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Shows a debug view over the scene (`Aov::Beauty` = the normal picture).
+    pub fn set_aov(&mut self, aov: Aov) {
+        if aov != self.aov {
+            self.aov = aov;
+            self.dirty = true;
+        }
+    }
+
+    /// Switches the debug view when a script asked for one (`engine().render().set_aov(..)`); a name that is not a view is reported on
+    /// the HUD.
+    fn apply_aov_request(&mut self) {
+        if let Some(name) = self.engine.take_aov_request() {
+            match Aov::parse(&name) {
+                Ok(a) => self.set_aov(a),
+                Err(e) => self.engine.say(e),
+            }
+        }
     }
 
     pub fn exit_scene(&mut self) -> Result<()> {
@@ -498,12 +605,13 @@ impl Session {
         let mut cands = Vec::new();
         let n = frame.objs.len();
         for (idx, o) in frame.objs.iter().enumerate() {
-            if o.key == crate::scene::GHOST_KEY {
-                continue; // the placement ghost never uses SR
+            // the translucent placement preview never uses SR
+            if o.rec[13] < 1.0 {
+                continue;
             }
             // an object that fills the whole view has an infinite span: it needs the full window
             let span = if o.span_px.is_finite() { o.span_px } else { bp.w.max(bp.h) as f64 };
-            if let Some(job) = sr_plan::plan_object(&bp.res_list, span, bp.lod_scale, &self.sr_cfg, self.sr_tracker.was_sr(o.key)) {
+            if let Some(job) = sr_plan::plan_object_mode(&bp.res_list, span, bp.lod_scale, &self.sr_cfg, self.sr_tracker.was_sr(o.key), o.sr_mode) {
                 // a cached sprite from before the object grew has fewer pixels than the native cap: it is re-rendered at the cap first
                 if live && o.res != native_cap {
                     continue;
@@ -566,13 +674,15 @@ impl Session {
             w, h, h_full: self.meta.h_full(), k: self.meta.k, multires: self.multires, res: self.pipe.res, src_res: self.pipe.src_res,
             res_list: self.scene_ladder(), lod_scale: self.lod_scale as f64,
         };
-        let frame = self.world.build_frame(&bp);
+        let frame = self.scene.build_frame(&self.engine.world, &bp);
         self.ensure_sr();
         let mut frame = frame;
         self.plan_sr(&mut frame, &bp);
+        let overlay = Overlay::plan(self.aov, &frame);
         let slot = self.next_slot;
         self.next_slot ^= 1;
-        self.pipe.render_scene(&frame, slot)?;
+        let passes = self.scene_pass_list();
+        self.pipe.render_scene_passes(&frame, slot, &passes)?;
         self.sr_stats.drawn = self.pipe.sr_drawn();
         if let Some(e) = self.pipe.sr_error() {
             self.sr_error = Some(e);
@@ -580,24 +690,24 @@ impl Session {
         {
             // remember which sprites the GPU now holds, so the next frames can skip the network for objects that did not change
             let pipe = &self.pipe;
-            self.world.commit_sprites(&frame, |s| pipe.sprite_filled(s));
+            self.scene.commit_sprites(&frame, |s| pipe.sprite_filled(s));
         }
-        let cur = Pending { slot, w, h, info: Info { view: -1, offset: 0.0, sources: Vec::new() } };
+        let cur = Pending { slot, w, h, info: Info { view: -1, offset: 0.0, sources: Vec::new() }, overlay };
         let shown = match self.pending.replace(cur) {
             Some(prev) => Some(self.present(prev)?),
             None => None,
         };
         // what this frame cost: building it, issuing it, and waiting for the previous frame's GPU work (not vsync, not the UI)
         let work_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
-        self.world.adapt_pass_budget(work_ms, frame.deferred);
+        self.scene.adapt_pass_budget(work_ms, frame.deferred);
         let mut hist: BTreeMap<usize, usize> = BTreeMap::new();
         for o in &frame.objs {
             *hist.entry(o.res).or_insert(0) += 1;
         }
         let lod = hist.iter().map(|(r, n)| format!("{n}x{r}")).collect::<Vec<_>>().join(" ");
         let rendered = frame.objs.iter().filter(|o| !o.reuse).count();
-        let cap = if self.world.frame_ms_target > 0.0 { format!(" / max {:.0}", self.world.frame_ms_target) } else { String::new() };
-        self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.world.work_ms, cap, self.world.light_count());
+        let cap = if self.scene.frame_ms_target > 0.0 { format!(" / max {:.0}", self.scene.frame_ms_target) } else { String::new() };
+        self.last_info = format!("{} objects drawn [{}px], {} network passes ({} deferred), {:.1}{} ms, {} light blocks", frame.objs.len(), lod, rendered, frame.deferred, self.scene.work_ms, cap, self.engine.light_count());
         if self.sr_cfg.enabled && self.sr_stats.wanting > 0 {
             let verb = if self.sr_stats.drawn > 0 { "use" } else { "would use" };
             self.last_info += &format!(", {} object(s) past the native {} px {verb} DLSS SR ({} drawn)", self.sr_stats.using, self.sr_stats.native_cap, self.sr_stats.drawn);
@@ -623,7 +733,7 @@ impl Session {
     fn scene_key(&self, w: u32, h: u32) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
-        (w, h, self.meta.k, self.multires, self.pipe.res, self.pipe.src_res, self.lod, self.lod_scale.to_bits(), self.scene_ladder(), self.world.fingerprint()).hash(&mut hs);
+        (w, h, self.meta.k, self.multires, self.pipe.res, self.pipe.src_res, self.lod, self.lod_scale.to_bits(), self.scene_ladder(), self.aov, self.scene.fingerprint(&self.engine.world)).hash(&mut hs);
         hs.finish()
     }
 
@@ -632,6 +742,7 @@ impl Session {
     /// Returns (frame to show, whether a frame was submitted). After a submit, call again once more: the pipeline hands back
     /// frame N-1 first, and the next call (unchanged state) flushes frame N.
     pub fn render_scene_on_demand(&mut self, w: u32, h: u32) -> Result<(Option<Shown>, bool)> {
+        self.apply_aov_request();
         let key = self.scene_key(w, h);
         if !self.dirty && self.scene_key_last == Some(key) {
             return Ok((self.flush()?, false));

@@ -8,6 +8,7 @@ use unr_render::{scene, sr_plan};
 
 mod gui;
 mod prep;
+mod scene_cli;
 mod session;
 mod settings;
 mod tools;
@@ -40,6 +41,11 @@ enum Cmd {
     Bench(BenchArgs),
     /// Parity check against a frame frozen by tools/dump_reference.py
     Check(CheckArgs),
+    /// Scene files (.uscn): validate, fmt, diff, bake, import-json
+    Scene {
+        #[command(subcommand)]
+        cmd: scene_cli::SceneCmd,
+    },
     /// What DLSS can do on this machine (Super Resolution, Multi Frame Generation, DLSS 5); needs the Streamline DLLs
     #[cfg(all(feature = "dlss", windows))]
     DlssInfo(DlssInfoArgs),
@@ -274,6 +280,7 @@ fn main() -> Result<()> {
                 dump: a.dump,
             })?;
         }
+        Some(Cmd::Scene { cmd }) => scene_cli::run(cmd)?,
         Some(Cmd::Check(a)) => {
             let (mut pipe, meta) = setup(&a.d)?;
             let rm: serde_json::Value = serde_json::from_slice(&std::fs::read(a.reference.join("meta.json"))?)?;

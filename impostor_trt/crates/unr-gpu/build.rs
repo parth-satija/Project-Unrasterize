@@ -8,11 +8,20 @@
 //!   IMPOSTOR_NO_PROGRESS=1   compile the shim without the IProgressMonitor part (no build progress bar / cancel in the GUI)
 use std::{env, path::PathBuf};
 
+#[allow(dead_code)]
+#[path = "src/scene_layout.rs"]
+mod scene_layout;
+
 fn first_env(names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|n| env::var_os(n).map(PathBuf::from))
 }
 
 fn main() {
+    // the scene layout header kernels.cu is compiled with (needed even without TensorRT, so before the early return)
+    println!("cargo:rerun-if-changed=src/scene_layout.rs");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(out.join("scene_layout.h"), scene_layout::header()).expect("writing scene_layout.h");
+
     println!("cargo:rerun-if-changed=csrc/trt_shim.cpp");
     for v in ["TENSORRT_DIR", "TRT_DIR", "CUDA_PATH", "CUDA_HOME", "TRT_LIB_SUFFIX", "IMPOSTOR_NO_TRT", "IMPOSTOR_NO_PROGRESS"] {
         println!("cargo:rerun-if-env-changed={v}");

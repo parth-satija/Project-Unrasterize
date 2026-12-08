@@ -1,12 +1,15 @@
 [workspace]
-members = [".", "crates/unr-math", "crates/unr-world", "crates/unr-assets", "crates/unr-gpu", "crates/unr-render"]
+members = [".", "crates/unr-math", "crates/unr-world", "crates/unr-assets", "crates/unr-scene", "crates/unr-script", "crates/unr-runtime", "crates/unr-gpu", "crates/unr-render"]
 
 # The app (this package: GUI, session, viewer, tools) sits on top of the engine crates:
 #   unr-math    vectors, camera axes, view selection             (no dependencies)
-#   unr-world   entities, components, hierarchy, change ticks    -> unr-math
+#   unr-world   entities, components, hierarchy, change ticks, spatial services -> unr-math
 #   unr-assets  baked asset loading                              -> unr-math
+#   unr-scene   .uscn format (KDL), scatter, builder, importer   -> unr-world, unr-assets, unr-math
+#   unr-script  Behavior, Ctx, script host, input, FirstPersonController, BuilderTool -> unr-world, unr-scene, unr-assets, unr-math
+#   unr-runtime Engine: world + scripts + input + time, scene load / save  -> unr-script, unr-scene, unr-world
 #   unr-gpu     CUDA / TensorRT / DLSS, the only `unsafe`        -> unr-assets, unr-math
-#   unr-render  scene planning (CPU side)                        -> unr-world, unr-gpu, unr-assets, unr-math
+#   unr-render  scene planning (CPU side), sprite cache, governor -> unr-world, unr-scene, unr-gpu, unr-assets, unr-math
 [package]
 name = "impostor_trt"
 version = "0.1.0"
@@ -16,6 +19,10 @@ description = "Rust + TensorRT runner for the neural impostor (replacement for v
 [dependencies]
 unr-math = { path = "crates/unr-math" }
 unr-assets = { path = "crates/unr-assets" }
+unr-world = { path = "crates/unr-world" }
+unr-scene = { path = "crates/unr-scene" }
+unr-script = { path = "crates/unr-script" }
+unr-runtime = { path = "crates/unr-runtime" }
 unr-gpu = { path = "crates/unr-gpu" }
 unr-render = { path = "crates/unr-render" }
 anyhow = "1"
@@ -37,5 +44,7 @@ dlss = ["unr-gpu/dlss"]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# `unwind`, not `abort`: the script host catches a panicking script (catch_unwind) and switches that one script off instead of killing
+# the GPU session (doc 04 section 8). The cost is a little code size.
+panic = "unwind"
 debug = false

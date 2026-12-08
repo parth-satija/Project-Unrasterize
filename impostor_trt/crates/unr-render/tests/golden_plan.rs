@@ -11,12 +11,13 @@
 //! an intended change).
 use std::fmt::Write;
 use unr_assets::asset::{Bounds, HostAsset};
-use unr_render::scene::{BuildParams, Hit, Item, LightBlock, Placed, Scene, SceneState};
-use unr_world::components::{Light, PlayerRig, Transform};
+use unr_render::scene::{BuildParams, LightBlock, Placed, RenderState, Scene};
+use unr_world::components::{Light, NeuralSprite, RenderPolicy, Transform, Transient, GHOST_SLOT_KEY};
 use unr_world::legacy;
+use unr_world::World;
 
-fn fixture() -> SceneState {
-    let mut st = SceneState::new();
+fn fixture_scene() -> (RenderState, Scene) {
+    let mut st = RenderState::new();
     let b = |zmin: f64, zmax: f64, rxy: f64| Bounds { zmin, zmax, rad_xy: rxy, rad: (rxy * rxy + zmax * zmax).sqrt() };
     st.hosts.insert("oak".into(), HostAsset::synthetic("oak", 60, b(-0.9, 1.1, 0.8), 0.5));
     st.hosts.insert("pine".into(), HostAsset::synthetic("pine", 40, b(-1.0, 1.6, 0.5), 0.35));
@@ -43,17 +44,32 @@ fn fixture() -> SceneState {
     sc.fov_deg = 70.0;
     sc.ambient = 0.7;
     sc.fog = 0.01;
-    st.ecs = legacy::import(&sc);
-    st.item = Item::Asset("pine".into());
-    st.aim.target = Some([1.0, 0.0, 0.0]);
-    st.aim.valid = true;
-    st.aim.hit = Some(Hit::Object(st.objects().nth(1).unwrap().0));
-    st
+    (st, sc)
 }
 
-fn move_player(st: &mut SceneState, d: [f64; 3], dyaw: f64) {
-    let rig = *st.ecs.resource::<PlayerRig>().unwrap();
-    st.ecs.modify::<Transform>(rig.player, |t| {
+/// What the editor tool used to keep in `SceneState` (selected item, crosshair) is now plain entities and policies: the aimed object
+/// carries a highlight tint, the placement ghost is a translucent `Transient` entity spawned last with its own cache key and priority.
+fn finish(st: RenderState, mut world: World) -> (RenderState, World) {
+    let aimed = world.query::<NeuralSprite>().nth(1).unwrap().0;
+    world.insert(aimed, RenderPolicy { tint_add: [0.10, 0.10, 0.16], ..RenderPolicy::default() });
+    let zmin = st.bounds("pine").zmin;
+    let g = world.spawn();
+    world.insert(g, Transient);
+    world.insert(g, Transform { position: [1.0, 0.0, -zmin], yaw: 0.0, pitch: 0.0, scale: 1.0 });
+    world.insert(g, NeuralSprite { asset: "pine".into() });
+    world.insert(g, RenderPolicy { tint_add: [0.0, 0.04, 0.10], alpha: 0.55, priority: 1.0, slot_key: Some(GHOST_SLOT_KEY), ..RenderPolicy::default() });
+    (st, world)
+}
+
+fn fixture() -> (RenderState, World) {
+    let (st, sc) = fixture_scene();
+    finish(st, legacy::import(&sc))
+}
+
+fn move_player(world: &mut World, d: [f64; 3], dyaw: f64) {
+    let cam = unr_world::pose::active_camera(world).unwrap();
+    let body = unr_world::pose::root_of(world, cam);
+    world.modify::<Transform>(body, |t| {
         for i in 0..3 {
             t.position[i] += d[i];
         }
@@ -85,8 +101,8 @@ fn hex(v: &[f32]) -> String {
     out.join(" ")
 }
 
-fn dump(out: &mut String, title: &str, st: &SceneState, bp: &BuildParams) -> unr_gpu::pipeline::scene_gpu::SceneFrame {
-    let f = st.build_frame(bp);
+fn dump(out: &mut String, title: &str, st: &RenderState, world: &World, bp: &BuildParams) -> unr_gpu::pipeline::scene_gpu::SceneFrame {
+    let f = st.build_frame(world, bp);
     writeln!(out, "== {title}: {}x{}, {} objects, deferred {}", f.w, f.h, f.objs.len(), f.deferred).unwrap();
     let head = hex(&f.head);
     if !out.contains(&head) {
@@ -101,29 +117,49 @@ fn dump(out: &mut String, title: &str, st: &SceneState, bp: &BuildParams) -> unr
     f
 }
 
-#[test]
-fn scene_plan_matches_golden() {
-    let mut st = fixture();
+fn run_plan((mut st, mut world): (RenderState, World)) -> String {
     let bp = BuildParams { w: 640, h: 360, h_full: (0.8f64 / 2.0).tan(), k: 3, multires: true, res: 128, src_res: 256, res_list: vec![32, 48, 64, 96, 128, 192, 256], lod_scale: 1.0 };
     let mut out = String::new();
-    let f1 = dump(&mut out, "frame 1 (all sprites new)", &st, &bp);
+    let f1 = dump(&mut out, "frame 1 (all sprites new)", &st, &world, &bp);
     st.commit_sprites(&f1, |_| true);
     // a frame for the sprites the pass budget deferred
-    let f = dump(&mut out, "settle 0", &st, &bp);
+    let f = dump(&mut out, "settle 0", &st, &world, &bp);
     st.commit_sprites(&f, |_| true);
-    move_player(&mut st, [0.01, 0.0, 0.0], 0.0);
-    let f = dump(&mut out, "moved 1 cm", &st, &bp);
+    move_player(&mut world, [0.01, 0.0, 0.0], 0.0);
+    let f = dump(&mut out, "moved 1 cm", &st, &world, &bp);
     st.commit_sprites(&f, |_| true);
-    move_player(&mut st, [0.0, 0.6, 0.0], 0.3);
-    let f = dump(&mut out, "moved 0.6 m and turned", &st, &bp);
+    move_player(&mut world, [0.0, 0.6, 0.0], 0.3);
+    let f = dump(&mut out, "moved 0.6 m and turned", &st, &world, &bp);
     st.commit_sprites(&f, |_| true);
-    let first_light = st.ecs.query::<Light>().next().unwrap().0;
-    st.ecs.despawn(first_light);
-    st.aim.hit = None;
-    dump(&mut out, "light removed, no aim", &st, &bp);
+    let first_light = world.query::<Light>().next().unwrap().0;
+    world.despawn(first_light);
+    let aimed = world.query::<NeuralSprite>().nth(1).unwrap().0;
+    world.remove::<RenderPolicy>(aimed);
+    dump(&mut out, "light removed, no aim", &st, &world, &bp);
+    out
+}
 
+#[test]
+fn scene_plan_matches_golden() {
+    check_golden(run_plan(fixture()), true);
+}
+
+/// Phase 3 exit check: the same scene taken `scene.json` -> `.uscn` text -> loaded must give exactly the recorded plan.
+#[test]
+fn uscn_round_trip_matches_golden() {
+    let (st, sc) = fixture_scene();
+    let loader = unr_scene::SceneLoader::new();
+    // the phase-3 scene.json has the player only as data: the importer writes the controller script into the .uscn
+    let json = serde_json::to_string(&sc).unwrap();
+    let doc = unr_scene::import_json::import_json(&json, &loader.registry, "golden").unwrap();
+    let text = doc.to_text().unwrap();
+    let loaded = loader.load_str(text, None).unwrap();
+    check_golden(run_plan(finish(st, loaded.world)), false);
+}
+
+fn check_golden(out: String, may_write: bool) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/scene_plan.txt");
-    if std::env::var_os("UPDATE_GOLDEN").is_some() || !path.exists() {
+    if may_write && (std::env::var_os("UPDATE_GOLDEN").is_some() || !path.exists()) {
         std::fs::write(&path, &out).unwrap();
         eprintln!("wrote {}", path.display());
         return;

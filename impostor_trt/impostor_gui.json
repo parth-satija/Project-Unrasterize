@@ -23,7 +23,7 @@
   "dynamic_res": true,
   "dynamic_min": 32,
   "scene_scale": 0.62,
-  "scene_file": "D:\\project\\impostor_trt\\scene.json",
+  "scene_file": "D:\\project\\impostor_trt\\scenes\\ijkl_demo.uscn",
   "vsync": false,
   "dlss_sdk_dir": "",
   "dlss_sr": true,

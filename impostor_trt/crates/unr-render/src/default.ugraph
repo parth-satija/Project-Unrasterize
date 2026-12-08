@@ -1,0 +1,36 @@
+// Today's fixed scene pipeline as a graph (doc 03 section 2).
+render-graph "default" {
+    output width=1280 height=720 scale=0.6 max-pixels=2073600
+
+    resource "scene_color" format="rgba16f"
+    resource "scene_z" format="r32f"
+
+    pass "base" kind="builtin:base" {
+        sky #true
+        floor #true
+        light-cubes #true
+    }
+
+    pass "sprites" kind="neural:sprite" after="base" {
+        model "default"
+        cache {
+            tolerance-deg 0.5
+            slots 256
+        }
+    }
+
+    pass "superres" kind="neural:superres" after="sprites" enabled=#false {
+        max-objects 4
+        enter-ratio 1.15
+        exit-ratio 1.05
+        max-ratio 3.0
+    }
+
+    pass "composite" kind="builtin:composite" after="superres" {
+        lighting #true
+        max-lights 8
+        fog #true
+    }
+
+    pass "present" kind="builtin:present" after="composite"
+}

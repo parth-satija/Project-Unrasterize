@@ -1,0 +1,62 @@
+// Example scene: one neural asset you drive with I / J / K / L.
+//
+//   I = +Y (away from you)   K = -Y (toward you)   L = +X (right)   J = -X (left)
+//
+// You spawn at (0, -7) facing +Y, so the rover starts straight ahead of you. WASD + mouse still walk the camera around as usual.
+// The movement comes from the `IjklMover` script (crates/unr-script/src/ijkl_mover.rs); its keys are the `ijkl_forward` and
+// `ijkl_right` actions, which `input.kdl` can rebind like any other.
+scene "ijkl_demo" {
+  format 1
+  units "metres" up="z"
+
+  environment {
+    ambient 0.6
+    fog density=0.008
+    sky "gradient" zenith="#4a7bd0" horizon="#cfe3ff"
+    floor "plane" z=0.0 color="#6b7b52"
+  }
+
+  // ---- the camera and the player (same setup as the forest test scene) ----
+  entity "main_camera" uid=0x0001 {
+    Transform { position 0.0 0.0 1.7; pitch (deg)-5 }
+    Camera "perspective" fov=(deg)75 near=0.05 far=250.0
+  }
+
+  entity "player" uid=0x0002 {
+    Transform { position 0.0 -7.0 0.0; yaw (deg)90 }
+    Collider "capsule" radius=0.3 height=1.8
+    Children ref="main_camera"
+    Script "FirstPersonController" {
+      eye-height 1.7
+      walk-speed 3.2
+      sprint-speed 6.5
+    }
+  }
+
+  // ---- the asset that moves with IJKL ----
+  // No Collider on purpose: it is moved by a script, and the player should be able to walk up to it and around it freely.
+  entity "rover" uid=0x0010 {
+    Transform { position 0.0 0.0 0.0 }
+    NeuralSprite asset="asset7"
+    Script "IjklMover" speed=4.0 limit=20.0
+  }
+
+  // ---- things to compare it against ----
+  // A second asset that stays put, so you can see the rover moving relative to something.
+  entity "landmark" uid=0x0011 {
+    Transform { position 4.0 3.0 0.0; yaw (deg)30 }
+    NeuralSprite asset="asset12"
+    Collider "cylinder" from-asset-bounds=#true
+  }
+
+  // A light block next to the start, to check the rover is lit with the network's predicted normals.
+  entity "lamp" uid=0x0012 {
+    Transform { position -2.0 3.0 1.6 }
+    Light "cube" size=0.4 {
+      color 1.0 0.82 0.55
+      intensity 1.2
+      range 12.0
+    }
+    Collider "box" half=0.24
+  }
+}

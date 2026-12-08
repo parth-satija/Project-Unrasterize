@@ -1,0 +1,67 @@
+// Forest test scene: hand-edited, so it carries comments in every style.
+scene "forest" {
+  format 1
+  units "metres" up="z"
+
+  environment {
+    ambient 0.6
+    fog density=0.008          // thin haze
+    sky "gradient" zenith="#4a7bd0" horizon="#cfe3ff"
+    floor "plane" z=0.0 color="#6b7b52"
+  }
+
+  render-graph "graphs/default.ugraph"        // or an inline `render-graph { ... }` block
+
+  /* ---- reusable templates ---- */
+  prefab "oak" {
+    Tags "tree" "static"
+    NeuralSprite asset="oak_12"
+    Collider "cylinder" from-asset-bounds=#true
+    Script "Sway" amplitude=0.02 speed=0.7
+  }
+
+  prefab "lamp" {
+    Light "cube" size=0.4 {
+      color 1.0 0.82 0.55
+      intensity 1.2
+      range 12.0
+    }
+    Collider "box" half=0.24
+  }
+
+  // ---- entities ----
+  entity "main_camera" uid=0x0001 {
+    Transform { position 0.0 0.0 1.7; pitch (deg)-5 }
+    Camera "perspective" fov=(deg)75 near=0.05 far=250.0
+  }
+
+  entity "player" uid=0x0002 {
+    Transform { position 0.0 -7.0 0.0; yaw (deg)90 }
+    Collider "capsule" radius=0.3 height=1.8
+    Children ref="main_camera"
+    Script "FirstPersonController" {
+      eye-height 1.7
+      walk-speed 3.2
+    }
+  }
+
+  instance "oak" name="oak_01" uid=0x0010 {
+    Transform { position 4.0 12.5 0.0; yaw (deg)30; scale 1.2 }
+  }
+
+  /- instance "oak" name="oak_disabled" uid=0x0011 {
+    Transform { position 9.0 9.0 0.0 }
+  }
+
+  instance "lamp" name="lamp_porch" uid=0x0012 {
+    Transform { position -2.0 3.0 1.6 }
+    Light { intensity 2.0 }                     // override one field only
+  }
+
+  scatter "woods" seed=42 {
+    prefab "oak"
+    avoid tag="player"
+    band "near"   count=5  { distance 4.0 10.0 }
+    size-variation 0.25
+  }
+}

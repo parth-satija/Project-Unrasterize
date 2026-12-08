@@ -1,0 +1,9 @@
+# GPU frame hashes of the scene walk in tests/gpu_frame_hash.rs (FNV-1a over the packed pixels).
+# Valid only for this GPU, driver and engine file; re-record with UPDATE_GOLDEN=1 after an intended change.
+gpu NVIDIA GeForce RTX 5070 Laptop GPU
+engine models__s50k_a60_r2/ema_k3_fp16_rdyn.engine
+assets asset1 asset2 asset3
+frame new a4faca2c9c6cb07d 640x360
+frame moved_1cm ab1921296bd43e6f 640x360
+frame moved_turned e7d7c8e2aa4ba0fd 640x360
+frame light_removed 0609e59116e7a80d 640x360

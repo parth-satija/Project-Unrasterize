@@ -22,7 +22,10 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 mod dlss_ui;
+mod editor_ui;
+mod gizmo;
 mod scene_ui;
+mod theme;
 
 const GOOD: Color32 = Color32::from_rgb(110, 200, 130);
 const WARN: Color32 = Color32::from_rgb(230, 180, 80);
@@ -39,7 +42,10 @@ pub fn run() -> Result<()> {
         vsync: settings.vsync,
         ..Default::default()
     };
-    eframe::run_native("impostor_trt", opts, Box::new(move |_cc| Ok(Box::new(GuiApp::new(paths, settings)))))
+    eframe::run_native("impostor_trt", opts, Box::new(move |cc| {
+        theme::apply(&cc.egui_ctx);
+        Ok(Box::new(GuiApp::new(paths, settings)))
+    }))
         .map_err(|e| anyhow::anyhow!("GUI failed: {e}"))
 }
 
@@ -139,6 +145,7 @@ struct GuiApp {
     /// scene mode mouse capture: 0 = free cursor, 1 = just captured, 2 = looking around
     look: u8,
     dlss: dlss_ui::DlssUi,
+    editor: editor_ui::EditorUi,
 }
 
 fn trt_label(v: i32) -> String {
@@ -180,6 +187,7 @@ impl GuiApp {
             dialog: None,
             look: 0,
             dlss: Default::default(),
+            editor: Default::default(),
             paths,
             settings,
         };
@@ -720,7 +728,7 @@ impl GuiApp {
                 }
                 EnvState::Bad(m) => {
                     ui.label(RichText::new("Python not usable").color(BAD)).on_hover_text(m.as_str());
-                    ui.weak("(see Advanced)");
+                    ui.weak("(see Settings)");
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1074,7 +1082,7 @@ impl GuiApp {
         let mut row = |ui: &mut egui::Ui, label: &str, val: &mut String, kind: DialogKind| {
             ui.label(label);
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::TextEdit::singleline(val).desired_width(ui.available_width() - 70.0)).changed();
+                changed |= ui.add(egui::TextEdit::singleline(val).desired_width(ui.available_width() - 90.0)).changed();
                 if ui.button("Browse").clicked() {
                     browse = Some(kind);
                 }
@@ -1110,7 +1118,7 @@ impl GuiApp {
             return;
         }
         if self.session.as_ref().map_or(false, |s| s.scene_mode) {
-            ui.weak("Scene mode is on: the orbit controls are hidden (see 4  Scene).");
+            ui.weak("Scene mode is on: the orbit controls are hidden (see the Scene tab).");
             return;
         }
         let mut errs: Vec<anyhow::Error> = Vec::new();
@@ -1287,11 +1295,11 @@ impl GuiApp {
             });
             ui.horizontal(|ui| {
                 ui.label("python");
-                env_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.python_wsl).hint_text("e.g. /mnt/d/project/.venv/bin/python").desired_width(ui.available_width() - 8.0)).changed();
+                env_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.python_wsl).hint_text("e.g. /mnt/d/project/.venv/bin/python").desired_width(ui.available_width() - 16.0)).changed();
             });
         } else {
             ui.horizontal(|ui| {
-                env_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.python).hint_text("python").desired_width(ui.available_width() - 70.0)).changed();
+                env_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.python).hint_text("python").desired_width(ui.available_width() - 90.0)).changed();
                 if ui.button("Browse").clicked() {
                     self.open_dialog(DialogKind::Python);
                 }
@@ -1326,7 +1334,7 @@ impl GuiApp {
         ui.checkbox(&mut self.force_rebuild, "Rebuild everything next time (ignore cache)");
         ui.horizontal(|ui| {
             ui.label("engine cache");
-            ch |= ui.add(egui::TextEdit::singleline(&mut self.settings.engines_dir).desired_width(ui.available_width() - 70.0)).changed();
+            ch |= ui.add(egui::TextEdit::singleline(&mut self.settings.engines_dir).desired_width(ui.available_width() - 90.0)).changed();
             if ui.button("Browse").clicked() {
                 self.open_dialog(DialogKind::EnginesDir);
             }
@@ -1354,7 +1362,7 @@ impl GuiApp {
             ui.add_space(ui.available_height() * 0.28);
             ui.heading("Neural impostor viewer");
             ui.add_space(8.0);
-            ui.label("1. Choose a checkpoint on the left (a .pt from train_neural_impostor.py or train_neural_texture_geometry.py, standard or multires).");
+            ui.label("1. Choose a checkpoint in the Model tab on the right (a .pt from train_neural_impostor.py or train_neural_texture_geometry.py, standard or multires).");
             ui.label("2. Press the big button. Missing ONNX files and TensorRT engines are built for you.");
             ui.label("3. Orbit with the mouse, scroll to dolly, double-click to reset.");
             ui.add_space(10.0);
@@ -1396,7 +1404,6 @@ impl GuiApp {
         let tile_setting = self.settings.tile;
         let mut failure: Option<anyhow::Error> = None;
         let mut shown: Option<Shown> = None;
-        let status;
         {
             let Some(s) = self.session.as_mut() else { return };
             let (cols, rows) = session::layout(s.chan, s.src);
@@ -1420,7 +1427,6 @@ impl GuiApp {
                     ctx.request_repaint();
                 }
             }
-            status = s.status();
         }
         if let Some(e) = failure {
             self.fail_session(e);
@@ -1428,6 +1434,7 @@ impl GuiApp {
         }
         if let Some(sh) = shown {
             upload(&ctx, &mut self.tex, &mut self.tex_size, sh);
+            ctx.request_repaint(); // the stats bar was drawn before this frame arrived
         }
         let Some(tex) = &self.tex else { return };
         let (w, h) = self.tex_size;
@@ -1460,13 +1467,6 @@ impl GuiApp {
                 }
             }
         }
-
-        // overlay
-        let painter = ui.painter_at(r.rect);
-        let galley = painter.layout_no_wrap(status, egui::FontId::monospace(12.0), Color32::WHITE);
-        let box_rect = egui::Rect::from_min_size(r.rect.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(12.0, 8.0));
-        painter.rect_filled(box_rect, 4.0, Color32::from_black_alpha(165));
-        painter.galley(box_rect.min + egui::vec2(6.0, 4.0), galley, Color32::WHITE);
     }
 }
 
@@ -1534,32 +1534,7 @@ impl eframe::App for GuiApp {
             });
         }
 
-        if self.show_log {
-            egui::TopBottomPanel::bottom("log").resizable(true).default_height(170.0).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Log").strong());
-                    if ui.small_button("Clear").clicked() {
-                        self.log.clear();
-                    }
-                });
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    for l in &self.log {
-                        ui.label(RichText::new(l.as_str()).monospace().size(11.5));
-                    }
-                });
-            });
-        }
-
-        egui::SidePanel::left("side").resizable(true).default_width(370.0).min_width(320.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::CollapsingHeader::new(RichText::new("1  Model").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_model(ui));
-                egui::CollapsingHeader::new(RichText::new("2  Data").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_data(ui));
-                egui::CollapsingHeader::new(RichText::new("3  View").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_view(ui));
-                egui::CollapsingHeader::new(RichText::new("4  Scene").strong().size(15.0)).default_open(true).show(ui, |ui| self.ui_scene_panel(ui));
-                egui::CollapsingHeader::new(RichText::new("5  DLSS").strong().size(15.0)).default_open(false).show(ui, |ui| self.ui_dlss_panel(ui));
-                egui::CollapsingHeader::new(RichText::new("Advanced").strong().size(15.0)).default_open(false).show(ui, |ui| self.ui_advanced(ui));
-            });
-        });
+        self.ui_layout(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| self.ui_central(ui));
         // leaving scene mode (or closing the model) must give the mouse back

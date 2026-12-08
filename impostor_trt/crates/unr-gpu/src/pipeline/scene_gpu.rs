@@ -3,9 +3,10 @@
 //! * Resident assets: several assets live in VRAM at once (own raw / normal / depth / pose buffers). Rendering an object
 //!   just re-points the pipeline's cached device pointers (`Ptrs`) at that asset's buffers, so the unchanged warp kernels
 //!   and the unchanged TensorRT engine render it. No copies, no engine re-binding.
-//! * `render_scene`: per frame: base pass (sky / floor / light cubes) -> for every visible object, far to near:
-//!   [only when its sprite is stale: params upload, clear, splat, close, warp, TensorRT, copy into the object's sprite slot;
-//!   always: `k_sprite` composite] -> present. Executed eagerly (not as a
+//! * `render_scene`: per frame, a list of pass executors (`ScenePass`, default order `DEFAULT_SCENE_PASSES`): base pass (sky / floor /
+//!   light cubes) -> sprite pass [for every object whose sprite is stale: params upload, clear, splat, close, warp, TensorRT, copy into the
+//!   object's sprite slot; DLSS SR right after, when allowed] -> composite (`k_sprite`, every object far to near from its slot) -> present.
+//!   Executed eagerly (not as a
 //!   CUDA graph) because the number of objects and their assets change every frame.
 use super::sr_backend::{SrBuffers, SrRuntime, SR_STRIDE};
 use super::{cfg1d, dp, FrameParams, Pinned, Pipeline, MAX_HOLE_ITERS, NPARAMS};
@@ -22,30 +23,17 @@ use std::sync::Arc;
 /// wrongly scaled sprites.
 pub const SIG_SCENE_MSG: &str = "scene mode is not available for asset-signature models yet (use the orbit viewer)";
 
-// scene parameter block layout, mirrored in kernels.cu (SP_*)
-pub const SP_CAM_POS: usize = 0;
-pub const SP_CAM_ROT: usize = 3;
-pub const SP_TH_H: usize = 12;
-pub const SP_TH_V: usize = 13;
-pub const SP_W: usize = 14;
-pub const SP_H: usize = 15;
-pub const SP_NLIGHT: usize = 16;
-pub const SP_AMBIENT: usize = 17;
-pub const SP_FOG: usize = 18;
-pub const SP_LIGHTS: usize = 32;
-pub const LIGHT_STRIDE: usize = 12;
-pub const MAX_LIGHTS: usize = 8;
-/// start of the per-object records
-pub const SP_OBJ: usize = SP_LIGHTS + MAX_LIGHTS * LIGHT_STRIDE;
-/// floats per object record (see k_sprite)
-pub const OBJ_STRIDE: usize = 20;
-/// most objects drawn per frame (the nearest ones)
-pub const MAX_OBJ: usize = 256;
-pub const SP_TOTAL: usize = SP_OBJ + MAX_OBJ * OBJ_STRIDE;
-/// largest scene image
-pub const MAX_SCENE_PX: usize = 1920 * 1080;
+// scene parameter block layout and caps: defined once, in scene_layout.rs (kernels.cu gets them through the generated header)
+pub use crate::scene_layout::{
+    LIGHT_STRIDE, MAX_LIGHTS, MAX_OBJ, MAX_SCENE_PX, OBJ_STRIDE, SP_AMBIENT, SP_CAM_POS, SP_CAM_ROT, SP_FOG, SP_H, SP_LIGHTS,
+    SP_NLIGHT, SP_OBJ, SP_TH_H, SP_TH_V, SP_TOTAL, SP_W,
+};
 /// most objects that go through DLSS Super Resolution in one frame (each is its own DLSS viewport)
 pub const MAX_SR: usize = 8;
+/// the Depth view of `GpuAov` maps scene z from 0 (bright) to this many metres (black)
+pub const AOV_DEPTH_RANGE_M: f32 = 60.0;
+/// floats a `custom:kernel` pass can be given (`params` in the graph); the kernel reads them through its last argument
+pub const CUSTOM_PARAMS: usize = 8;
 /// where the per-object DLSS parameter blocks start in a staging buffer (after the scene block and the frame-parameter blocks)
 const SR_OFF: usize = SP_TOTAL + MAX_OBJ * NPARAMS;
 
@@ -71,6 +59,21 @@ pub struct ObjDraw {
     pub span_px: f64,
     /// set by the session when this object goes through DLSS Super Resolution this frame (see `Session::plan_sr`)
     pub sr: Option<SrDraw>,
+    /// the object's own say in whether it may use DLSS (`RenderPolicy::sr`); read by the session's SR planner
+    pub sr_mode: SrMode,
+}
+
+/// Whether an object may go through DLSS Super Resolution (the render side's copy of `unr_world::components::SrMode`: this crate does
+/// not know the world).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SrMode {
+    /// the planner decides (only an object that needs more pixels than the highest native resolution)
+    #[default]
+    Auto,
+    /// never
+    Off,
+    /// always (when DLSS is on): rendered at the highest native resolution and upscaled
+    Force,
 }
 
 /// DLSS Super Resolution job of one object: it is rendered by the network at `ObjDraw::res` (the native cap) with a jittered sprite
@@ -122,6 +125,10 @@ struct Sprite {
 pub struct SceneGpu {
     /// DLSS Super Resolution backend; first field, so it is dropped before the CUDA buffers it shares memory with
     sr: Option<SrRuntime>,
+    /// the `custom:kernel` passes of the active render graph (`ScenePass::Custom(i)` runs entry `i`)
+    custom: Vec<CustomKernel>,
+    f_aov_fill: CudaFunction,
+    f_aov_depth: CudaFunction,
     /// the backend failed (it is switched off until the session resets it)
     sr_error: Option<String>,
     /// a non-fatal reason why an object was drawn without DLSS (e.g. no DLSS mode accepts its sizes)
@@ -169,6 +176,9 @@ impl SceneGpu {
         }
         Ok(Self {
             sr: None,
+            custom: Vec::new(),
+            f_aov_fill: f("k_aov_fill")?,
+            f_aov_depth: f("k_aov_depth")?,
             sr_error: None,
             sr_note: None,
             sr_drawn: 0,
@@ -191,6 +201,98 @@ impl SceneGpu {
             sprites: (0..MAX_OBJ).map(|_| None).collect(),
         })
     }
+}
+
+/// A `custom:kernel` pass as the render graph describes it: CUDA source, the entry point to launch and up to `CUSTOM_PARAMS` floats.
+///
+/// The kernel is compiled by NVRTC with the scene layout header (`SP_*`, `MAX_OBJ`, ... from `scene_layout.rs`) in front of `source`, and
+/// launched over the scene image (16 x 16 threads per block) between the passes the graph puts it between. Its signature is fixed:
+///
+/// ```text
+/// extern "C" __global__ void entry(const float* P,   // the scene parameter block (camera, lights, ... see scene_layout.rs)
+///                                  float* colour,    // scene colour, 3 floats per pixel (linear, 0..1), read / write
+///                                  float* z,         // scene z-depth in metres along the camera axis, 1 float per pixel, read / write
+///                                  int w, int h,     // the scene image size
+///                                  const float* user)// the `params` floats of the pass, CUSTOM_PARAMS of them
+/// ```
+///
+/// Like a script, a kernel is trusted code: an out-of-range write corrupts the frame (or the context).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomKernelSpec {
+    /// the pass name (used in error messages and as the file name NVRTC reports)
+    pub name: String,
+    /// CUDA C++ source
+    pub source: String,
+    /// the `extern "C" __global__` function to launch
+    pub entry: String,
+    /// the `user` array (at most `CUSTOM_PARAMS`)
+    pub params: Vec<f32>,
+}
+
+struct CustomKernel {
+    func: CudaFunction,
+    /// held to keep the device array alive
+    #[allow(dead_code)]
+    params: CudaSlice<f32>,
+    params_ptr: u64,
+}
+
+/// Which scene buffer a GPU debug view shows that the lit picture does not (doc 03 section 5). `Beauty` and the plan-based views of
+/// `unr-render::aov` need no GPU work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuAov {
+    /// the surface normal in world space, as colour (0.5 + 0.5 n), over grey
+    Normal,
+    /// the sprite alpha, as grey
+    Alpha,
+    /// the scene z-depth as a palette (`AOV_DEPTH_RANGE_M`), near = bright
+    Depth,
+}
+
+/// One stage of the scene frame. `Pipeline::render_scene_passes` executes a list of these in order; the render graph
+/// (`unr-render::graph`) decides the list, and `DEFAULT_SCENE_PASSES` is today's fixed pipeline. Passes talk to each other only through
+/// the frame's shared resources (scene colour / z, the sprite slot pool), never through locals, so a pass can be left out or reordered by
+/// the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenePass {
+    /// `k_scene_base`: sky, floor and light cubes into scene colour + z
+    Base,
+    /// warp + TensorRT for the objects whose sprite is stale or new, into their slots of the sprite pool
+    Sprites,
+    /// DLSS Super Resolution is allowed this frame. It still executes inside `Sprites` (its input is the network output that is still
+    /// in the shared buffers), so this entry only switches it on; its position in the list does not matter
+    SuperRes,
+    /// `k_sprite` / `k_sprite_sr` for every object, far to near, from the sprite pool
+    Composite,
+    /// `k_scene_present`: tone / format into the display buffer
+    Present,
+    /// A GPU debug view. Like `SuperRes` it only switches something on: the composite pass draws the view instead of the lit picture
+    /// (normal, alpha) or turns its z into a palette when it is done (depth), so the list must contain `Composite`; where the entry
+    /// stands does not matter
+    Aov(GpuAov),
+    /// the `i`-th kernel of `Pipeline::set_custom_kernels`, run where it stands in the list
+    Custom(usize),
+}
+
+/// Today's fixed pipeline.
+pub const DEFAULT_SCENE_PASSES: [ScenePass; 5] = [ScenePass::Base, ScenePass::Sprites, ScenePass::SuperRes, ScenePass::Composite, ScenePass::Present];
+
+/// State of the frame being drawn that more than one pass needs (what the graph calls resources that are not device buffers).
+struct SceneRun<'a> {
+    f: &'a SceneFrame,
+    slot: usize,
+    w: usize,
+    h: usize,
+    npix: usize,
+    nobj: usize,
+    /// per object: its DLSS job (set up in `scene_begin`)
+    sr_objs: Vec<Option<SrObj>>,
+    /// per object: DLSS produced its colour this frame (written by the sprite pass, read by the composite pass)
+    sr_ok: Vec<bool>,
+    /// `sr_begin_frame` ran, so the DLSS frame has to be ended
+    sr_frame: bool,
+    /// the GPU debug view of this frame (`ScenePass::Aov`)
+    aov: Option<GpuAov>,
 }
 
 fn cfg2d(w: usize, h: usize) -> LaunchConfig {
@@ -324,6 +426,12 @@ impl Pipeline {
 
     /// Renders one first-person scene frame into output slot `slot` (read it back with `wait_n`).
     pub fn render_scene(&mut self, f: &SceneFrame, slot: usize) -> Result<()> {
+        self.render_scene_passes(f, slot, &DEFAULT_SCENE_PASSES)
+    }
+
+    /// `render_scene` with an explicit pass list: the passes run in the order given, and a pass that is not in the list does no work.
+    /// Every pass appears at most once.
+    pub fn render_scene_passes(&mut self, f: &SceneFrame, slot: usize, passes: &[ScenePass]) -> Result<()> {
         if self.sig_mode {
             bail!(SIG_SCENE_MSG);
         }
@@ -339,7 +447,7 @@ impl Pipeline {
         let saved = (self.p.raw, self.p.nrm16, self.p.depth16, self.p.vpos, self.p.vrot);
         let saved_iters = self.hole_iters;
         let saved_res = self.res;
-        let r = self.render_scene_inner(f, slot);
+        let r = self.run_scene_passes(f, slot, passes);
         self.p.raw = saved.0;
         self.p.nrm16 = saved.1;
         self.p.depth16 = saved.2;
@@ -354,15 +462,40 @@ impl Pipeline {
         r
     }
 
-    fn render_scene_inner(&mut self, f: &SceneFrame, slot: usize) -> Result<()> {
+    /// Runs `passes` in order on one frame, between `scene_begin` and `scene_end`.
+    fn run_scene_passes(&mut self, f: &SceneFrame, slot: usize, passes: &[ScenePass]) -> Result<()> {
+        let mut run = self.scene_begin(f, slot, passes.contains(&ScenePass::SuperRes))?;
+        run.aov = passes.iter().find_map(|p| if let ScenePass::Aov(a) = p { Some(*a) } else { None });
+        for p in passes {
+            match p {
+                ScenePass::Base => self.pass_base(&run)?,
+                ScenePass::Sprites => self.pass_sprites(&mut run)?,
+                ScenePass::SuperRes | ScenePass::Aov(_) => {} // switches, see their docs
+                ScenePass::Composite => self.pass_composite(&run)?,
+                ScenePass::Present => self.pass_present(&run)?,
+                ScenePass::Custom(i) => self.pass_custom(&run, *i)?,
+            }
+        }
+        self.scene_end(run)
+    }
+
+    /// Start of every scene frame: the DLSS frame, parameter staging and upload, the timing event.
+    fn scene_begin<'a>(&mut self, f: &'a SceneFrame, slot: usize, sr_allowed: bool) -> Result<SceneRun<'a>> {
         let (w, h) = (f.w as usize, f.h as usize);
         let npix = w * h;
         let cu = self.cu();
         let nobj = f.objs.len().min(MAX_OBJ);
         // DLSS Super Resolution: which objects go through it this frame, and the sub-pixel jitter their sprite cameras must render with
-        let sr_objs = self.sr_begin_frame(f, nobj);
+        let sr_objs = if sr_allowed {
+            self.sr_begin_frame(f, nobj)
+        } else {
+            self.scene.sr_drawn = 0;
+            let mut none = Vec::new();
+            none.resize_with(nobj, || None);
+            none
+        };
         let n_sr = sr_objs.iter().flatten().count();
-        let mut sr_ok = vec![false; nobj];
+        let sr_ok = vec![false; nobj];
         {
             let stg = self.scene.stage[slot].as_mut_slice();
             stg[..SP_OBJ].copy_from_slice(&f.head);
@@ -380,7 +513,7 @@ impl Pipeline {
                 stg[off..off + SR_STRIDE].copy_from_slice(&s.block);
             }
         }
-        let (sc, sz, sp) = (self.scene.sc_ptr, self.scene.sz_ptr, self.scene.sp_ptr);
+        let sp = self.scene.sp_ptr;
         unsafe {
             result::memcpy_htod_async(sp, &self.scene.stage[slot].as_slice()[..SP_TOTAL], cu)?;
             if n_sr > 0 {
@@ -388,11 +521,24 @@ impl Pipeline {
             }
         }
         self.slots[slot].ev_start.record(&self.stream)?;
-        {
-            let mut b = self.stream.launch_builder(&self.scene.f_base);
-            b.arg(&sp).arg(&sc).arg(&sz);
-            unsafe { b.launch(cfg2d(w, h))? };
-        }
+        Ok(SceneRun { f, slot, w, h, npix, nobj, sr_objs, sr_ok, sr_frame: sr_allowed, aov: None })
+    }
+
+    /// `ScenePass::Base`: sky / floor / light cubes into scene colour + z.
+    fn pass_base(&self, run: &SceneRun) -> Result<()> {
+        let (sc, sz, sp) = (self.scene.sc_ptr, self.scene.sz_ptr, self.scene.sp_ptr);
+        let mut b = self.stream.launch_builder(&self.scene.f_base);
+        b.arg(&sp).arg(&sc).arg(&sz);
+        unsafe { b.launch(cfg2d(run.w, run.h))? };
+        Ok(())
+    }
+
+    /// `ScenePass::Sprites` (and DLSS, when allowed): network passes into the sprite slot pool.
+    fn pass_sprites(&mut self, run: &mut SceneRun) -> Result<()> {
+        let f = run.f;
+        let (slot, nobj, cu) = (run.slot, run.nobj, self.cu());
+        let sr_objs = &run.sr_objs;
+        let sr_ok = &mut run.sr_ok;
         // 1) Network passes for the objects whose sprite is stale or new, grouped by resolution. Every sprite ends up in its own
         // slot, so the order of the passes does not matter, and on a dynamic engine each change of resolution re-binds all shapes,
         // which costs far more than the pass of a small sprite. (Compositing below still goes far to near.)
@@ -457,17 +603,41 @@ impl Pipeline {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `ScenePass::Composite`: every object far to near, from its slot of the sprite pool. With a GPU debug view (`ScenePass::Aov`) the
+    /// normal / alpha views clear the colour to grey first and `k_sprite` writes the view instead of the lit colour, and the depth view
+    /// turns the finished scene z into a palette at the end.
+    fn pass_composite(&self, run: &SceneRun) -> Result<()> {
+        let f = run.f;
+        let nobj = run.nobj;
+        let (sc, sz, sp) = (self.scene.sc_ptr, self.scene.sz_ptr, self.scene.sp_ptr);
+        let sr_objs = &run.sr_objs;
+        let sr_ok = &run.sr_ok;
+        let aov_mode: i32 = match run.aov {
+            Some(GpuAov::Normal) => 1,
+            Some(GpuAov::Alpha) => 2,
+            _ => 0,
+        };
+        if aov_mode != 0 {
+            let (v, n) = (if aov_mode == 1 { 0.5f32 } else { 0.0f32 }, run.npix as i32);
+            let mut b = self.stream.launch_builder(&self.scene.f_aov_fill);
+            b.arg(&sc).arg(&v).arg(&n);
+            unsafe { b.launch(cfg1d(3 * run.npix, 1))? };
+        }
         // 2) Composite every object, far to near, from its own sprite slot (fresh or reused; the sprite's resolution is o.res).
         for (i, o) in f.objs.iter().enumerate().take(nobj) {
-            let Some(sprite) = spr[i] else { continue };
-            if !self.scene.sprites[o.slot].as_ref().map_or(false, |s| s.filled) {
+            if o.slot >= MAX_OBJ || o.rect[2] <= o.rect[0] || o.rect[3] <= o.rect[1] {
                 continue;
             }
+            // the sprite pool is the resource this pass reads: a slot that no network pass has filled draws nothing
+            let Some(sprite) = self.scene.sprites[o.slot].as_ref().filter(|s| s.filled).map(|s| s.ptrs) else { continue };
             let [x0, y0, x1, y1] = o.rect;
             let (bw, bh) = ((x1 - x0).max(0), (y1 - y0).max(0));
             let obj_ptr = sp + ((SP_OBJ + i * OBJ_STRIDE) * std::mem::size_of::<f32>()) as u64;
             let wt = o.res as i32;
-            if let (Some(s), true) = (sr_objs[i].as_ref(), sr_ok[i]) {
+            if let (Some(s), true, 0) = (sr_objs[i].as_ref(), sr_ok[i], aov_mode) {
                 // upscaled by DLSS: colour + alpha from its output, normal / depth from the native sprite
                 let (pitch, wo, srcol) = (s.bufs.pitch_color_out as i32, s.out_px as i32, s.bufs.color_out);
                 let mut b = self.stream.launch_builder(&self.scene.f_sprite_sr);
@@ -476,16 +646,74 @@ impl Pipeline {
                 continue;
             }
             let mut b = self.stream.launch_builder(&self.scene.f_sprite);
-            b.arg(&sp).arg(&obj_ptr).arg(&sprite[0]).arg(&sprite[1]).arg(&sprite[2]).arg(&sprite[3]).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh);
+            b.arg(&sp).arg(&obj_ptr).arg(&sprite[0]).arg(&sprite[1]).arg(&sprite[2]).arg(&sprite[3]).arg(&sc).arg(&sz).arg(&wt).arg(&x0).arg(&y0).arg(&bw).arg(&bh).arg(&aov_mode);
             unsafe { b.launch(cfg2d(bw as usize, bh as usize))? };
         }
-        {
-            let disp = self.p.disp;
-            let (wi, hi) = (w as i32, h as i32);
-            let mut b = self.stream.launch_builder(&self.scene.f_present);
-            b.arg(&sc).arg(&disp).arg(&wi).arg(&hi);
-            unsafe { b.launch(cfg2d(w, h))? };
+        if run.aov == Some(GpuAov::Depth) {
+            let (w, h, range) = (run.w as i32, run.h as i32, AOV_DEPTH_RANGE_M);
+            let mut b = self.stream.launch_builder(&self.scene.f_aov_depth);
+            b.arg(&sz).arg(&sc).arg(&w).arg(&h).arg(&range);
+            unsafe { b.launch(cfg2d(run.w, run.h))? };
         }
+        Ok(())
+    }
+
+    /// `ScenePass::Custom`: a user kernel over the scene colour and z (see `CustomKernelSpec`).
+    fn pass_custom(&self, run: &SceneRun, i: usize) -> Result<()> {
+        let Some(k) = self.scene.custom.get(i) else { bail!("custom kernel {i} is not loaded (the graph has {} of them)", self.scene.custom.len()) };
+        let (sc, sz, sp) = (self.scene.sc_ptr, self.scene.sz_ptr, self.scene.sp_ptr);
+        let (w, h, user) = (run.w as i32, run.h as i32, k.params_ptr);
+        let mut b = self.stream.launch_builder(&k.func);
+        b.arg(&sp).arg(&sc).arg(&sz).arg(&w).arg(&h).arg(&user);
+        unsafe { b.launch(cfg2d(run.w, run.h))? };
+        Ok(())
+    }
+
+    /// Compiles the `custom:kernel` passes of a render graph and makes them the table `ScenePass::Custom(i)` indexes. All or nothing: when
+    /// one fails to compile or has no such entry point, the error names it and the previous table stays in place (this is what lets a
+    /// runtime graph edit roll back).
+    pub fn set_custom_kernels(&mut self, specs: &[CustomKernelSpec]) -> Result<()> {
+        self.ctx.bind_to_thread()?;
+        let mut table = Vec::with_capacity(specs.len());
+        for s in specs {
+            if s.params.len() > CUSTOM_PARAMS {
+                bail!("custom kernel \"{}\": {} params, at most {CUSTOM_PARAMS}", s.name, s.params.len());
+            }
+            let header = crate::scene_layout::header().replace("#line 1 \"kernels.cu\"", &format!("#line 1 \"{}\"", s.name));
+            let module = super::compile_source(&self.ctx, &format!("{header}{}", s.source), &format!("custom kernel \"{}\"", s.name))?;
+            let func = module.load_function(&s.entry).map_err(|e| anyhow!("custom kernel \"{}\": no `extern \"C\" __global__` function called `{}` ({e:?})", s.name, s.entry))?;
+            let mut init = [0f32; CUSTOM_PARAMS];
+            init[..s.params.len()].copy_from_slice(&s.params);
+            let params = self.stream.clone_htod(&init[..])?;
+            let params_ptr = dp(&params, &self.stream);
+            table.push(CustomKernel { func, params, params_ptr });
+        }
+        self.stream.synchronize()?; // frames in flight may still run the old kernels
+        self.scene.custom = table;
+        Ok(())
+    }
+
+    /// How many custom kernels are loaded.
+    pub fn custom_kernel_count(&self) -> usize {
+        self.scene.custom.len()
+    }
+
+    /// `ScenePass::Present`: scene colour to the display buffer.
+    fn pass_present(&self, run: &SceneRun) -> Result<()> {
+        let (w, h) = (run.w, run.h);
+        let sc = self.scene.sc_ptr;
+        let disp = self.p.disp;
+        let (wi, hi) = (w as i32, h as i32);
+        let mut b = self.stream.launch_builder(&self.scene.f_present);
+        b.arg(&sc).arg(&disp).arg(&wi).arg(&hi);
+        unsafe { b.launch(cfg2d(w, h))? };
+        Ok(())
+    }
+
+    /// End of every scene frame: timing event, read-back of the display buffer, the DLSS frame.
+    fn scene_end(&mut self, run: SceneRun) -> Result<()> {
+        let SceneRun { slot, npix, sr_ok, sr_frame, .. } = run;
+        let cu = self.cu();
         let s = &mut self.slots[slot];
         s.ev_end.record(&self.stream)?;
         unsafe {
@@ -493,7 +721,7 @@ impl Pipeline {
         }
         s.ev_done.record(&self.stream)?;
         self.scene.sr_drawn = sr_ok.iter().filter(|b| **b).count();
-        if let Some(rt) = self.scene.sr.as_mut() {
+        if let (true, Some(rt)) = (sr_frame, self.scene.sr.as_mut()) {
             rt.end_frame();
         }
         Ok(())

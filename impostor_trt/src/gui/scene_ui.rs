@@ -7,13 +7,30 @@
 //! where winit cannot lock the cursor); Esc releases it.
 use super::{GuiApp, ACCENT, GOOD, WARN};
 use crate::pipeline::scene_gpu::MAX_OBJ;
-use crate::scene::{Band, Hit, Item, MoveInput, PopulateCfg, MAX_DRAW_DIST};
-use crate::session::{Shown, MAX_RESIDENT};
+use crate::scene::{ResidentExtents, MAX_DRAW_DIST};
+use crate::session::{Session, Shown, MAX_RESIDENT};
 use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use unr_runtime::unr_script::builder::{self, Band, BuilderState, Item, PopulateCfg};
+use unr_runtime::unr_script::Key;
 
-/// radians of rotation per physical pixel of mouse movement
-const MOUSE_SENS: f64 = 0.0024;
+/// Save the scene as `.uscn`; the message says where it went and what could not be written back to the file.
+fn do_save(s: &mut Session, path: &Path) -> anyhow::Result<String> {
+    let r = s.save_scene(path)?;
+    Ok(match r.warnings.first() {
+        None => format!("Saved {}", r.path.display()),
+        Some(w) => format!("Saved {} ({} thing(s) not written back, e.g. {w})", r.path.display(), r.warnings.len()),
+    })
+}
+
+/// Load a `.uscn` (or an old `.json` through the importer); the message names the file actually read and the first problem.
+fn do_load(s: &mut Session, path: &Path) -> anyhow::Result<String> {
+    let (read, warnings) = s.load_scene(path)?;
+    Ok(match warnings.first() {
+        None => format!("Loaded {}", read.display()),
+        Some(w) => format!("Loaded {} ({} problem(s): {w})", read.display(), warnings.len()),
+    })
+}
 
 fn upload_scene(ctx: &egui::Context, tex: &mut Option<egui::TextureHandle>, size: &mut (u32, u32), sh: Shown) {
     let mut rgba = Vec::with_capacity(sh.pixels.len() * 4);
@@ -30,7 +47,6 @@ fn upload_scene(ctx: &egui::Context, tex: &mut Option<egui::TextureHandle>, size
 
 #[derive(Default)]
 struct HudData {
-    lines: Vec<String>,
     /// (label, selected, light colour)
     hotbar: Vec<(String, bool, Option<[f32; 3]>)>,
     player: [f64; 3],
@@ -85,14 +101,15 @@ impl GuiApp {
                 }
                 ui.separator();
                 ui.label(RichText::new("Selected item").strong().color(ACCENT));
+                let mut st = BuilderState::read(&s.engine.world);
                 let names = s.names.clone();
                 let mut pick: Option<Item> = None;
-                if ui.selectable_label(s.world.item == Item::Light, "Light block").clicked() {
+                if ui.selectable_label(st.item == Item::Light, "Light block").clicked() {
                     pick = Some(Item::Light);
                 }
                 egui::ScrollArea::vertical().max_height(170.0).id_salt("scene_assets").show(ui, |ui| {
                     for n in &names {
-                        let on = matches!(&s.world.item, Item::Asset(x) if x == n);
+                        let on = matches!(&st.item, Item::Asset(x) if x == n);
                         if ui.selectable_label(on, n.as_str()).clicked() {
                             pick = Some(Item::Asset(n.clone()));
                         }
@@ -102,44 +119,45 @@ impl GuiApp {
                     if let Item::Asset(n) = &it {
                         soft.extend(s.ensure_resident(n).err());
                     }
-                    s.world.select(it);
+                    st.select(it);
                 }
 
                 ui.add_space(4.0);
-                if s.world.item == Item::Light {
+                if st.item == Item::Light {
                     ui.horizontal(|ui| {
                         ui.label("colour");
-                        ui.color_edit_button_rgb(&mut s.world.light_color);
+                        ui.color_edit_button_rgb(&mut st.light_color);
                     });
-                    ui.add(egui::Slider::new(&mut s.world.light_intensity, 0.2..=4.0).text("intensity"));
-                    ui.add(egui::Slider::new(&mut s.world.light_range, 2.0..=40.0).text("range (m)"));
-                    ui.add(egui::Slider::new(&mut s.world.light_height, 0.2..=6.0).text("height (m)"));
+                    ui.add(egui::Slider::new(&mut st.light_intensity, 0.2..=4.0).text("intensity"));
+                    ui.add(egui::Slider::new(&mut st.light_range, 2.0..=40.0).text("range (m)"));
+                    ui.add(egui::Slider::new(&mut st.light_height, 0.2..=6.0).text("height (m)"));
                 } else {
-                    ui.add(egui::Slider::new(&mut s.world.scale, 0.05..=20.0).logarithmic(true).text("scale (m per R)"));
-                    let mut yd = s.world.yaw.to_degrees();
+                    ui.add(egui::Slider::new(&mut st.scale, 0.05..=20.0).logarithmic(true).text("scale (m per R)"));
+                    let mut yd = st.yaw.to_degrees();
                     if ui.add(egui::Slider::new(&mut yd, 0.0..=360.0).text("rotation")).changed() {
-                        s.world.yaw = yd.to_radians();
+                        st.yaw = yd.to_radians();
                     }
                 }
-                ui.checkbox(&mut s.world.snap, "Snap to a 0.5 m grid").on_hover_text("G");
+                ui.checkbox(&mut st.snap, "Snap to a 0.5 m grid").on_hover_text("G");
+                BuilderState::write(&mut s.engine.world, st);
 
                 ui.add_space(4.0);
                 ui.separator();
                 ui.label(RichText::new("World").strong().color(ACCENT));
-                let mut fov = s.world.fov_deg();
+                let mut fov = s.engine.fov_deg();
                 ui.add(egui::Slider::new(&mut fov, 50.0..=110.0).text("field of view"));
-                s.world.set_fov_deg(fov);
-                let env = s.world.environment();
+                s.engine.set_fov_deg(fov);
+                let env = s.engine.environment();
                 let (mut ambient, mut fog) = (env.ambient, env.fog);
                 ui.add(egui::Slider::new(&mut ambient, 0.1..=1.5).text("ambient light")).on_hover_text("1 = the assets as trained; lower it and the light blocks take over");
                 ui.add(egui::Slider::new(&mut fog, 0.0..=0.05).text("fog"));
-                s.world.set_ambient(ambient);
-                s.world.set_fog(fog);
-                ui.add(egui::Slider::new(&mut s.world.sprite_tol_deg, 0.0..=3.0).text("sprite reuse (deg)"))
+                s.engine.set_ambient(ambient);
+                s.engine.set_fog(fog);
+                ui.add(egui::Slider::new(&mut s.scene.sprite_tol_deg, 0.0..=3.0).text("sprite reuse (deg)"))
                     .on_hover_text("An object is only re-rendered by the network when you have moved enough for it to look different: when the view direction toward it changed by more than this, or a different set of source views applies. Turning your head, lights, fog, ambient and the crosshair highlight never re-render it. 0 = only when exactly unchanged.");
-                ui.add(egui::Slider::new(&mut s.world.frame_ms_target, 0.0..=100.0).step_by(1.0).text("max frame time (ms)"))
+                ui.add(egui::Slider::new(&mut s.scene.frame_ms_target, 0.0..=100.0).step_by(1.0).text("max frame time (ms)"))
                     .on_hover_text("Upper limit for the time one scene frame may take (the renderer's CPU work plus waiting for the GPU; not vsync or the UI). The number of network passes per frame adapts to stay under it: when a frame runs over, fewer sprites are re-rendered, the most important first, and the rest keep their slightly older sprite until there is headroom again. 0 = off (the fixed budget below is used). It cannot go below the fixed cost of a frame (floor, sky, compositing, at least one pass); lower the render scale for that. The HUD shows the measured time.");
-                ui.add(egui::Slider::new(&mut s.world.sprite_budget, 0..=64).text("re-render budget / frame"))
+                ui.add(egui::Slider::new(&mut s.scene.sprite_budget, 0..=64).text("re-render budget / frame"))
                     .on_hover_text("Only used when 'max frame time' is 0. Most objects that get a new network pass per frame (0 = no limit). When many sprites go stale at once, which happens while you walk and turn, the most important ones (the placement ghost, objects without a sprite, the biggest and most outdated ones) are re-rendered first and the rest keep their slightly older sprite for a few frames. Lower = smoother movement, a little more lag in distant detail. Newly visible objects appear within a few frames.");
                 if ui.add(egui::Slider::new(&mut self.settings.scene_scale, 0.25..=1.0).text("render scale")).on_hover_text("Internal resolution as a fraction of the window: the main speed knob").changed() {
                     settings_dirty = true;
@@ -169,7 +187,7 @@ impl GuiApp {
                 ui.weak("Scatter random assets around you, grouped by distance. Uses the current scale slider (with some variation).");
                 let mut total = 0usize;
                 {
-                    let pop = &mut s.world.populate;
+                    let pop = &mut s.populate;
                     let mut remove_band: Option<usize> = None;
                     egui::Grid::new("pop_bands").num_columns(5).spacing([6.0, 4.0]).show(ui, |ui| {
                         ui.weak("band");
@@ -237,41 +255,37 @@ impl GuiApp {
                     settings_dirty = true;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Save").on_hover_text("F5").clicked() {
-                        match s.world.save(&path) {
-                            Ok(()) => notice = Some(format!("Saved {}", path.display())),
+                    if ui.button("Save").on_hover_text("F5 (writes a .uscn scene)").clicked() {
+                        match do_save(s, &path) {
+                            Ok(m) => notice = Some(m),
                             Err(e) => soft.push(e),
                         }
                     }
-                    if ui.button("Load").on_hover_text("F9").clicked() {
-                        match s.world.load(&path) {
-                            Ok(names) => {
-                                for n in names {
-                                    soft.extend(s.ensure_resident(&n).err());
-                                }
-                                notice = Some(format!("Loaded {}", path.display()));
-                            }
+                    if ui.button("Load").on_hover_text("F9 (.uscn, or an old .json scene)").clicked() {
+                        match do_load(s, &path) {
+                            Ok(m) => notice = Some(m),
                             Err(e) => soft.push(e),
                         }
                     }
                     if ui.button("Clear").clicked() {
-                        s.world.clear_objects();
-                        s.world.clear_lights();
+                        builder::clear_objects(&mut s.engine.world);
+                        builder::clear_lights(&mut s.engine.world);
                     }
                     if ui.button("Back to start").clicked() {
-                        s.world.reset_player();
+                        s.engine.reset_player();
                     }
                 });
                 ui.weak(format!(
                     "{} objects, {} light blocks, {}/{} assets in VRAM",
-                    s.world.object_count(),
-                    s.world.light_count(),
-                    s.world.hosts.len(),
+                    s.engine.object_count(),
+                    s.engine.light_count(),
+                    s.scene.hosts.len(),
                     MAX_RESIDENT
                 ));
                 ui.collapsing("Controls", |ui| {
                     ui.label("Click the view to capture the mouse, Esc to release.");
                     ui.label("WASD walk | Shift sprint | Space jump | mouse look");
+                    ui.label("V fly on / off | Space up, C down while flying");
                     ui.label("Left click place | Right click or X remove what you aim at");
                     ui.label("1-9 or wheel: pick item (1 = light block, then recent assets)");
                     ui.label("Q / E rotate | R / F scale (light block: height) | G snap");
@@ -317,7 +331,7 @@ impl GuiApp {
 
         // mouse look: raw relative device motion (egui::Event::MouseMoved), independent of where the cursor is.
         // No cursor recentring: that round trip through the OS is what made the view spin.
-        let (mut dyaw, mut dpitch) = (0.0f64, 0.0f64);
+        let (mut mdx, mut mdy) = (0.0f64, 0.0f64);
         if self.look != 0 {
             let mut raw = egui::Vec2::ZERO;
             ctx.input(|i| {
@@ -328,46 +342,44 @@ impl GuiApp {
                 }
             });
             if self.look >= 2 {
-                // device units are physical pixels
-                dyaw = -(raw.x as f64) * MOUSE_SENS;
-                dpitch = -(raw.y as f64) * MOUSE_SENS;
+                // device units are physical pixels; the controller's `mouse-sensitivity` turns them into radians
+                mdx = raw.x as f64;
+                mdy = raw.y as f64;
             }
             self.look = 2;
         }
 
-        // keyboard / mouse buttons
+        // keyboard / mouse buttons -> the engine's Input (named actions; `input.kdl` can rebind them). While a text field has focus or
+        // the mouse is not captured nothing is fed, so scripts never need to know about UI focus.
         let looking = self.look != 0;
         let typing = ctx.wants_keyboard_input();
-        let mut mv = MoveInput::default();
-        let (mut rot, mut scl) = (0i32, 0i32);
-        let (mut toggle_snap, mut del, mut save, mut load) = (false, false, false, false);
-        let mut slot: Option<usize> = None;
-        let (mut place, mut remove, mut wheel) = (false, false, 0i32);
+        let (mut save, mut load) = (false, false);
+        let mut wheel = 0.0f64;
+        let mut down: Vec<(Key, bool)> = Vec::new();
         ctx.input(|i| {
             use egui::Key as K;
             if !typing {
-                mv.fwd = i.key_down(K::W) as i32 as f64 - i.key_down(K::S) as i32 as f64;
-                mv.strafe = i.key_down(K::D) as i32 as f64 - i.key_down(K::A) as i32 as f64;
-                mv.sprint = i.modifiers.shift;
-                mv.jump = i.key_down(K::Space);
-                rot = i.key_pressed(K::E) as i32 - i.key_pressed(K::Q) as i32;
-                scl = i.key_pressed(K::R) as i32 - i.key_pressed(K::F) as i32;
-                toggle_snap = i.key_pressed(K::G);
-                del = i.key_pressed(K::Delete) || i.key_pressed(K::X);
+                let keys = [
+                    (Key::W, K::W), (Key::A, K::A), (Key::S, K::S), (Key::D, K::D), (Key::C, K::C), (Key::V, K::V), (Key::Q, K::Q), (Key::E, K::E), (Key::R, K::R), (Key::F, K::F),
+                    (Key::I, K::I), (Key::J, K::J), (Key::K, K::K), (Key::L, K::L),
+                    (Key::G, K::G), (Key::X, K::X), (Key::Space, K::Space), (Key::Delete, K::Delete),
+                    (Key::Num1, K::Num1), (Key::Num2, K::Num2), (Key::Num3, K::Num3), (Key::Num4, K::Num4), (Key::Num5, K::Num5),
+                    (Key::Num6, K::Num6), (Key::Num7, K::Num7), (Key::Num8, K::Num8), (Key::Num9, K::Num9),
+                ];
+                for (k, ek) in keys {
+                    down.push((k, i.key_down(ek)));
+                }
+                down.push((Key::Shift, i.modifiers.shift));
                 save = i.key_pressed(K::F5);
                 load = i.key_pressed(K::F9);
-                let nums = [K::Num1, K::Num2, K::Num3, K::Num4, K::Num5, K::Num6, K::Num7, K::Num8, K::Num9];
-                for (n, k) in nums.iter().enumerate() {
-                    if i.key_pressed(*k) {
-                        slot = Some(n);
-                    }
-                }
             }
-            if looking {
-                place = i.pointer.button_pressed(egui::PointerButton::Primary);
-                remove = i.pointer.button_pressed(egui::PointerButton::Secondary);
-                let sy = i.raw_scroll_delta.y;
-                wheel = if sy > 0.5 { -1 } else if sy < -0.5 { 1 } else { 0 };
+            if looking && self.editor.gizmo.tool == super::gizmo::Tool::Walk {
+                down.push((Key::MouseLeft, i.pointer.button_down(egui::PointerButton::Primary)));
+                down.push((Key::MouseRight, i.pointer.button_down(egui::PointerButton::Secondary)));
+                wheel = i.raw_scroll_delta.y as f64;
+            } else {
+                down.push((Key::MouseLeft, false));
+                down.push((Key::MouseRight, false));
             }
         });
 
@@ -378,70 +390,42 @@ impl GuiApp {
         let mut notice: Option<String> = None;
         let mut shown: Option<Shown> = None;
         let mut redraw = false;
+        let mut want_look: Option<bool> = None;
         let mut hud = HudData::default();
         {
             let Some(s) = self.session.as_mut() else { return };
-            s.world.look(dyaw, dpitch);
-            s.world.step(mv, dt);
-
-            // item selection
-            let bar = s.world.hotbar();
-            let cur = bar.iter().position(|x| *x == s.world.item).unwrap_or(0);
-            let mut want: Option<Item> = None;
-            if let Some(n) = slot {
-                if let Some(it) = bar.get(n) {
-                    want = Some(it.clone());
-                }
+            if typing {
+                s.engine.input.release_all();
             }
-            if wheel != 0 {
-                let n = bar.len() as i32;
-                want = Some(bar[((cur as i32 + wheel).rem_euclid(n)) as usize].clone());
+            for (k, d) in &down {
+                s.engine.input.set_down(*k, *d);
             }
-            if let Some(it) = want {
-                if let Item::Asset(n) = &it {
-                    soft.extend(s.ensure_resident(n).err());
-                }
-                s.world.select(it);
-            }
-            if rot != 0 {
-                s.world.yaw = (s.world.yaw + rot as f64 * 15f64.to_radians()).rem_euclid(std::f64::consts::TAU);
-            }
-            if scl != 0 {
-                if s.world.item == Item::Light {
-                    s.world.light_height = (s.world.light_height + 0.25 * scl as f64).clamp(0.2, 6.0);
-                } else {
-                    s.world.scale = (s.world.scale * 1.1f64.powi(scl)).clamp(0.05, 20.0);
-                }
-            }
-            if toggle_snap {
-                s.world.snap = !s.world.snap;
-            }
+            s.engine.input.mouse_motion(mdx, mdy);
+            s.engine.input.scroll(wheel);
             if save {
-                match s.world.save(&scene_path) {
-                    Ok(()) => notice = Some(format!("Saved {}", scene_path.display())),
+                match do_save(s, &scene_path) {
+                    Ok(m) => notice = Some(m),
                     Err(e) => soft.push(e),
                 }
             }
             if load {
-                match s.world.load(&scene_path) {
-                    Ok(names) => {
-                        for n in names {
-                            soft.extend(s.ensure_resident(&n).err());
-                        }
-                        notice = Some(format!("Loaded {}", scene_path.display()));
-                    }
+                match do_load(s, &scene_path) {
+                    Ok(m) => notice = Some(m),
                     Err(e) => soft.push(e),
                 }
             }
 
-            s.world.update_aim();
-            if place {
-                s.world.place();
+            // one engine tick: the player, the camera and the editor tool are scripts; they read the input above
+            let out = s.engine.tick(dt, &ResidentExtents(&s.scene.hosts));
+            for a in &out.preload {
+                soft.extend(s.ensure_resident(a).err());
             }
-            if remove || del {
-                s.world.remove_aimed();
+            if let Some(on) = out.grab_cursor {
+                want_look = Some(on);
             }
-
+            for l in s.engine.take_log() {
+                self.log.push_back(format!("[script] {l}"));
+            }
             if continuous {
                 s.dirty = true;
             }
@@ -456,29 +440,50 @@ impl GuiApp {
             }
 
             // HUD data
-            let pl = s.world.player();
-            hud.lines.push(format!("{:.0} fps | gpu {:.1} ms | {}x{} | {}", s.fps, s.gpu_ms, w, h, s.last_info));
-            hud.lines.push(format!("x {:.1}  y {:.1}  z {:.1}  heading {:.0} deg{}", pl.pos[0], pl.pos[1], pl.pos[2], pl.yaw.to_degrees(), if s.world.snap { "  [snap]" } else { "" }));
-            hud.player = pl.pos;
-            hud.yaw = pl.yaw;
-            for it in s.world.hotbar() {
-                let sel = it == s.world.item;
+            let st = BuilderState::read(&s.engine.world);
+            let (ppos, pyaw) = s.engine.view().unwrap_or(([0.0; 3], 0.0));
+            hud.player = ppos;
+            hud.yaw = pyaw;
+            for it in st.hotbar() {
+                let sel = it == st.item;
                 match it {
-                    Item::Light => hud.hotbar.push(("Light".to_string(), sel, Some(s.world.light_color))),
+                    Item::Light => hud.hotbar.push(("Light".to_string(), sel, Some(st.light_color))),
                     Item::Asset(n) => hud.hotbar.push((n, sel, None)),
                 }
             }
-            hud.objs = s.world.objects().map(|(_, o)| ([o.pos[0], o.pos[1]], s.world.footprint(&o.asset, o.scale))).collect();
-            hud.lights = s.world.light_positions().map(|(_, p)| [p[0], p[1]]).collect();
-            hud.aim = match s.world.aim.hit {
-                Some(Hit::Object(e)) => s.world.object_asset(e).map(|a| format!("{} (right click removes)", a)),
-                Some(Hit::Light(_)) => Some("light block (right click removes)".to_string()),
-                None => None,
-            };
-            hud.aim_ok = s.world.aim.valid;
-            hud.has_target = s.world.aim.target.is_some();
-            hud.msg = s.world.msg.as_ref().filter(|(_, t)| t.elapsed().as_secs_f32() < 2.5).map(|(m, _)| m.clone());
-            hud.msg_left = s.world.msg.as_ref().map_or(0.0, |(_, t)| (2.5 - t.elapsed().as_secs_f32()).max(0.0));
+            {
+                use unr_world::components::{Light, NeuralSprite, Transform, Transient};
+                let wd = &s.engine.world;
+                for (e, sp) in wd.query::<NeuralSprite>() {
+                    if let (false, Some(t)) = (wd.has::<Transient>(e), wd.get::<Transform>(e)) {
+                        hud.objs.push(([t.position[0], t.position[1]], s.scene.footprint(&sp.asset, t.scale)));
+                    }
+                }
+                for (e, _) in wd.query::<Light>() {
+                    if let (false, Some(t)) = (wd.has::<Transient>(e), wd.get::<Transform>(e)) {
+                        hud.lights.push([t.position[0], t.position[1]]);
+                    }
+                }
+            }
+            hud.aim = st.aim.hit.and_then(|e| {
+                let wd = &s.engine.world;
+                if let Some(sp) = wd.get::<unr_world::components::NeuralSprite>(e) {
+                    Some(format!("{} (right click removes)", sp.asset))
+                } else if wd.has::<unr_world::components::Light>(e) {
+                    Some("light block (right click removes)".to_string())
+                } else {
+                    None
+                }
+            });
+            hud.aim_ok = st.aim.valid;
+            hud.has_target = st.aim.target.is_some();
+            if let Some((m, left)) = s.engine.message() {
+                hud.msg = Some(m.to_string());
+                hud.msg_left = left;
+            }
+        }
+        if let Some(on) = want_look {
+            self.set_look(&ctx, on);
         }
         // One more frame after every submitted one: the pipeline hands back frame N-1, the next (unchanged) update flushes frame N.
         // Then nothing is requested at all; egui wakes on input events (keys, mouse look, clicks) by itself.
@@ -501,14 +506,25 @@ impl GuiApp {
         }
         if let Some(sh) = shown {
             upload_scene(&ctx, &mut self.tex, &mut self.tex_size, sh);
+            ctx.request_repaint(); // the stats bar was drawn before this frame arrived
         }
         let Some(tex) = &self.tex else {
             ui.spinner();
             return;
         };
-        let resp = ui.add(egui::Image::new((tex.id(), avail)).sense(egui::Sense::click()));
-        if self.look == 0 && resp.clicked() {
+        let resp = ui.add(egui::Image::new((tex.id(), avail)).sense(egui::Sense::click_and_drag()));
+        let walking = self.editor.gizmo.tool == super::gizmo::Tool::Walk;
+        if walking && self.look == 0 && resp.clicked() {
             self.set_look(&ctx, true);
+        }
+        // editing tools: look around only while the right button is held
+        if !walking {
+            let (pressed, held) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.button_down(egui::PointerButton::Secondary)));
+            if pressed && resp.hovered() {
+                self.set_look(&ctx, true);
+            } else if !held {
+                self.set_look(&ctx, false);
+            }
         }
 
         // ---- overlay
@@ -530,11 +546,10 @@ impl GuiApp {
             painter.text(c + egui::vec2(14.0, 10.0), egui::Align2::LEFT_TOP, a.as_str(), egui::FontId::proportional(13.0), Color32::from_rgb(255, 190, 170));
         }
 
-        let galley = painter.layout_no_wrap(hud.lines.join("\n"), egui::FontId::monospace(12.0), Color32::WHITE);
-        let box_rect = egui::Rect::from_min_size(resp.rect.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(12.0, 8.0));
-        painter.rect_filled(box_rect, 4.0, Color32::from_black_alpha(165));
-        painter.galley(box_rect.min + egui::vec2(6.0, 4.0), galley, Color32::WHITE);
-        if self.look == 0 {
+        if !walking && self.look == 0 {
+            painter.text(egui::pos2(c.x, resp.rect.top() + 18.0), egui::Align2::CENTER_CENTER, "Hold right mouse to look  |  Walk tool to play and build", egui::FontId::proportional(13.0), Color32::WHITE);
+        }
+        if walking && self.look == 0 {
             painter.text(c + egui::vec2(0.0, -60.0), egui::Align2::CENTER_CENTER, "Click to capture the mouse  (Esc releases)", egui::FontId::proportional(16.0), Color32::WHITE);
         }
         if let Some(m) = &hud.msg {
@@ -580,5 +595,6 @@ impl GuiApp {
         let dir = egui::vec2(hud.yaw.cos() as f32, -(hud.yaw.sin() as f32));
         painter.line_segment([mc, mc + dir * 16.0], egui::Stroke::new(2.0f32, GOOD));
         painter.circle_filled(mc, 4.0, Color32::WHITE);
+        self.ui_gizmo(ui, &resp);
     }
 }

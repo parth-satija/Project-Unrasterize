@@ -1,0 +1,12 @@
+[package]
+name = "unr-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "The minimal engine: owns the world, the script host, input and time, loads / saves scenes, applies the engine requests scripts make"
+
+[dependencies]
+unr-math = { path = "../unr-math" }
+unr-world = { path = "../unr-world" }
+unr-scene = { path = "../unr-scene" }
+unr-script = { path = "../unr-script" }
+anyhow = "1"

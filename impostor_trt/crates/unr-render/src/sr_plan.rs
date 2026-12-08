@@ -11,6 +11,7 @@
 //!                       threshold does not flip every frame (every flip resets the DLSS history = visible shimmer)
 //! * budget            = at most `max_objects` objects use SR per frame, the nearest ones (each is its own DLSS viewport)
 use std::collections::HashSet;
+use unr_gpu::pipeline::scene_gpu::SrMode;
 
 /// `true` when this build can hand SR objects to the DLSS runner (`dlss::sr`, Windows + `--features dlss`). The scene renderer
 /// (`pipeline::scene_gpu`) then renders those objects with a jittered sprite camera every frame, upscales them with DLSS and
@@ -64,10 +65,32 @@ pub fn plan_object(list: &[usize], span_px: f64, lod_scale: f64, cfg: &SrCfg, wa
     }
     // The output size is rounded UP to a quarter of the native cap: a DLSS viewport (history, VRAM) is re-created whenever its sizes
     // change, so a size that followed the object's size pixel by pixel while you walk would throw the history away every frame.
+    Some(job(top, need, cfg))
+}
+
+/// The SR job of an object that needs `need` network pixels (side) when the native cap is `top`: rendered at the cap, upscaled to
+/// `need` rounded up to a step, but never below the cap itself (1x = DLAA) nor above `max_ratio` times it.
+fn job(top: usize, need: f64, cfg: &SrCfg) -> SrJob {
     let step = (top / 4).max(8);
     let want = ((need / step as f64).ceil() as usize).max(1) * step;
     let out = want.min((top as f64 * cfg.max_ratio).floor() as usize).max(top);
-    Some(SrJob { render_res: top, out_px: out, ratio: out as f64 / top as f64 })
+    SrJob { render_res: top, out_px: out, ratio: out as f64 / top as f64 }
+}
+
+/// `plan_object`, honouring the object's own SR policy (`RenderPolicy::sr`): `Off` never, `Auto` as planned, `Force` even when native
+/// resolution would do (it is then DLAA, or a mild upscale). `Force` still needs DLSS switched on and a finite sprite size.
+pub fn plan_object_mode(list: &[usize], span_px: f64, lod_scale: f64, cfg: &SrCfg, was_sr: bool, mode: SrMode) -> Option<SrJob> {
+    match mode {
+        SrMode::Off => None,
+        SrMode::Auto => plan_object(list, span_px, lod_scale, cfg, was_sr),
+        SrMode::Force => {
+            if !cfg.enabled || !span_px.is_finite() {
+                return None;
+            }
+            let top = *list.last()?;
+            (top != 0).then(|| job(top, span_px * lod_scale, cfg))
+        }
+    }
 }
 
 /// Remembers which objects used SR last frame (keyed by whatever stable id the caller has) and applies the budget.
@@ -142,6 +165,19 @@ mod tests {
         distinct.dedup();
         assert!(distinct.len() <= 2, "{sizes:?}");
         assert!(sizes.iter().all(|s| s % 64 == 0 && *s >= 256));
+    }
+    #[test]
+    fn the_object_policy_overrides_the_planner() {
+        // 100 px sprite: native, so Auto says no; Force still plans a job (1x = DLAA at the cap), Off never does
+        assert_eq!(plan_object_mode(&LADDER, 100.0, 1.0, &on(), false, SrMode::Auto), None);
+        let forced = plan_object_mode(&LADDER, 100.0, 1.0, &on(), false, SrMode::Force).unwrap();
+        assert_eq!((forced.render_res, forced.out_px), (256, 256));
+        // a huge sprite that Auto would upscale 3x: Off refuses, Force plans the same job as Auto
+        assert_eq!(plan_object_mode(&LADDER, 2000.0, 1.0, &on(), false, SrMode::Off), None);
+        assert_eq!(plan_object_mode(&LADDER, 2000.0, 1.0, &on(), false, SrMode::Force), plan_object(&LADDER, 2000.0, 1.0, &on(), false));
+        // Force does not switch DLSS on by itself
+        assert_eq!(plan_object_mode(&LADDER, 100.0, 1.0, &SrCfg::default(), false, SrMode::Force), None);
+        assert_eq!(plan_object_mode(&[], 100.0, 1.0, &on(), false, SrMode::Force), None);
     }
     #[test]
     fn budget_keeps_the_nearest_objects() {

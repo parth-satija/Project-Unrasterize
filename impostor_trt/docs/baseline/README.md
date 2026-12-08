@@ -24,6 +24,28 @@ UPDATE_GOLDEN=1 cargo test -p unr-render --test golden_plan   # only for an inte
 `crates/unr-render/tests/redraw.rs` pins when the scene is redrawn (`SceneState::fingerprint`): never while standing still, always
 after a real edit.
 
+## 1b. Semi-automatic: the GPU frame hash (`#[ignore]`, needs the RTX machine)
+
+`crates/unr-render/tests/gpu_frame_hash.rs` renders the scene of the plan golden (real baked assets instead of synthetic ones, same layout,
+lights, highlight and placement ghost) through `Pipeline::render_scene` for a short walk (first frame, the frames that settle the
+deferred sprites, a 1 cm move, a 0.6 m move plus turn, a light removed) and hashes the pixels of every frame (FNV-1a). Phase 5c
+(`render_scene_inner` -> pass executors) must leave every hash unchanged.
+
+```
+cargo test -p unr-render --test gpu_frame_hash -- --ignored --nocapture                  # first run records, later runs compare
+UPDATE_GOLDEN=1 cargo test -p unr-render --test gpu_frame_hash -- --ignored --nocapture  # re-record (intended change only)
+```
+
+* Recording runs the walk twice on fresh pipelines and refuses to write anything unless both runs are bit-identical, so a recorded
+  hash is known to be reproducible on that machine.
+* `tests/golden/gpu_frame_hash.txt` names the GPU, the engine file and the assets it was recorded with. It is only valid for that GPU
+  and driver (TensorRT picks kernels per GPU): re-record after a driver or engine change.
+* Frames are written as `.ppm` to `target/gpu_frame_hash/` (`baseline_*` when recording, `now_*` when comparing); a mismatch is
+  reported as the number of differing pixels and the largest channel difference.
+* Defaults come from `impostor_gui.json` and the engine `models__s50k_a60_r2/ema_k3_fp16_rdyn.engine`; override with
+  `UNR_GOLDEN_ENGINE`, `UNR_GOLDEN_ASSETS=a,b,c`, `UNR_GOLDEN_CACHE`, `UNR_GOLDEN_DATA`, `UNR_GOLDEN_CALIB`, `UNR_GOLDEN_ENGINES`.
+* Not covered: DLSS Super Resolution, the orbit viewer, and the pass-budget governor (wall-clock dependent, never called by the test).
+
 ## 2. By hand: GPU numbers and pictures (needs the RTX machine)
 
 Record these once on the machine you care about, before a phase that touches the renderer, and again after it. Keep the results
