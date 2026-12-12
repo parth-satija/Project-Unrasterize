@@ -149,6 +149,10 @@ impl ApplicationHandler for App {
         if self.s.multires {
             println!("[viewer] multires: T target resolution ({:?}) | X crop mode | , . tighter / looser crop", self.s.resolutions());
         }
+        if self.s.meta.is_fu7() {
+            println!("[viewer] Fu7Functest (curves): 1 learned | N learned + dropped candidates | 3 baseline 3 (visibility test only) | D baseline (magenta) vs learned | 4 all candidates | contour white, crease orange, material boundary cyan");
+            println!("[viewer] vs the ORIGINAL curves of the snapped view (O cycles, C compare; they snap to a dataset view, H keeps it held out): original only | compare: original green under learned | error: red = learned curve with no original nearby, blue = original curve the model missed");
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {

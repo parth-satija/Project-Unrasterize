@@ -17,9 +17,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use unr_render::aov::{Aov, Overlay};
-use unr_render::graph::{self, Graph, ModelCaps};
+use unr_render::graph::{self, Edit, Graph, ModelCaps, ModelSet, NewPass};
 use unr_runtime::Engine;
 use unr_script::builder::{self, BuilderState, Item, PopulateCfg, Rng};
+use unr_script::GraphOp;
 
 pub use unr_assets::{DIST_MAX, DIST_MIN, DIST_TRAIN};
 pub const EL_MAX: f64 = 88.0;
@@ -175,6 +176,8 @@ pub struct Session {
     pub lod: bool,
     /// network pixels per screen pixel of an object's sprite (1 = sharp 1:1; lower = faster and softer)
     pub lod_scale: f32,
+    /// the graph's `lod ladder` (None = the built-in steps)
+    ladder_override: Option<Vec<usize>>,
     /// DLSS Super Resolution policy for scene objects (see `sr_plan`) and what it decided for the last frame
     pub sr_cfg: SrCfg,
     sr_tracker: SrTracker,
@@ -207,9 +210,19 @@ impl Session {
         let names = asset::list_assets(&dirs.cache_dir)?;
         let mv = max_views(&dirs.cache_dir, &names)?;
         let mut pipe = Pipeline::new(&meta, &engines, initial_res, mv, use_graph)?;
+        // start on an asset this model can show: the requested one, else a held-out one, else any. (Fu7Functest and signature models only
+        // know some assets: the split comes from the calibration check alone, so the first held-out asset may have no baked data.)
+        let usable = |n: &String| pipe.has_signature(n);
+        let is_val = |n: &&String| meta.split.get(*n).map(|s| s == "VAL").unwrap_or(false);
+        let wanted = start_asset.clone();
         let start = start_asset
-            .or_else(|| names.iter().find(|n| meta.split.get(*n).map(|s| s == "VAL").unwrap_or(false)).cloned())
-            .unwrap_or_else(|| names[0].clone());
+            .filter(|n| usable(n))
+            .or_else(|| names.iter().filter(is_val).find(|n| usable(n)).cloned())
+            .or_else(|| names.iter().find(|n| usable(n)).cloned())
+            .ok_or_else(|| anyhow!("none of the {} cached assets has data for this model (baked curve points / signatures); re-export it", names.len()))?;
+        if let Some(w) = wanted.filter(|w| *w != start) {
+            println!("[session] asset {w} has no data for this model; starting on {start}");
+        }
         let asset_idx = names.iter().position(|n| *n == start).with_context(|| format!("asset {start:?} not in cache; have {names:?}"))?;
         let host = asset::load_asset(&start, &dirs.cache_dir, &dirs.data_root, &dirs.calib_dir, meta.src_res(), meta.fov_rad)?;
         pipe.load_asset(&host)?;
@@ -220,7 +233,7 @@ impl Session {
             az: 35.0, el: 20.0, dist: DIST_TRAIN, auto_orbit: false,
             chan: 0, src: 0, snap: false, hold: true, smooth: true, tile: tile.max(64),
             crop: CropMode::Tight, loosen: 0.0, dirty: true,
-            fps: 0.0, gpu_ms: 0.0, last_info: String::new(), engine: Engine::new(), scene: RenderState::new(), populate: PopulateCfg::default(), scene_mode: false, graph: None, aov: Aov::Beauty, lod: true, lod_scale: 1.0,
+            fps: 0.0, gpu_ms: 0.0, last_info: String::new(), engine: Engine::new(), scene: RenderState::new(), populate: PopulateCfg::default(), scene_mode: false, graph: None, aov: Aov::Beauty, lod: true, lod_scale: 1.0, ladder_override: None,
             sr_cfg: SrCfg::default(), sr_tracker: SrTracker::default(), sr_stats: SrStats::default(),
             sr_sdk_dir: None, sr_error: None, sr_settle: 0,
             pending: None, next_slot: 0, last_tick: now, last_frame: now, scene_key_last: None,
@@ -245,7 +258,9 @@ impl Session {
     }
 
     pub fn disp_cfg(&self) -> DispCfg {
-        let (cols, rows) = layout(self.chan, self.src);
+        // Fu7Functest draws one square canvas of curves; the channel / source panels of the image models do not apply (chan then picks the
+        // curve display mode instead, see the Fu7Functest section of kernels.cu)
+        let (cols, rows) = if self.meta.is_fu7() { (1, 1) } else { layout(self.chan, self.src) };
         DispCfg { cols, rows, tile: self.tile.clamp(64, DispCfg::max_tile(cols, rows)), smooth: self.smooth }
     }
 
@@ -273,6 +288,10 @@ impl Session {
     }
 
     fn make_frame(&mut self) -> Result<(FrameParams, Info)> {
+        // Fu7Functest's "original" (O / C) is the snapped view's own curves: it only lines up when the camera IS that dataset view
+        if self.meta.is_fu7() && self.src > 0 {
+            self.snap = true;
+        }
         let k = self.meta.k;
         let el = self.el.clamp(-EL_MAX, EL_MAX);
         let dist = self.dist.clamp(DIST_MIN, DIST_MAX);
@@ -301,7 +320,9 @@ impl Session {
             chan: self.chan,
             src: self.src,
             ht: ht as f32,
-            rel: (ht / h_full) as f32,
+            // Fu7Functest: `ht` stays the full frame (the warp's depth map is a full-frame depth for the visibility test) and `rel` is the
+            // tight per-asset crop the network was trained on (half_ext / h_full): the object fills the canvas
+            rel: if self.meta.is_fu7() { (self.host.half_ext / h_full).clamp(0.02, 1.0) as f32 } else { (ht / h_full) as f32 },
         };
         let a = &self.host;
         let info = Info { view: a.ids[t], offset, sources };
@@ -497,11 +518,13 @@ impl Session {
     }
 
     pub fn enter_scene(&mut self) -> Result<()> {
+        if self.meta.is_fu7() {
+            bail!("Fu7Functest draws curves (outline, creases, material boundaries), not objects with colour and depth, so scene mode is not available for it");
+        }
         // the render graph says what the scene renderer runs and whether this model can do it (a signature model cannot: `ModelCaps`)
         let graph = self.load_graph()?;
-        self.aov = graph.aov();
-        self.graph = Some(graph);
         let _ = self.flush()?;
+        self.install_graph(graph)?;
         let cur = self.host.name.clone();
         self.ensure_resident(&cur)?;
         let rs = self.scene_ladder();
@@ -519,25 +542,124 @@ impl Session {
         Ok(())
     }
 
+    /// The models a graph or a `RenderPolicy::model` may name: the one this session runs, as `"default"`.
+    fn models(&self) -> ModelSet {
+        ModelSet::single(ModelCaps::of(&self.meta))
+    }
+
+    fn graphs_dir() -> PathBuf {
+        crate::settings::Paths::detect().crate_dir.join("graphs")
+    }
+
     /// The render graph of scene mode: `graphs/default.ugraph` next to Cargo.toml when there is one, else the built-in default. A graph
     /// that does not parse, or does not suit the model, is an error (naming the file when it came from one).
     fn load_graph(&self) -> Result<Graph> {
-        let file = crate::settings::Paths::detect().crate_dir.join("graphs").join("default.ugraph");
+        let file = Self::graphs_dir().join("default.ugraph");
         let (text, from_file) = match std::fs::read_to_string(&file) {
             Ok(t) => (t, true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (graph::DEFAULT_GRAPH.to_string(), false),
             Err(e) => bail!("{}: {e}", file.display()),
         };
-        graph::parse(&text, ModelCaps::of(&self.meta)).map_err(|e| if from_file { anyhow!("{}: {e}", file.display()) } else { anyhow!(e) })
+        graph::parse_with(&text, &self.models()).map_err(|e| if from_file { anyhow!("{}: {e}", file.display()) } else { anyhow!(e) })
+    }
+
+    /// Makes `graph` the running graph: compiles its `custom:kernel` passes (all or nothing: on an error the old graph keeps running
+    /// untouched), then takes its routing and the numbers it sets (only the ones it mentions) and its debug view when that changed. Call
+    /// with no frame in flight (`flush` first).
+    fn install_graph(&mut self, graph: Graph) -> Result<()> {
+        let dir = Self::graphs_dir();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()));
+        let kernels = graph.custom_kernels(&read).map_err(|e| anyhow!(e))?;
+        self.pipe.set_custom_kernels(&kernels)?;
+        let a = graph.applied();
+        self.scene.set_routing(graph.routing());
+        self.scene.apply(&a);
+        if let Some(v) = a.lod_scale {
+            self.lod_scale = v as f32;
+        }
+        if a.ladder != self.ladder_override {
+            self.ladder_override = a.ladder.clone();
+            self.scene.sprites = Default::default(); // another ladder, other sprite sizes
+        }
+        if let Some(v) = a.sr_max_objects {
+            self.sr_cfg.max_objects = v;
+        }
+        if let Some(v) = a.sr_enter_ratio {
+            self.sr_cfg.enter_ratio = v;
+        }
+        if let Some(v) = a.sr_exit_ratio {
+            self.sr_cfg.exit_ratio = v;
+        }
+        if let Some(v) = a.sr_max_ratio {
+            self.sr_cfg.max_ratio = v;
+        }
+        let new_aov = graph.aov();
+        if self.graph.as_ref().map(|g| g.aov()) != Some(new_aov) {
+            self.aov = new_aov;
+        }
+        for p in self.scene.policy_problems(&self.engine.world) {
+            eprintln!("[graph] {p}");
+        }
+        self.graph = Some(graph);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Applies the render graph edits scripts recorded (`engine().render().graph()`) as one batch: they are applied to a copy of the
+    /// running graph, the copy is validated as a whole and its custom kernels are compiled, and only then does it replace the running
+    /// graph. Any failure leaves the running graph and kernels exactly as they were and reports the reason to the scripts and the HUD.
+    fn apply_graph_edits(&mut self) {
+        let ops = self.engine.take_graph_edit();
+        if ops.is_empty() {
+            return;
+        }
+        let Some(current) = self.graph.clone() else {
+            self.engine.reject_graph_edit("there is no render graph yet (it is loaded when scene mode starts)");
+            return;
+        };
+        let edits: Vec<Edit> = ops
+            .into_iter()
+            .map(|op| match op {
+                GraphOp::Enable { pass, on } => Edit::Enable { pass, on },
+                GraphOp::Set { target, values } => Edit::Set { target, values },
+                GraphOp::InsertAfter { after, name, kind, enabled, settings } => Edit::InsertAfter { after, pass: NewPass { name, kind, enabled, settings } },
+                GraphOp::Remove { pass } => Edit::Remove { pass },
+                GraphOp::Replace { text } => Edit::Replace { text },
+            })
+            .collect();
+        let result = current.edited(&edits, &self.models()).map_err(|e| anyhow!(e)).and_then(|g| {
+            let _ = self.flush()?;
+            self.install_graph(g)
+        });
+        match result {
+            Ok(()) => {
+                // a new ladder may name resolutions the engine has not run yet
+                let rs = self.scene_ladder();
+                if rs.len() > 1 {
+                    if let Err(e) = self.pipe.warm_resolutions(&rs) {
+                        self.engine.say(format!("render graph: {e:#}"));
+                    }
+                }
+            }
+            Err(e) => self.engine.reject_graph_edit(format!("{e:#}")),
+        }
     }
 
     /// The passes of this frame: the graph's enabled passes, with DLSS following the app's DLSS setting (see
-    /// `Graph::scene_passes_with_superres`).
-    fn scene_pass_list(&self) -> Vec<ScenePass> {
-        match &self.graph {
+    /// `Graph::scene_passes_with_superres`), and the GPU debug view (`Normal`, `Depth`, `Alpha`) the session shows, if any.
+    fn scene_pass_list(&mut self) -> Vec<ScenePass> {
+        let mut list = match &self.graph {
             Some(g) => g.scene_passes_with_superres(self.sr_cfg.enabled),
             None => DEFAULT_SCENE_PASSES.to_vec(),
+        };
+        if let Some(v) = self.aov.gpu() {
+            if list.contains(&ScenePass::Composite) {
+                list.push(ScenePass::Aov(v));
+            } else {
+                self.engine.say(format!("the {} view is drawn by the composite pass, which the render graph does not run", self.aov.name()));
+            }
         }
+        list
     }
 
     /// The render graph of scene mode (None until the scene was entered).
@@ -566,6 +688,7 @@ impl Session {
     /// Switches the debug view when a script asked for one (`engine().render().set_aov(..)`); a name that is not a view is reported on
     /// the HUD.
     fn apply_aov_request(&mut self) {
+        self.apply_graph_edits();
         if let Some(name) = self.engine.take_aov_request() {
             match Aov::parse(&name) {
                 Ok(a) => self.set_aov(a),
@@ -584,15 +707,31 @@ impl Session {
     /// Resolution steps usable by the scene LOD / the T key, ascending: a ladder inside the range of a dynamic engine, otherwise
     /// the resolutions that have an engine.
     fn ladder(&self) -> Vec<usize> {
-        match self.pipe.dyn_range() {
+        let base = match self.pipe.dyn_range() {
             Some((lo, hi)) => {
-                let mut v: Vec<usize> = LOD_STEPS.iter().copied().filter(|r| *r >= lo && *r <= hi).collect();
-                if !v.contains(&hi) {
+                let steps: &[usize] = self.ladder_override.as_deref().unwrap_or(&LOD_STEPS);
+                let mut v: Vec<usize> = steps.iter().copied().filter(|r| *r >= lo && *r <= hi).collect();
+                if self.ladder_override.is_none() && !v.contains(&hi) {
                     v.push(hi);
                 }
                 v
             }
-            None => self.pipe.engine_resolutions(),
+            None => {
+                let have = self.pipe.engine_resolutions();
+                match &self.ladder_override {
+                    Some(o) => have.iter().copied().filter(|r| o.contains(r)).collect(),
+                    None => have,
+                }
+            }
+        };
+        if base.is_empty() {
+            // the graph's ladder names nothing this model can run: keep the built-in steps
+            match self.pipe.dyn_range() {
+                Some((lo, hi)) => vec![lo.max(LOD_STEPS[0]), hi],
+                None => self.pipe.engine_resolutions(),
+            }
+        } else {
+            base
         }
     }
 

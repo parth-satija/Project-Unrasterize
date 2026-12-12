@@ -20,7 +20,7 @@ pub mod input;
 pub mod params;
 
 pub use behavior::{Behavior, DynBehavior};
-pub use ctx::{Commands, Ctx, EngineCmd, EngineControl, Event, Time};
+pub use ctx::{Commands, Ctx, EngineCmd, EngineControl, Event, GraphEdit, GraphOp, Time};
 pub use host::{ScriptHost, ScriptRegistry};
 pub use input::{Binding, Input, InputMap, Key};
 

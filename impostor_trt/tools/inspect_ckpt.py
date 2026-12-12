@@ -100,6 +100,7 @@ def main():
         "resolution": res,
         "k_max": int(cfg.get("k_max", 3)),
         "base_ch": int(sh["base"]),
+        "fast": bool(sh.get("fast", False)),
         "fov_deg": float(cfg["fov_deg"]) if cfg.get("fov_deg") else None,
         "step": int(ck["step"]) if ck.get("step") is not None else None,
         "best": float(best) if best is not None and float(best) > -1e8 else None,

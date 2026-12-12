@@ -123,10 +123,21 @@ import math
 import sys
 from pathlib import Path
 
+import traceback
+
 import numpy as np
 import bpy
 import bmesh
 from mathutils import Vector, Matrix
+
+# curve_export.py (pure numpy) lives next to this script; Blender runs the script by path, so add its folder to sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import curve_export
+    import gzc_format          # hi-res depth goes into a .gzc (zstd frames); the zstandard package is only needed when it is written
+except Exception as _exc:          # the renders themselves never depend on it; --curves reports the problem
+    curve_export = None
+    _CURVE_IMPORT_ERROR = repr(_exc)
 
 # Depth written for every background pixel. The training code treats anything
 # >= 1e5 as "no surface". The raw depth pass does NOT provide this by itself:
@@ -198,6 +209,25 @@ def parse_args():
                          help="Row order of the EXR passes as OpenEXR returns them. 'auto' (default) "
                               "checks it against the real camera on the first view of every asset "
                               "(see detect_row_flip); the other two force it.")
+    # --- extra data for Fu7Functest / Co6Funcnet (README 6c.4) -------------------------------------------------
+    parser.add_argument("--curves", action="store_true",
+                         help="Also export mesh-derived curves (curves.npz + curves_report.json): static creases / material "
+                              "boundaries with persistent ids, per-view visible occluding contours, visibility, and the "
+                              "alignment gate. Never fails the render: problems are written to curves_report.json.")
+    parser.add_argument("--hires_res", type=int, default=0,
+                         help="With a value > 0 (README: 1024) every view is rendered a second time at this resolution, passes "
+                              "depth + mask + normal. Stored only with --hires_gzc (hr.gzc); always used for the "
+                              "curve visibility test and the alignment gate (needs --curves). 0 = use the base-resolution passes.")
+    parser.add_argument("--hires_gzc", action="store_true",
+                         help="With --hires_res: keep the hi-res depth of every view in RAM (zstd-compressed as it is rendered) and write ONE "
+                              "hr.gzc for the asset at the end (same container as convert_gpu_cache.py, 2 planes: low / high byte of "
+                              "fp16(depth / R), mask = depth > 0, decodable with the same nvCOMP path as planes 9/10). Nothing hi-res is "
+                              "written per view. Needs `pip install zstandard` in Blender's Python; without it hi-res storage is skipped.")
+    parser.add_argument("--curve_crease_deg", type=float, default=35.0, help="dihedral angle that makes an edge a crease")
+    parser.add_argument("--curve_bez_tol", type=float, default=0.0015, help="Bezier fit tolerance in R units")
+    parser.add_argument("--curve_vis_tol", type=float, default=0.04, help="visibility depth tolerance in R units")
+    parser.add_argument("--curve_max_static_segs", type=int, default=3000)
+    parser.add_argument("--curve_max_contour_segs", type=int, default=1200)
     return parser.parse_args(argv)
 
 
@@ -904,7 +934,7 @@ def _orient(arr, flip_rows: bool):
     return arr[::-1] if flip_rows else arr
 
 
-def exr_to_npy_file(exr_path: Path, npy_path: Path, fg_depth_max: float, flip_rows: bool = False):
+def exr_to_npy_file(exr_path: Path, npy_path, fg_depth_max: float, flip_rows: bool = False):
     """Depth: single-channel -> float32 (H, W), origin top-left, background = 1e10.
 
     Only pixels with 0 < depth < fg_depth_max (= camera distance + margin *
@@ -925,7 +955,8 @@ def exr_to_npy_file(exr_path: Path, npy_path: Path, fg_depth_max: float, flip_ro
     with np.errstate(invalid="ignore"):
         fg = np.isfinite(depth) & (depth > 0.0) & (depth < fg_depth_max)
     depth = np.where(fg, depth, np.float32(BG_DEPTH_VALUE)).astype(np.float32)
-    np.save(str(npy_path), depth)
+    if npy_path is not None:          # None: only return the array (hi-res pass)
+        np.save(str(npy_path), depth)
     return depth
 
 
@@ -1076,6 +1107,129 @@ def detect_row_flip(depth_exr: Path, cam_obj, scene, verts_world) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Fu7Functest / Co6Funcnet data: evaluated mesh, camera, 1024 px pass (README 6c.4)
+# ---------------------------------------------------------------------------
+
+def extract_eval_mesh(objects, radius: float):
+    """Evaluated (post-modifier) geometry of all asset meshes, exactly as compute_bounds sees it: world-space vertices in
+    R units (world / radius, the unit of pose['vec'][7:10]), triangles, and a material id per triangle (same material name =
+    same id, no material = -1)."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    verts, tris, mats, ids, base = [], [], [], {}, 0
+    for obj in objects:
+        eval_obj = obj.evaluated_get(depsgraph)
+        try:
+            mesh = eval_obj.to_mesh()
+        except RuntimeError:
+            mesh = None
+        if mesh is None:
+            continue
+        if not len(mesh.vertices):
+            eval_obj.to_mesh_clear()
+            continue
+        mesh.calc_loop_triangles()
+        nv, nt = len(mesh.vertices), len(mesh.loop_triangles)
+        co = np.empty(nv * 3, np.float32)
+        mesh.vertices.foreach_get("co", co)
+        m = np.array(eval_obj.matrix_world, dtype=np.float64)
+        verts.append(co.reshape(-1, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3])
+        tv = np.empty(nt * 3, np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tv)
+        tm = np.zeros(nt, np.int32)
+        try:
+            mesh.loop_triangles.foreach_get("material_index", tm)
+        except Exception:
+            pass
+        names = [(s.material.name if s.material else None) for s in eval_obj.material_slots]
+        lut = np.array([ids.setdefault(n, len(ids)) if n is not None else -1 for n in names] or [-1], np.int64)
+        tris.append(tv.reshape(-1, 3).astype(np.int64) + base)
+        mats.append(lut[np.clip(tm, 0, len(lut) - 1)])
+        base += nv
+        eval_obj.to_mesh_clear()
+    if not verts:
+        raise RuntimeError("no evaluated geometry")
+    return np.concatenate(verts) / radius, np.concatenate(tris), np.concatenate(mats)
+
+
+def blender_camera(cam_obj, radius: float, res: int, fov: float):
+    """curve_export.Camera of the REAL Blender camera (R units), so the curves are projected exactly as the render was."""
+    m = np.array(cam_obj.matrix_world, dtype=np.float64)
+    return curve_export.Camera(m[:3, 3] / radius, m[:3, :3], curve_export.focal_px(res, fov), res)
+
+
+def exr_rgb_array(exr_path: Path, flip_rows: bool):
+    """First three channels of an EXR as float32 (H, W, 3), no remap (used for the normal pass of the hi-res gate)."""
+    channels, w, h = _read_exr_channels(exr_path)
+    names = list(channels.keys())
+    sample = channels[names[0]]
+    if sample.ndim == 3 and sample.shape[-1] >= 3:
+        arr = sample[..., :3]
+    else:
+        c0 = _find_channel(names, "R", "X") or names[0]
+        c1 = _find_channel(names, "G", "Y") or names[1 % len(names)]
+        c2 = _find_channel(names, "B", "Z") or names[2 % len(names)]
+        arr = np.stack([channels[c0], channels[c1], channels[c2]], axis=-1)
+    return _orient(np.asarray(arr, np.float32), flip_rows)
+
+
+def exr_mask_array(exr_path: Path, flip_rows: bool):
+    channels, w, h = _read_exr_channels(exr_path)
+    names = list(channels.keys())
+    sample = channels[names[0]]
+    arr = sample[..., 0] if sample.ndim == 3 else channels[_find_channel(names, "V", "X", "R") or names[0]]
+    return _orient(np.asarray(arr), flip_rows) > 0.5
+
+
+def render_hires_view(scene, nodes, out_dir: Path, stem: str, res_hr: int, base_res: int, fg_depth_max: float,
+                      flip_rows: bool):
+    """Second render of the current camera at res_hr. Returns (depth float32 with 1e10 background, mask bool, normal float32).
+    The rgb output node is muted for this pass (nothing reads it); leftovers are deleted."""
+    rgb_out, normal_out, depth_out, mask_out = nodes
+    scene.render.resolution_x = scene.render.resolution_y = res_hr
+    _set_output_target(rgb_out, out_dir, f"{stem}_hr_rgb_")
+    _set_output_target(normal_out, out_dir, f"{stem}_hr_normal_")
+    _set_output_target(depth_out, out_dir, f"{stem}_hr_depth_")
+    if mask_out is not None:
+        _set_output_target(mask_out, out_dir, f"{stem}_hr_mask_")
+    muted = False
+    try:
+        rgb_out.mute = True
+        muted = True
+    except Exception:
+        pass
+    try:
+        bpy.ops.render.render(write_still=True)
+    finally:
+        if muted:
+            rgb_out.mute = False
+        scene.render.resolution_x = scene.render.resolution_y = base_res
+    for p in out_dir.glob(f"{stem}_hr_rgb_*"):
+        p.unlink(missing_ok=True)
+    d_exr = _finalize_output_file(out_dir, f"{stem}_hr_depth_", out_dir / f"{stem}_hr_depth_tmp.exr")
+    n_exr = _finalize_output_file(out_dir, f"{stem}_hr_normal_", out_dir / f"{stem}_hr_normal_tmp.exr")
+    m_exr = (_finalize_output_file(out_dir, f"{stem}_hr_mask_", out_dir / f"{stem}_hr_mask_tmp.exr")
+             if mask_out is not None else None)
+    if d_exr is None:
+        raise RuntimeError("hi-res depth pass produced no file")
+    depth = exr_to_npy_file(d_exr, None, fg_depth_max, flip_rows=flip_rows)
+    mask = depth < 1e8
+    if m_exr is not None:
+        mask &= exr_mask_array(m_exr, flip_rows)
+    normal = exr_rgb_array(n_exr, flip_rows) if n_exr is not None else None
+    for p in (d_exr, n_exr, m_exr):
+        if p is not None:
+            p.unlink(missing_ok=True)
+    return depth, mask, normal
+
+
+def hr_planes(depth, radius: float):
+    """depth (H, W) float32, 1e10 = background -> uint8 [1, 2, H, W]: low / high byte of fp16(depth / radius), 0 = background.
+    Same plane convention as planes 9 / 10 of the training cache (see gzc_format.py), so existing readers decode it unchanged."""
+    z = np.where(depth < 1e8, depth / radius, 0.0).astype("<f2")
+    return np.ascontiguousarray(np.moveaxis(z.view(np.uint8).reshape(depth.shape + (2,)), -1, 0))[None]
+
+
 def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str = None):
     """Renders exactly one asset (imported from `mesh_path` or `blend_file`)
     into `out_dir`, using the same 60-view Fibonacci pipeline regardless of
@@ -1122,6 +1276,31 @@ def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str
     gizmo_length = radius * 0.6
     camera_distance = radius * args.camera_distance_factor
     fitted_fov = fit_camera_to_radius(cam_obj, radius, camera_distance)
+
+    # Fu7Functest / Co6Funcnet data (optional). Any failure here is written to curves_report.json and never fails the render.
+    exporter, curve_err = None, None
+    hr_frames, hr_ids, hr_store = [], [], bool(args.hires_gzc and args.hires_res > 0)
+    if hr_store:
+        try:
+            import zstandard  # noqa: F401
+        except ImportError:
+            hr_store = False
+            print("[blender_render_asset] WARNING: --hires_gzc needs the zstandard package in Blender's Python "
+                  "(<blender>/<ver>/python/bin/python -m pip install zstandard); hi-res depth will NOT be stored")
+    vis_res = args.hires_res if args.hires_res > 0 else args.resolution
+    if args.curves:
+        try:
+            if curve_export is None:
+                raise RuntimeError(f"cannot import curve_export.py: {_CURVE_IMPORT_ERROR}")
+            cv, ct_, cm = extract_eval_mesh(objects, radius)
+            exporter = curve_export.CurveExporter(
+                cv, ct_, cm, radius, fitted_fov, vis_res,
+                params=dict(crease_deg=args.curve_crease_deg, bez_tol=args.curve_bez_tol, vis_tol=args.curve_vis_tol,
+                            max_static_segs=args.curve_max_static_segs, max_contour_segs=args.curve_max_contour_segs),
+                log=lambda s: print(f"[blender_render_asset] {s}"))
+        except Exception:
+            curve_err = traceback.format_exc()
+            print(f"[blender_render_asset] WARNING: curve export disabled for this asset:\n{curve_err}")
     # Nothing of the asset can be deeper than this along the view axis; everything
     # beyond it in the depth pass is background (see exr_to_npy_file).
     fg_depth_max = camera_distance + FG_DEPTH_MARGIN * radius
@@ -1227,8 +1406,51 @@ def render_one_asset(out_dir: Path, args, mesh_path: str = None, blend_file: str
         with open(out_dir / f"{stem}_pose.json", "w") as f:
             json.dump(pose, f)
 
+        if exporter is not None and curve_err is None:
+            try:
+                if args.hires_res > 0:
+                    depth_v, mask_v, normal_v = render_hires_view(
+                        scene, (rgb_out, normal_out, depth_out, mask_out), out_dir, stem, args.hires_res,
+                        args.resolution, fg_depth_max, bool(flip_rows))
+                    if hr_store:
+                        hr_frames.append(gzc_format.compress_block(hr_planes(depth_v, radius))[0])
+                        hr_ids.append(i)
+                else:
+                    from PIL import Image
+                    depth_v, mask_v = depth_arr, depth_arr < 1e8
+                    normal_v = np.asarray(Image.open(out_dir / f"{stem}_normal.png").convert("RGB"), np.float32) / 255.0 * 2.0 - 1.0
+                exporter.add_view(i, blender_camera(cam_obj, radius, vis_res, fitted_fov), depth_v / radius, mask_v, normal_v)
+            except Exception:
+                curve_err = traceback.format_exc()
+                print(f"[blender_render_asset] WARNING: curve export stopped at {stem}:\n{curve_err}")
+
         print(f"[blender_render_asset] {i+1}/{len(view_angles)}  "
               f"az={math.degrees(azimuth):.1f} el={math.degrees(elevation):.1f}")
+
+    if hr_frames:
+        try:
+            gzc_format.write_asset_file(
+                out_dir / "hr.gzc", out_dir.name.replace(".tmp_render_", ""), args.hires_res, radius, hr_ids, hr_frames, 3,
+                [len(hr_ids), 0, 0], ch=2, extra=dict(kind="hr_depth", planes=["depth_lo", "depth_hi"], depth="fp16(depth/R), 0 = background"))
+            print(f"[blender_render_asset] hr.gzc: {len(hr_ids)} views at {args.hires_res} px, "
+                  f"{(out_dir / 'hr.gzc').stat().st_size / 2 ** 20:.1f} MiB")
+        except Exception:
+            print(f"[blender_render_asset] WARNING: could not write hr.gzc:\n{traceback.format_exc()}")
+
+    if args.curves:
+        rpt_path = out_dir / "curves_report.json"
+        if exporter is not None and curve_err is None:
+            try:
+                rep = exporter.finalize(out_dir / "curves.npz", rpt_path)
+                print(f"[blender_render_asset] curves: gate {'PASS' if rep['ok'] else 'FAIL'} "
+                      f"(contour median {rep['contour_median_px']:.2f} px, p90 {rep['contour_p90_px']:.2f} px, outline recall "
+                      f"{rep['outline_recall_2px']:.2f}, crease F2 {rep['crease_f2']:.2f}) {rep['flags']}")
+            except Exception:
+                curve_err = traceback.format_exc()
+        if curve_err is not None:
+            (out_dir / "curves.npz").unlink(missing_ok=True)
+            rpt_path.write_text(json.dumps({"ok": False, "error": curve_err}, indent=1), encoding="utf-8")
+            print(f"[blender_render_asset] curves: FAILED, see {rpt_path.name} (the renders are unaffected)")
 
     for scratch in out_dir.glob("_scratch_main_render*"):
         scratch.unlink(missing_ok=True)

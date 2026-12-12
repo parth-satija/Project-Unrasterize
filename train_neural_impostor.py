@@ -272,6 +272,11 @@ def parse_args():
                    help="probability of invalidating one random source view per batch")
     p.add_argument("--vis_tol", type=float, default=0.04, help="visibility depth tolerance (R units)")
     p.add_argument("--base_ch", type=int, default=32)
+    p.add_argument("--fast", action="store_true",
+                   help="ONE switch for the sub-millisecond architecture (OPTIMIZATION_PLAN.md B1+B2+B3): BatchNorm instead of "
+                        "GroupNorm (folds into the conv at export), pixel-unshuffle stride-2 stem, U-Net and heads at H/2, "
+                        "softmax blend + residuals composed at full resolution against the full-res warp. Changes the "
+                        "architecture: a --fast checkpoint only resumes with --fast (and vice versa). Stored in the checkpoint args.")
     # optimisation (defaults sized for RTX 5070 mobile, 8 GB)
     p.add_argument("--batch_size", type=int, default=8)
     p.add_argument("--accum", type=int, default=1)
@@ -1273,10 +1278,11 @@ def _gn(c):
 
 
 class Block(nn.Module):
-    def __init__(self, cin, cout, stride=1):
+    def __init__(self, cin, cout, stride=1, bn=False):
         super().__init__()
         self.c = nn.Conv2d(cin, cout, 3, stride, 1)
-        self.n = nn.GroupNorm(_gn(cout), cout)
+        # bn=True (--fast): BatchNorm folds into the conv at export, so conv + bias + SiLU fuse into one TensorRT kernel
+        self.n = nn.BatchNorm2d(cout) if bn else nn.GroupNorm(_gn(cout), cout)
         self.a = nn.SiLU()
 
     def forward(self, x):
@@ -1287,18 +1293,25 @@ class ImpostorNet(nn.Module):
     """Shared per-view encoder -> masked mean/max over views -> small U-Net ->
     per-view softmax blend weights (+hole slot), residuals, alpha, depth."""
 
-    def __init__(self, base=32, c=16, widths=(48, 64, 96), vis_prior=4.0):
+    def __init__(self, base=32, c=16, widths=(48, 64, 96), vis_prior=4.0, fast=False):
         super().__init__()
         w1, w2, w3 = widths
         self.vis_prior = vis_prior
-        self.enc = nn.Sequential(Block(N_VIEW_CH, c), Block(c, c))
-        self.in0 = Block(2 * c + N_GLOB_CH, base)
-        self.d1 = nn.Sequential(Block(base, w1, 2), Block(w1, w1))
-        self.d2 = nn.Sequential(Block(w1, w2, 2), Block(w2, w2))
-        self.d3 = nn.Sequential(Block(w2, w3, 2), Block(w3, w3))
-        self.u2 = Block(w3 + w2, w2)
-        self.u1 = Block(w2 + w1, w1)
-        self.u0 = Block(w1 + base, base)
+        self.fast = fast
+        bn = fast
+        if fast:
+            # stride-2 stem: pixel-unshuffle (13 -> 52 channels at H/2) so the 3 per-view encoders never run at full resolution
+            self.stem = nn.PixelUnshuffle(2)
+            self.enc = nn.Sequential(Block(4 * N_VIEW_CH, c, bn=bn), Block(c, c, bn=bn))
+        else:
+            self.enc = nn.Sequential(Block(N_VIEW_CH, c), Block(c, c))
+        self.in0 = Block(2 * c + N_GLOB_CH, base, bn=bn)
+        self.d1 = nn.Sequential(Block(base, w1, 2, bn), Block(w1, w1, bn=bn))
+        self.d2 = nn.Sequential(Block(w1, w2, 2, bn), Block(w2, w2, bn=bn))
+        self.d3 = nn.Sequential(Block(w2, w3, 2, bn), Block(w3, w3, bn=bn))
+        self.u2 = Block(w3 + w2, w2, bn=bn)
+        self.u1 = Block(w2 + w1, w1, bn=bn)
+        self.u0 = Block(w1 + base, base, bn=bn)
         self.h_view = nn.Conv2d(c + base, 1, 1)
         self.h_hole = nn.Conv2d(base, 1, 1)
         self.h_hole_rgb = nn.Conv2d(base, 3, 1)
@@ -1310,7 +1323,54 @@ class ImpostorNet(nn.Module):
         for m in (self.h_rgb, self.h_nrm, self.h_depth, self.h_alpha):
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
 
+    def _view_logits(self, f, g):
+        """Per-view blend logits at the working resolution. A method so the ONNX export can swap in the equivalent split form
+        (archs.patch_impostor_fast_for_export) that evaluates the decoder half of the 1x1 conv once instead of K times."""
+        B, K, _, h, w = f.shape
+        return self.h_view(torch.cat([f.flatten(0, 1), g.repeat_interleave(K, 0)], 1)).view(B, K, h, w)
+
+    def _forward_fast(self, w):
+        """--fast: encoder, U-Net and all heads run at H/2; the per-view softmax, the residuals and the compose against the
+        warped source pixels run at full resolution, so detail still comes from the source pixels (not from the network)."""
+        feats, vv = w["feats"], w["vv"]
+        B, K, _, H, W = feats.shape
+        if H % 2 or W % 2:
+            raise ValueError(f"--fast needs an even H and W, got {H}x{W}")
+        h2, w2 = H // 2, W // 2
+        f = self.enc(self.stem(feats.flatten(0, 1))).view(B, K, -1, h2, w2)          # [B,K,c,H/2,W/2]
+        m = vv[:, :, None, None, None]
+        mean = (f * m).sum(1) / m.sum(1).clamp_min(1.0)
+        mx = f.masked_fill(m == 0, -1e4).amax(1)
+        glob = F.avg_pool2d(w["glob"].to(mean.dtype), 2)
+        x0 = self.in0(torch.cat([mean, mx, glob], 1))
+        x1 = self.d1(x0); x2 = self.d2(x1); x3 = self.d3(x2)
+        up = lambda t, ref: F.interpolate(t, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        y2 = self.u2(torch.cat([up(x3, x2), x2], 1))
+        y1 = self.u1(torch.cat([up(y2, x1), x1], 1))
+        g = self.u0(torch.cat([up(y1, x0), x0], 1))                                   # [B,base,H/2,W/2]
+
+        # heads at H/2 on the pre-activation values, then ONE bilinear upsample; softmax / tanh / compose at full res
+        lk = self._view_logits(f, g)
+        heads = torch.cat([lk, self.h_hole(g), self.h_hole_rgb(g), self.h_hole_nrm(g),
+                           self.h_rgb(g), self.h_nrm(g), self.h_alpha(g), self.h_depth(g)], 1)
+        heads = F.interpolate(heads, size=(H, W), mode="bilinear", align_corners=False)
+        lk, hl, hrgb, hnrm, rrgb, rnrm, al, dp = torch.split(heads, [K, 1, 3, 3, 3, 3, 1, 1], 1)
+        lk = lk + self.vis_prior * (w["vis"][:, :, 0] - 1.0)
+        lk = lk.masked_fill(vv[:, :, None, None] == 0, -1e4)
+        wts = torch.softmax(torch.cat([lk, hl], 1).float(), 1).to(heads.dtype)
+        wk, wh = wts[:, :K].unsqueeze(2), wts[:, K:]
+        rgb = (wk * w["wrgb"].to(heads.dtype)).sum(1) + wh * hrgb + 0.2 * torch.tanh(rrgb)
+        nrm = (wk * w["wnrm"].to(heads.dtype)).sum(1) + wh * hnrm + 0.3 * torch.tanh(rnrm)
+        mask_cue = (w["feats"][:, :, 7] * m[:, :, 0]).sum(1, keepdim=True) / m[:, :, 0].sum(1, keepdim=True).clamp_min(1.0)
+        alpha_logit = al + 3.0 * (mask_cue.to(heads.dtype) - 0.5)                     # full-res mask cue keeps the silhouette sharp
+        d_base = torch.where(w["valid_t"], w["d0"], torch.full_like(w["d0"], 2.5)).to(heads.dtype)
+        depth = d_base + 0.3 * torch.tanh(dp)
+        return dict(rgb=rgb.float(), nrm=F.normalize(nrm.float(), dim=1, eps=1e-4),
+                    alpha_logit=alpha_logit.float(), depth=depth.float(), weights=wts.float())
+
     def forward(self, w):
+        if self.fast:
+            return self._forward_fast(w)
         feats, vv = w["feats"], w["vv"]
         B, K, _, H, W = feats.shape
         # any H, W works: the decoder resizes its features to the size of the skip tensor (see `up`)
@@ -1350,6 +1410,10 @@ class EMA:
     @torch.no_grad()
     def update(self, model):
         torch._foreach_lerp_(list(self.model.parameters()), list(model.parameters()), 1.0 - self.decay)   # one fused launch
+        # BatchNorm running statistics are buffers, not parameters: copy them (a no-op for the GroupNorm model, which has none)
+        eb = [b for b in self.model.buffers() if b.dtype.is_floating_point]
+        if eb:
+            torch._foreach_copy_(eb, [b for b in model.buffers() if b.dtype.is_floating_point])
 
 
 # =============================================================================
@@ -1767,7 +1831,7 @@ def run_selftest(cfg):
     print(f"[selftest] tight crop {r2}px (h=0.36 of {h_full:.3f}): warp-blend PSNR(covered fg)={p2:.1f} dB | "
           f"depth L1={d2.item():.4f} R | coverage={c2.item():.2f}  ", "PASS" if mr_ok else "FAIL")
     ok = ok and reg_ok and mr_ok
-    model = ImpostorNet(base=cfg.base_ch).to(dev)
+    model = ImpostorNet(base=cfg.base_ch, fast=cfg.fast).to(dev)
     print(f"[selftest] model params: {count_params(model):.2f} M")
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     first = last = None
@@ -1801,7 +1865,7 @@ def run_bench(cfg):
     K = cfg.k_max
     amp = dev.type == "cuda" and not cfg.no_amp
     g = prepare_batch(synthetic_batch(cfg.batch_size, K, res, f, seed=2), dev)
-    model = ImpostorNet(base=cfg.base_ch).to(dev)
+    model = ImpostorNet(base=cfg.base_ch, fast=cfg.fast).to(dev)
     print(f"[bench] params {count_params(model):.2f} M  batch={cfg.batch_size} K={K} res={res} amp={amp}")
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=dev.type == "cuda")
     fwd = torch.compile(model) if cfg.compile else model
@@ -1934,7 +1998,7 @@ def run_train(cfg):
             fail(f"--res_set must hold values between 16 and --resolution ({cfg.resolution}), got {cfg.res_set!r}")
         cams, h_min = {r: Cam(r, dev) for r in res_set}, float(ratios.min() * h_full)
         print(f"[data] multires: target resolutions {res_set}, tight crops, p_loose={cfg.p_loose}")
-    model = ImpostorNet(base=cfg.base_ch).to(dev)
+    model = ImpostorNet(base=cfg.base_ch, fast=cfg.fast).to(dev)
     ema = EMA(model, cfg.ema)
     use_graph = cfg.cuda_graph
     if use_graph:
@@ -1945,7 +2009,8 @@ def run_train(cfg):
     opt, graph_ok = make_optimizer(model, cfg, dev, use_graph)
     use_graph = use_graph and graph_ok
     lpips_fn = make_lpips(cfg, dev)
-    print(f"[model] {count_params(model):.2f} M params  amp={amp}  batch={cfg.batch_size}x{cfg.accum}")
+    print(f"[model] {'fast (BatchNorm, H/2 net + heads)' if cfg.fast else 'baseline (GroupNorm, full-res)'}  "
+          f"{count_params(model):.2f} M params  amp={amp}  batch={cfg.batch_size}x{cfg.accum}")
     fwd = torch.compile(model) if cfg.compile else model
 
     step, best = 0, -1e9
@@ -1954,6 +2019,9 @@ def run_train(cfg):
         if ck_path:
             try:
                 ck = torch.load(ck_path, map_location=dev, weights_only=False)
+                if bool(ck.get("args", {}).get("fast", False)) != bool(cfg.fast):
+                    raise ValueError(f"architecture mismatch: checkpoint was trained {'with' if ck['args'].get('fast') else 'without'} "
+                                     f"--fast but this run is {'with' if cfg.fast else 'without'} it")
                 model.load_state_dict(ck["model"]); ema.model.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"])
             except Exception as e:
                 if streamer is not None:

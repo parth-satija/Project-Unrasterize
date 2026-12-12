@@ -102,7 +102,7 @@ def main():
         if arch == "texgeo":
             _sh = archs.shapes_of(arch, _sd)
             TG = archs.texgeo_module()
-            T.ImpostorNet = lambda base=32, _sh=_sh: TG.TextureGeometryNet(
+            T.ImpostorNet = lambda base=32, fast=False, _sh=_sh: TG.TextureGeometryNet(
                 base=_sh["base"], c=_sh["c"], widths=_sh["widths"], signature_dim=_sh["signature_dim"],
                 cond_dim=_sh["cond_dim"], view_freqs=_sh["view_freqs"])
         del _ck, _sd

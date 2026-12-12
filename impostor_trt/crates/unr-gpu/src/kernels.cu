@@ -913,4 +913,299 @@ __global__ void k_scene_present(const float* sc, u32* out, int W, int H) {
     out[i] = (r << 16) | (g << 8) | b;
 }
 
+// ------------------------------------------------------------------------------------------------------------
+// FU7FUNCTEST (curve-only pilot of Co6Funcnet; see pipeline/fu7.rs and train_fu7functest.py)
+// The model works on POINTS along curves, not on pixels. Frame parameters are reused: P_IDX / P_BARY / P_VALID = the K source views,
+// P_TPOS / P_TROT = the target camera, P_HT = h_full (the warped depth d0 is a FULL-frame target depth), P_REL = the tight crop of the
+// target frame as a fraction of the full frame (the training script's per-asset half_ext / h_full), P_CHAN = the display mode:
+//   0 learned curves | 1 learned + dropped candidates (grey) | 2 baseline 3 (visibility test only, no learning)
+//   3 baseline (magenta, under) vs learned | 4 every candidate point (grey, under) + learned
+// ------------------------------------------------------------------------------------------------------------
+#define FU7_F_IN 23
+
+// One thread per network point: n < K*Ps are the source views' points (every S-th of Pp), then Qs skeleton points (every Qstride-th).
+// Writes the 23 features (masked by validity), the network's xy input (fp16, clamped), validity, and the float state for drawing.
+// Port of build_inputs() in train_fu7functest.py: same projection, same visibility rule (3x3 min of the warped depth, tolerance
+// vis_tol, x2 for contours), same feature order.
+__global__ void k_fu7_features(const float* P, const float* vpos, const float* vrot,
+                               const float* pos, const float* tg, const u8* typ_, const u8* vis_, const u8* cor_, const u8* val_, const int* cid_,
+                               const float* sk_pos, const float* sk_tg, const u8* sk_typ, const u8* sk_val, const int* sk_cid,
+                               const float* d0, u16* x_out, u16* xy_out, u16* valid_out, float* xy32, u32* flags, int* cid_out,
+                               int K, int Pp, int S, int Ps, int Qs, int Qstride, int W, float h_full, float vis_tol) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    int N = K * Ps + Qs;
+    if (n >= N) return;
+    const float* tp = P + P_TPOS;
+    const float* tR = P + P_TROT;
+    float hc = fmaxf(P[P_REL], 1e-4f) * h_full;      // half extent of the (tight) target frame, tangent units
+
+    bool skel = n >= K * Ps;
+    float p[3], t[3];
+    int ty, slot, cidv;
+    float visv, corv, angf = 0.f, bary = 0.f, skelf = 0.f, sx = 0.f, sy = 0.f;
+    bool pv;
+    if (!skel) {
+        slot = n / Ps;
+        int j = (n % Ps) * S;
+        int vi = max((int)P[P_IDX + slot], 0);
+        size_t o = (size_t)vi * Pp + j;
+#pragma unroll
+        for (int c = 0; c < 3; c++) { p[c] = pos[o * 3 + c]; t[c] = tg[o * 3 + c]; }
+        ty = typ_[o];
+        visv = (float)vis_[o] / 255.0f;
+        corv = (float)cor_[o];
+        cidv = cid_[o];
+        pv = val_[o] != 0 && P[P_VALID + slot] > 0.5f;
+        bary = P[P_BARY + slot];
+        const float* sp = vpos + vi * 3;
+        const float* sR = vrot + vi * 9;
+        float rel[3] = {p[0] - sp[0], p[1] - sp[1], p[2] - sp[2]};
+        float cs0 = 0.f, cs1 = 0.f, cs2 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 3; i++) { cs0 += rel[i] * sR[i * 3 + 0]; cs1 += rel[i] * sR[i * 3 + 1]; cs2 += rel[i] * sR[i * 3 + 2]; }
+        float dz = fmaxf(-cs2, 1e-3f);
+        sx = cs0 / (dz * h_full);                    // where the point sits in its own source image
+        sy = cs1 / (dz * h_full);
+        float sn = fmaxf(sqrtf(sp[0] * sp[0] + sp[1] * sp[1] + sp[2] * sp[2]), 1e-12f);
+        float tn = fmaxf(sqrtf(tp[0] * tp[0] + tp[1] * tp[1] + tp[2] * tp[2]), 1e-12f);
+        angf = acosf(clampf((sp[0] * tp[0] + sp[1] * tp[1] + sp[2] * tp[2]) / (sn * tn), -1.f, 1.f)) / 0.5f;
+    } else {
+        slot = K;
+        int j = (n - K * Ps) * Qstride;
+#pragma unroll
+        for (int c = 0; c < 3; c++) { p[c] = sk_pos[j * 3 + c]; t[c] = sk_tg[j * 3 + c]; }
+        ty = sk_typ[j];
+        visv = 1.f;
+        corv = 0.f;
+        cidv = sk_cid[j];
+        pv = sk_val[j] != 0;
+        skelf = 1.f;
+    }
+
+    // through the target camera: camera coords = (p - tp) @ tR (rot is row-major, columns are the camera axes in world)
+    float rl[3] = {p[0] - tp[0], p[1] - tp[1], p[2] - tp[2]};
+    float c[3] = {0.f, 0.f, 0.f}, tc[3] = {0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) { c[j] += rl[i] * tR[i * 3 + j]; tc[j] += t[i] * tR[i * 3 + j]; }
+    }
+    float d = fmaxf(-c[2], 1e-3f);
+    float xy0 = c[0] / (d * hc), xy1 = c[1] / (d * hc);
+    float d20 = (tc[0] / d + c[0] * tc[2] / (d * d)) / hc;       // projected tangent direction in the target image
+    float d21 = (tc[1] / d + c[1] * tc[2] / (d * d)) / hc;
+    float dn = fmaxf(sqrtf(d20 * d20 + d21 * d21), 1e-9f);
+    d20 /= dn; d21 /= dn;
+    bool inb = fabsf(xy0) < 1.f && fabsf(xy1) < 1.f && c[2] < -1e-3f;
+    bool pvalid = pv && inb;
+    bool src_ok = visv > 0.5f;
+
+    // visibility against the warped target depth (full-frame target camera, like Geom.splat + close_holes + 3x3 min-pool)
+    float half = 0.5f * (float)W;
+    float u = half * (1.f + c[0] / (d * h_full)), v = half * (1.f - c[1] / (d * h_full));
+    bool inim = u >= 0.f && u < (float)W && v >= 0.f && v < (float)W;
+    float havef = 0.f, vis_t = 0.f, dz_c = 0.f;
+    if (inim) {
+        int iu = min(max((int)floorf(u), 0), W - 1), iv = min(max((int)floorf(v), 0), W - 1);
+        float m = 3.4e38f;
+        for (int dy = -1; dy <= 1; dy++) {
+            int yy = iv + dy;
+            if (yy < 0 || yy >= W) continue;
+            for (int dx = -1; dx <= 1; dx++) {
+                int xx = iu + dx;
+                if (xx < 0 || xx >= W) continue;
+                float q = d0[yy * W + xx];
+                if (q > 0.f && q < m) m = q;
+            }
+        }
+        if (m < 3.4e38f) {
+            havef = 1.f;
+            float dz = d - m;
+            float tol = vis_tol * (1.f + (ty == 0 ? 1.f : 0.f));
+            vis_t = dz <= tol ? 1.f : 0.f;
+            dz_c = clampf(dz / vis_tol, -2.f, 2.f);
+        }
+    }
+
+    int tc3 = min(ty, 2);
+    float xv[FU7_F_IN] = {xy0, xy1, d - 2.5f, d20, d21,
+                          tc3 == 0 ? 1.f : 0.f, tc3 == 1 ? 1.f : 0.f, tc3 == 2 ? 1.f : 0.f,
+                          src_ok ? 1.f : 0.f, dz_c, havef, vis_t, inb ? 1.f : 0.f, angf, bary, skelf,
+                          clampf(sx, -3.f, 3.f), clampf(sy, -3.f, 3.f), corv,
+                          slot == 0 ? 1.f : 0.f, slot == 1 ? 1.f : 0.f, slot == 2 ? 1.f : 0.f, slot == 3 ? 1.f : 0.f};
+    float m = pvalid ? 1.f : 0.f;
+#pragma unroll
+    for (int i = 0; i < FU7_F_IN; i++) x_out[(size_t)n * FU7_F_IN + i] = f2h(xv[i] * m);
+    xy_out[2 * n + 0] = f2h(clampf(xy0, -4.f, 4.f));
+    xy_out[2 * n + 1] = f2h(clampf(xy1, -4.f, 4.f));
+    valid_out[n] = f2h(m);
+    xy32[2 * n + 0] = xy0;
+    xy32[2 * n + 1] = xy1;
+    bool keep0 = src_ok && vis_t > 0.5f && pvalid;      // the non-learned prior: the gate logit starts at 4 * (keep0 - 0.5)
+    flags[n] = (pvalid ? 1u : 0u) | (keep0 ? 2u : 0u) | ((u32)tc3 << 2) | ((u32)min(slot, 15) << 4);
+    cid_out[n] = cidv;
+}
+
+// ---- drawing ---------------------------------------------------------------------------------------------------
+// The canvas is 0x00RRGGBB with the top byte used as a draw PRIORITY while a frame is drawn (atomicMax on the whole word, so a higher
+// priority always wins and, within one priority, the brighter colour): contours 4 > creases 3 > material boundaries 2 > dim layers 1.
+// k_fu7_finish clears the priority byte afterwards.
+__device__ __forceinline__ u32 fu7_rgb(int ty) { return ty == 0 ? 0xF2F4F8u : (ty == 1 ? 0xFFB04Au : 0x4FC3F7u); }
+__device__ __forceinline__ u32 fu7_prio(int ty) { return ty == 0 ? 4u : (ty == 1 ? 3u : 2u); }
+
+// anti-aliased disc of radius r pixels at pixel position (x, y)
+__device__ void fu7_dot(u32* out, int T, float x, float y, float r, u32 rgb, u32 prio) {
+    int x0 = max((int)floorf(x - r - 0.5f), 0), x1 = min((int)ceilf(x + r + 0.5f), T - 1);
+    int y0 = max((int)floorf(y - r - 0.5f), 0), y1 = min((int)ceilf(y + r + 0.5f), T - 1);
+    for (int yy = y0; yy <= y1; yy++) {
+        for (int xx = x0; xx <= x1; xx++) {
+            float dx = ((float)xx + 0.5f) - x, dy = ((float)yy + 0.5f) - y;
+            float cov = clampf(r + 0.5f - sqrtf(dx * dx + dy * dy), 0.f, 1.f);
+            if (cov <= 0.f) continue;
+            u32 R = (u32)((float)((rgb >> 16) & 255u) * cov), G = (u32)((float)((rgb >> 8) & 255u) * cov), B = (u32)((float)(rgb & 255u) * cov);
+            atomicMax(&out[yy * T + xx], (prio << 24) | (R << 16) | (G << 8) | B);
+        }
+    }
+}
+
+// a point of the layer, or - when the next point continues the same curve and is in the same layer - the segment up to it (frame
+// coordinates in [-1, 1], y up)
+__device__ void fu7_emit(u32* out, int T, bool on_a, bool on_b, bool link, float ax, float ay, float bx, float by, float r, u32 rgb, u32 prio) {
+    if (!on_a) return;
+    float px = (ax * 0.5f + 0.5f) * (float)T, py = (0.5f - ay * 0.5f) * (float)T;
+    if (link && on_b) {
+        float qx = (bx * 0.5f + 0.5f) * (float)T, qy = (0.5f - by * 0.5f) * (float)T;
+        float dx = qx - px, dy = qy - py;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.08f * (float)T) {              // a longer jump is a gap between visible pieces, not a continuation
+            int steps = min((int)ceilf(len / fmaxf(0.5f * r, 0.4f)), 256);
+            for (int s = 0; s <= steps; s++) {
+                float f = steps > 0 ? (float)s / (float)steps : 0.f;
+                fu7_dot(out, T, px + dx * f, py + dy * f, r, rgb, prio);
+            }
+            return;
+        }
+    }
+    fu7_dot(out, T, px, py, r, rgb, prio);
+}
+
+struct Fu7Pt { float bx, by, lx, ly; int ty, slot; bool valid, learn, drop, base; };
+
+// state of point n: its projected place (b), its learned place (l = b + offset), and which layers it belongs to
+__device__ Fu7Pt fu7_pt(int n, const float* xy32, const u32* flags, const u16* dl, const u16* off) {
+    Fu7Pt q;
+    u32 f = flags[n];
+    q.valid = (f & 1u) != 0u;
+    bool keep0 = (f & 2u) != 0u;
+    q.ty = (int)((f >> 2) & 3u);
+    q.slot = (int)((f >> 4) & 15u);
+    q.bx = xy32[2 * n]; q.by = xy32[2 * n + 1];
+    q.lx = q.bx + h2f(off[2 * n]); q.ly = q.by + h2f(off[2 * n + 1]);
+    float logit = (keep0 ? 2.f : -2.f) + h2f(dl[n]);   // 4 * (keep0 - 0.5) + learned residual, like predict() in the training script
+    q.learn = q.valid && logit > 0.f;
+    q.drop = q.valid && !q.learn;
+    q.base = q.valid && keep0;
+    return q;
+}
+
+// ground truth for the snapped view: the asset's own visible curves of dataset view P_VIEW_T, projected through the target camera (which IS
+// that view's camera when the viewer is snapped). Within FU7_TOL (frame units, 1 = half the frame; ~0.8% of the canvas) counts as a match.
+#define FU7_TOL 0.016f
+__device__ bool fu7_near_gt(float x, float y, const float* gt_xy, const u32* gt_flags, int Pp) {
+    for (int j = 0; j < Pp; j++) {
+        if (!(gt_flags[j] & 1u)) continue;
+        float dx = gt_xy[2 * j] - x, dy = gt_xy[2 * j + 1] - y;
+        if (dx * dx + dy * dy < FU7_TOL * FU7_TOL) return true;
+    }
+    return false;
+}
+
+__global__ void k_fu7_gt_prep(const float* P, const float* pos, const u8* typ_, const u8* vis_, const u8* val_, const int* cid_,
+                              float* gt_xy, u32* gt_flags, int* gt_cid, int Pp, float h_full) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= Pp) return;
+    int vi = max((int)P[P_VIEW_T], 0);
+    size_t o = (size_t)vi * Pp + j;
+    const float* tp = P + P_TPOS;
+    const float* tR = P + P_TROT;
+    float hc = fmaxf(P[P_REL], 1e-4f) * h_full;
+    float rl[3] = {pos[o * 3] - tp[0], pos[o * 3 + 1] - tp[1], pos[o * 3 + 2] - tp[2]};
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 3; i++) { c0 += rl[i] * tR[i * 3 + 0]; c1 += rl[i] * tR[i * 3 + 1]; c2 += rl[i] * tR[i * 3 + 2]; }
+    float d = fmaxf(-c2, 1e-3f);
+    float x = c0 / (d * hc), y = c1 / (d * hc);
+    bool ok = val_[o] != 0 && vis_[o] > 127 && fabsf(x) < 1.f && fabsf(y) < 1.f && c2 < -1e-3f;
+    gt_xy[2 * j] = x;
+    gt_xy[2 * j + 1] = y;
+    gt_flags[j] = (ok ? 1u : 0u) | ((u32)min((int)typ_[o], 2) << 2);
+    gt_cid[j] = cid_[o];
+}
+
+// P_SRC: 0 = model only | 1 = original only | 2 = compare: original (green, under) + model | 3 = error: model points without an original curve
+// nearby are red (drawn in k_fu7_draw), original points the model missed are blue (here), agreeing model points dim green
+__global__ void k_fu7_gt_draw(const float* P, const float* gt_xy, const u32* gt_flags, const int* gt_cid,
+                              const float* xy32, const u32* flags, const u16* dl, const u16* off, u32* disp, int Pp, int N, int T, float lw) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= Pp) return;
+    int src = (int)P[P_SRC];
+    if (src < 1) return;
+    u32 f = gt_flags[j];
+    if (!(f & 1u)) return;
+    int ty = (int)((f >> 2) & 3u);
+    float x = gt_xy[2 * j], y = gt_xy[2 * j + 1], nx = x, ny = y;
+    bool link = false;
+    if (j + 1 < Pp) {
+        u32 g = gt_flags[j + 1];
+        if ((g & 1u) && gt_cid[j + 1] == gt_cid[j]) { link = true; nx = gt_xy[2 * j + 2]; ny = gt_xy[2 * j + 3]; }
+    }
+    float r = ty == 0 ? lw : 0.75f * lw;
+    if (src == 1) { fu7_emit(disp, T, true, true, link, x, y, nx, ny, r, fu7_rgb(ty), fu7_prio(ty)); return; }
+    if (src == 2) { fu7_emit(disp, T, true, true, link, x, y, nx, ny, 0.9f * lw, 0x3DDC84u, 1u); return; }
+    bool miss = true;
+    for (int n = 0; n < N && miss; n++) {
+        Fu7Pt a = fu7_pt(n, xy32, flags, dl, off);
+        if (!a.learn) continue;
+        float dx = a.lx - x, dy = a.ly - y;
+        if (dx * dx + dy * dy < FU7_TOL * FU7_TOL) miss = false;
+    }
+    fu7_emit(disp, T, miss, miss, link, x, y, nx, ny, 1.1f * lw, 0x3B82F6u, 5u);
+}
+
+__global__ void k_fu7_draw(const float* P, const float* xy32, const u32* flags, const int* cidn, const u16* dl, const u16* off, u32* disp,
+                           int N, int T, float lw, const float* gt_xy, const u32* gt_flags, int Pp) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    Fu7Pt a = fu7_pt(n, xy32, flags, dl, off);
+    if (!a.valid) return;
+    Fu7Pt b = a;
+    bool link = false;
+    if (n + 1 < N) {
+        b = fu7_pt(n + 1, xy32, flags, dl, off);
+        link = b.valid && b.slot == a.slot && cidn[n + 1] == cidn[n];
+    }
+    int src = (int)P[P_SRC];
+    if (src == 1) return;                 // original only: k_fu7_gt_draw draws it
+    if (src == 3) {                       // error view: model points with no original curve nearby are red, the others dim green
+        bool fa = a.learn && !fu7_near_gt(a.lx, a.ly, gt_xy, gt_flags, Pp);
+        bool fb = link && b.learn && !fu7_near_gt(b.lx, b.ly, gt_xy, gt_flags, Pp);
+        fu7_emit(disp, T, a.learn && !fa, link && b.learn && !fb, link, a.lx, a.ly, b.lx, b.ly, 0.7f * lw, 0x2E7D5Bu, 1u);
+        fu7_emit(disp, T, fa, fb, link, a.lx, a.ly, b.lx, b.ly, 1.1f * lw, 0xFF3B30u, 5u);
+        return;
+    }
+    int mode = (int)P[P_CHAN];
+    float r = a.ty == 0 ? lw : 0.75f * lw;
+    u32 rgb = fu7_rgb(a.ty), pr = fu7_prio(a.ty);
+    if (mode == 4) fu7_emit(disp, T, true, true, link, a.bx, a.by, b.bx, b.by, 0.7f * lw, 0x4A4F57u, 1u);
+    if (mode == 1) fu7_emit(disp, T, a.drop, b.drop, link, a.lx, a.ly, b.lx, b.ly, 0.7f * lw, 0x4A4F57u, 1u);
+    if (mode == 3) fu7_emit(disp, T, a.base, b.base, link, a.bx, a.by, b.bx, b.by, 0.9f * lw, 0xB0407Cu, 1u);
+    if (mode == 2) fu7_emit(disp, T, a.base, b.base, link, a.bx, a.by, b.bx, b.by, r, rgb, pr);
+    else fu7_emit(disp, T, a.learn, b.learn, link, a.lx, a.ly, b.lx, b.ly, r, rgb, pr);
+}
+
+__global__ void k_fu7_finish(u32* disp, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) disp[i] &= 0x00FFFFFFu;
+}
+
 }  // extern "C"

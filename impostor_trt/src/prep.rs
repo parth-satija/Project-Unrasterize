@@ -168,6 +168,9 @@ pub struct CkptInfo {
     pub k_max: usize,
     #[serde(default)]
     pub base_ch: usize,
+    /// trained with `--fast` (BatchNorm, half-resolution network); the exported graph has the same inputs/outputs as the baseline
+    #[serde(default)]
+    pub fast: bool,
     pub step: Option<i64>,
     pub best: Option<f64>,
     #[serde(default)]
@@ -184,10 +187,15 @@ impl CkptInfo {
     pub fn is_signature(&self) -> bool {
         self.arch == "signature"
     }
+    /// Fu7Functest: curve points in, kept curves out (drawn as an outline / silhouette); fixed resolution, K = 3, no scene mode
+    pub fn is_fu7(&self) -> bool {
+        self.arch == "fu7"
+    }
     pub fn arch_name(&self) -> &str {
         match self.arch.as_str() {
             "texgeo" => "Texture + Geometry",
             "signature" => "Asset Signature",
+            "fu7" => "Fu7Functest (curves)",
             _ => "Impostor U-Net",
         }
     }

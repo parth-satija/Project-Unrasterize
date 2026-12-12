@@ -270,6 +270,60 @@ fn run_scenario(cfg: &Cfg, names: &[String], via_graph: bool) -> Result<Vec<Fram
     Ok(out)
 }
 
+#[test]
+#[ignore = "needs an NVIDIA GPU, the TensorRT engine and the baked assets; run: cargo test -p unr-render --test gpu_frame_hash aov -- --ignored --nocapture"]
+fn gpu_aov_views_show_something_and_differ_from_beauty() {
+    use unr_gpu::pipeline::scene_gpu::GpuAov;
+    let Some(_) = unr_gpu::device_name() else {
+        eprintln!("no CUDA device found: nothing to check");
+        return;
+    };
+    let cfg = detect_cfg().unwrap();
+    let names = pick_assets(&cfg).unwrap();
+    let meta = Meta::load(&cfg.engine).unwrap();
+    let engines = meta.expand(&cfg.engine);
+    let mut max_views = 0;
+    for n in &names {
+        max_views = max_views.max(peek_views(&cfg.cache_dir.join(format!("{n}.gzc"))).unwrap());
+    }
+    let mut pipe = Pipeline::new(&meta, &engines, meta.res, max_views, false).unwrap();
+    let mut st = RenderState::new();
+    for n in &names {
+        if st.hosts.contains_key(n) {
+            continue;
+        }
+        let mut a = load_asset(n, &cfg.cache_dir, &cfg.data_root, &cfg.calib_dir, meta.src_res(), meta.fov_rad).unwrap();
+        pipe.add_resident(&a).unwrap();
+        a.raw = Vec::new();
+        st.hosts.insert(n.clone(), a);
+    }
+    let res_list = scene_ladder(&pipe, &meta);
+    let bp = BuildParams { w: W, h: H, h_full: meta.h_full(), k: meta.k, multires: meta.multires, res: pipe.res, src_res: pipe.src_res, res_list, lod_scale: 1.0 };
+    let world = build_world(&st, &names);
+    // settle every sprite first, so each view below draws the same finished sprites
+    let mut out = Vec::new();
+    draw_settled(&mut pipe, &mut st, &world, &bp, None, "settle", &mut out).unwrap();
+    let base = graph::parse(graph::DEFAULT_GRAPH, ModelCaps::of(&meta)).unwrap().scene_passes();
+    let mut shots: Vec<(&str, Vec<u32>)> = Vec::new();
+    for (label, view) in [("beauty", None), ("normal", Some(GpuAov::Normal)), ("alpha", Some(GpuAov::Alpha)), ("depth", Some(GpuAov::Depth))] {
+        let mut list = base.clone();
+        list.extend(view.map(ScenePass::Aov));
+        let mut frames = Vec::new();
+        draw(&mut pipe, &mut st, &world, &bp, Some(&list), label, &mut frames).unwrap();
+        write_ppm(&ppm_path("aov", label), &frames[0]);
+        shots.push((label, frames.remove(0).pixels));
+    }
+    for (label, px) in &shots[1..] {
+        let (n, _) = diff(&shots[0].1, px);
+        assert!(n > 1000, "the {label} view differs from beauty in only {n} pixels");
+        let distinct = px.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 8, "the {label} view is flat ({distinct} colours)");
+    }
+    // alpha is grey: every pixel has r == g == b
+    assert!(shots[2].1.iter().all(|p| (p >> 16) & 255 == (p >> 8) & 255 && (p >> 8) & 255 == p & 255), "the alpha view is not grey");
+    println!("aov images: {}", out_dir().display());
+}
+
 /// A walk that drew nothing would record a meaningless hash.
 fn sanity(frames: &[Frame]) {
     let f = &frames[0];

@@ -199,7 +199,7 @@ class Renderer:
         if self.k == 6 and self.k_max < 6:
             print(f"[warn] this checkpoint was trained with k_max={self.k_max}; K=6 is extrapolation")
         key = "model" if a.weights == "raw" else "ema"
-        self.net = T.ImpostorNet(base=int(cfg.get("base_ch", 32))).to(self.dev)
+        self.net = T.ImpostorNet(base=int(cfg.get("base_ch", 32)), fast=bool(cfg.get("fast", False))).to(self.dev)
         self.net.load_state_dict(ck[key])
         self.net.eval()
         self.geom = T.Geom(self.res, T.focal_px(self.res, self.fov), self.dev)

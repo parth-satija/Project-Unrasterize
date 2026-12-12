@@ -877,10 +877,11 @@ impl GuiApp {
             }
         });
         ui.weak(format!(
-            "step {} | best val PSNR {} | K<= {} | {:.1} M params | {:.0} MB",
+            "step {} | best val PSNR {} | K<= {} | {:.1} M params | {:.0} MB{}",
             info.step.map_or("?".into(), |s| s.to_string()),
             info.best.map_or("?".into(), |b| format!("{b:.2} dB")),
-            info.k_max, info.params_m, info.size_mb
+            info.k_max, info.params_m, info.size_mb,
+            if info.fast { " | FAST (BatchNorm, half-res net)" } else { "" }
         ));
         ui.add_space(4.0);
 

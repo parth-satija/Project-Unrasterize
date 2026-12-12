@@ -1,5 +1,6 @@
 /target
 /assets2/
+/assets3/
 /renders/
 /glbs/
 /rotation_frames/
@@ -8,3 +9,4 @@
 .VSCodeCounter/
 /impostor_trt/third_party/
 todays_updates.md
+/_site/

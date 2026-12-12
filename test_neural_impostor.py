@@ -210,7 +210,8 @@ class Tester:
 
         self.models = []
         for p, ck in zip(ckpts, cks):
-            net = T.ImpostorNet(base=ck.get("args", {}).get("base_ch", cfg.base_ch)).to(self.dev)
+            net = T.ImpostorNet(base=ck.get("args", {}).get("base_ch", cfg.base_ch),
+                                fast=bool(ck.get("args", {}).get("fast", False))).to(self.dev)
             key = "model" if a.weights == "raw" else "ema"
             net.load_state_dict(ck[key])
             net.eval()

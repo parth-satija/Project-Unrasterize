@@ -5,7 +5,7 @@ use crate::input::Input;
 use unr_world::components::{Name, Tags};
 use unr_world::pose::{world_pose, Pose};
 use unr_world::spatial::Spatial;
-use unr_world::{Component, Entity, World};
+use unr_world::{Component, Entity, Value, World};
 
 /// Frame timing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,8 +75,53 @@ pub enum EngineCmd {
     /// show this debug view of the scene (`"lod"`, `"overdraw"`, ...; `"beauty"` = the normal picture). The name is checked by the
     /// renderer, which says so on the HUD when it is not a view it knows
     SetAov(String),
+    /// one change to the render graph (`engine().render().graph()`); the runtime collects the changes of a frame and the renderer applies
+    /// them together at the sync point, rolling all of them back if the result is not a valid graph
+    EditGraph(GraphOp),
     /// shut down
     Quit,
+}
+
+/// A change to the render graph, in plain data (this crate does not know the render crate; the renderer turns these into its own edits).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphOp {
+    /// enable or disable a pass
+    Enable {
+        /// the pass name
+        pass: String,
+        /// on or off
+        on: bool,
+    },
+    /// change a setting: `target` is `pass.setting` (`sprites.lod.scale`)
+    Set {
+        /// `pass.setting`
+        target: String,
+        /// the new value(s)
+        values: Vec<Value>,
+    },
+    /// put a new pass right after another
+    InsertAfter {
+        /// the pass it goes after
+        after: String,
+        /// its name
+        name: String,
+        /// its kind (`custom:kernel`)
+        kind: String,
+        /// enabled
+        enabled: bool,
+        /// its settings by dotted path
+        settings: Vec<(String, Vec<Value>)>,
+    },
+    /// take a pass out
+    Remove {
+        /// the pass name
+        pass: String,
+    },
+    /// replace the whole graph with this `.ugraph` text
+    Replace {
+        /// the graph text
+        text: String,
+    },
 }
 
 pub(crate) enum Op {
@@ -294,6 +339,62 @@ impl RenderControl<'_> {
     /// (sprite cache slots), `"overdraw"`; `"beauty"` goes back to the normal picture.
     pub fn set_aov(&mut self, view: impl Into<String>) {
         self.e.cmd(EngineCmd::SetAov(view.into()));
+    }
+
+    /// Edits the render graph. Everything recorded in one frame is applied together at the sync point and validated as a whole; if the
+    /// result is not a valid graph (a cycle, a missing resource, a setting out of range, a kernel that does not compile) NOTHING of it is
+    /// applied and `Event::CommandRejected` (script `"engine"`, command `"render().graph()"`) says why.
+    pub fn graph(&mut self) -> GraphEdit<'_> {
+        GraphEdit { e: self.e.reborrow() }
+    }
+}
+
+/// `engine().render().graph()`: records edits of the render graph.
+pub struct GraphEdit<'c> {
+    e: EngineControl<'c>,
+}
+
+impl GraphEdit<'_> {
+    fn op(&mut self, op: GraphOp) -> &mut Self {
+        self.e.cmd(EngineCmd::EditGraph(op));
+        self
+    }
+
+    /// Turns a pass on or off (`enable("superres", true)`).
+    pub fn enable(&mut self, pass: impl Into<String>, on: bool) -> &mut Self {
+        self.op(GraphOp::Enable { pass: pass.into(), on })
+    }
+
+    /// Sets one value of a pass (`set("sprites.lod.scale", 0.8)`).
+    pub fn set(&mut self, target: impl Into<String>, value: impl Into<Value>) -> &mut Self {
+        self.op(GraphOp::Set { target: target.into(), values: vec![value.into()] })
+    }
+
+    /// Sets a setting that takes a list (`set_list("sprites.lod.ladder", [64, 128])`).
+    pub fn set_list<V: Into<Value>>(&mut self, target: impl Into<String>, values: impl IntoIterator<Item = V>) -> &mut Self {
+        self.op(GraphOp::Set { target: target.into(), values: values.into_iter().map(Into::into).collect() })
+    }
+
+    /// Adds an enabled pass right after `after`, with one value per setting (`insert_after("composite", "tint", "custom:kernel",
+    /// [("entry".to_string(), "tint".into())])`). Settings with several values need `insert_pass`.
+    pub fn insert_after(&mut self, after: impl Into<String>, name: impl Into<String>, kind: impl Into<String>, settings: impl IntoIterator<Item = (String, Value)>) -> &mut Self {
+        let settings = settings.into_iter().map(|(k, v)| (k, vec![v])).collect();
+        self.op(GraphOp::InsertAfter { after: after.into(), name: name.into(), kind: kind.into(), enabled: true, settings })
+    }
+
+    /// `insert_after` with full control: enabled or not, and settings with several values.
+    pub fn insert_pass(&mut self, after: impl Into<String>, name: impl Into<String>, kind: impl Into<String>, enabled: bool, settings: Vec<(String, Vec<Value>)>) -> &mut Self {
+        self.op(GraphOp::InsertAfter { after: after.into(), name: name.into(), kind: kind.into(), enabled, settings })
+    }
+
+    /// Takes a pass out of the graph.
+    pub fn remove(&mut self, pass: impl Into<String>) -> &mut Self {
+        self.op(GraphOp::Remove { pass: pass.into() })
+    }
+
+    /// Replaces the whole graph with this `.ugraph` text.
+    pub fn replace_graph(&mut self, text: impl Into<String>) -> &mut Self {
+        self.op(GraphOp::Replace { text: text.into() })
     }
 }
 

@@ -619,6 +619,10 @@ class RenderManager(threading.Thread):
                 "--resolution", str(self.args.resolution),
                 "--engine", self.args.engine,
             ]
+            if getattr(self.args, "curves", False):
+                cmd += ["--curves", "--hires_res", str(max(0, int(getattr(self.args, "hires_res", 0))))]
+                if int(getattr(self.args, "hires_res", 0)) > 0:
+                    cmd += ["--hires_gzc"]          # one hr.gzc per asset, built in RAM (needs zstandard in Blender's Python)
             print(f"[curator] rendering {name} ...")
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          text=True, errors="replace")
@@ -636,6 +640,16 @@ class RenderManager(threading.Thread):
             self.seen.record_approved(name, asset.file_id, asset.digest)
             self.done += 1
             print(f"[curator] {name} done -> {final}")
+            if getattr(self.args, "curves", False):
+                try:
+                    rep = json.loads((final / "curves_report.json").read_text(encoding="utf-8"))
+                    if rep.get("ok"):
+                        print(f"[curator] {name} curves: gate PASS ({rep.get('n_static_segments', 0)} static segments)")
+                    else:
+                        why = rep.get("error", "").strip().splitlines()[-1:] or rep.get("flags", [])
+                        print(f"[curator] {name} curves: gate FAIL, the trainer will exclude it from Fu7Functest: {why}")
+                except Exception as exc:
+                    print(f"[curator] {name} curves: no report ({exc}); render kept")
         else:
             shutil.rmtree(work, ignore_errors=True)
             self.failed += 1
@@ -882,6 +896,12 @@ def parse_args():
     p.add_argument("--n-views", type=int, default=120)
     p.add_argument("--resolution", type=int, default=256)
     p.add_argument("--engine", choices=["eevee", "cycles"], default="eevee")
+    p.add_argument("--curves", action=argparse.BooleanOptionalAction, default=True,
+                   help="Also export the Fu7Functest / Co6Funcnet data (curves.npz, curves_report.json) with every render "
+                        "(needs curve_export.py next to blender_render_asset.py). --no-curves restores the old output.")
+    p.add_argument("--hires-res", type=int, default=1024,
+                   help="With --curves: second pass per view at this resolution (view_XX_hr.npz, used for curve visibility and "
+                        "the alignment gate; also the 1024 px mask/depth pack of M4/M5). 0 = off. Roughly doubles the render time.")
     p.add_argument("--prefetch", type=int, default=3, help="Assets kept ready in RAM ahead of the viewer")
     p.add_argument("--workers", type=int, default=4, help="Parallel download threads")
     p.add_argument("--max-mb", type=float, default=50.0, help="Skip GLBs larger than this")

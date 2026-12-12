@@ -148,13 +148,14 @@ def split_u0(net):
         blk.conv_b.weight.copy_(conv.weight[:, ca:])
     blk.split_forward = lambda a, b: blk.a(blk.n(blk.conv_a(a) + blk.conv_b(b)))
 
-    src = textwrap.dedent(inspect.getsource(T.ImpostorNet.forward))
+    name = "_forward_fast" if getattr(net, "fast", False) else "forward"      # a --fast checkpoint runs the half-resolution forward
+    src = textwrap.dedent(inspect.getsource(getattr(T.ImpostorNet, name)))
     old = "g = self.u0(torch.cat([up(y1, x0), x0], 1))"
     if old not in src:
-        raise SystemExit("export_onnx: ImpostorNet.forward changed (u0 line not found); update split_u0() or use --u0 orig")
+        raise SystemExit(f"export_onnx: ImpostorNet.{name} changed (u0 line not found); update split_u0() or use --u0 orig")
     ns = {}
     exec(src.replace(old, "g = self.u0.split_forward(up(y1, x0), x0)"), T.__dict__, ns)
-    T.ImpostorNet.forward = ns["forward"]
+    setattr(T.ImpostorNet, name, ns[name])
 
 
 class Wrap(torch.nn.Module):
@@ -260,7 +261,7 @@ def collect_warp_calib(arch, ck_path, a, K, n, sh):
     orig = T.ImpostorNet
     if arch == "texgeo":
         TG = archs.texgeo_module()
-        T.ImpostorNet = lambda base=32, _sh=sh: TG.TextureGeometryNet(
+        T.ImpostorNet = lambda base=32, fast=False, _sh=sh: TG.TextureGeometryNet(
             base=_sh["base"], c=_sh["c"], widths=_sh["widths"], signature_dim=_sh["signature_dim"],
             cond_dim=_sh["cond_dim"], view_freqs=_sh["view_freqs"])
     try:
@@ -387,7 +388,7 @@ def main():
     ap.add_argument("--depth", choices=["auto", "yes", "no"], default="auto",
                     help="export the network's depth output as a 4th engine output (auto: texgeo yes, impostor no)")
     ap.add_argument("--fuse", choices=["on", "off"], default="on",
-                    help="texgeo: evaluate the decoder half of the blend-logit conv once, not once per source view")
+                    help="texgeo and --fast impostor: evaluate the decoder half of the blend-logit conv once, not once per source view")
     ap.add_argument("--dynamic", action="store_true",
                     help="export ONE graph with symbolic H, W (any multiple of 8 from --res_min to --res); see the module docstring")
     ap.add_argument("--res_min", type=int, default=32, help="--dynamic: smallest resolution (multiple of 8, >= 16)")
@@ -409,7 +410,12 @@ def main():
     sd = ck["model" if a.weights == "raw" else "ema"]
     arch = archs.detect_arch(sd)
     if arch is None:
-        raise SystemExit(f"export_onnx: {ck_path.name} is not an ImpostorNet, TextureGeometryNet or signature Compositor checkpoint")
+        raise SystemExit(f"export_onnx: {ck_path.name} is not an ImpostorNet, TextureGeometryNet, signature Compositor or Fu7Net checkpoint")
+    if arch == "fu7":
+        # Fu7Functest works on curve points, not pixels: its own exporter (ONNX + meta + baked curve points)
+        import export_fu7
+        calib0 = Path(a.calib_dir) if a.calib_dir else next((c for c in (ck_path.parent / "calib_cache", PROJECT / "runs" / "impostor" / "calib_cache") if c.exists()), None)
+        return export_fu7.run(a, ck_path, ck, sd, cfg, split_labels(calib0, cfg) if calib0 else {}, calib0)
     sh = archs.shapes_of(arch, sd)
     sig_model = arch == "signature"
     if sig_model:
@@ -451,7 +457,8 @@ def main():
         if a.depth == "no":
             print("[warn] --depth no is ignored: the signature engine always predicts depth (the runner has no warp to take it from)")
         with_depth = True
-    print(f"[export] {ck_path.name}: {archs.ARCH_LABEL[arch]} ({arch}), {'multires' if multires else 'standard'} model, source {src_res}px, "
+    print(f"[export] {ck_path.name}: {archs.ARCH_LABEL[arch]} ({arch}){' FAST (BatchNorm, half-res net, folded into the convs at export)' if sh.get('fast') else ''}, "
+          f"{'multires' if multires else 'standard'} model, source {src_res}px, "
           f"exporting target resolution(s) {res_list}, {a.precision}, K={a.k}, depth output {'on' if with_depth else 'off'}")
 
     int8 = a.precision == "int8"
@@ -473,6 +480,7 @@ def main():
     if arch == "impostor":
         if a.u0 == "split":
             split_u0(net)
+        archs.patch_impostor_fast_for_export(net, fuse_view=a.fuse == "on")      # no-op unless the checkpoint was trained with --fast
     elif arch == "texgeo":
         archs.patch_texgeo_for_export(net, split_u0=a.u0 == "split", fuse_view=a.fuse == "on")
     # signature: Compositor.decode exports as it is (it has no concat-at-full-resolution or per-view blend to rewrite)
@@ -570,7 +578,7 @@ def main():
         meta = dict(res=H, src_res=src_res, fov_rad=fov, vis_tol=float(cfg.get("vis_tol", 0.04)), k=K,
                     dynamic=bool(a.dynamic), res_min=int(a.res_min) if a.dynamic else H, res_max=H,
                     bg=[float(x) for x in cfg.get("bg", [1.0, 1.0, 1.0])],
-                    arch=arch, has_depth=with_depth, signature_dim=int(sh.get("signature_dim", 0)),
+                    arch=arch, has_depth=with_depth, signature_dim=int(sh.get("signature_dim", 0)), fast=bool(sh.get("fast", False)),
                     multires=multires, model_type="multires" if multires else "standard",
                     res_set=parse_res_set(cfg.get("res_set")) if multires else [],
                     p_loose=float(cfg.get("p_loose", 0.0)) if multires else 0.0,

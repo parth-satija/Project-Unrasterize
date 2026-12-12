@@ -26,8 +26,8 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]            # D:\project
-ARCHS = ("impostor", "texgeo", "signature")
-ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature"}
+ARCHS = ("impostor", "texgeo", "signature", "fu7")
+ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature", "fu7": "Fu7Functest (curves)"}
 VIEW_DIM = 16                                            # viewpoint vector of the signature model (train_..._signature.VIEW_DIM)
 
 
@@ -41,6 +41,10 @@ def detect_arch(sd):
         return "texgeo"
     if {"in0.c.weight", "h_view.weight"} <= keys:
         return "impostor"
+    # Fu7Functest (train_fu7functest.Fu7Net): point MLP + coarse-grid conv + head. Its keys are un-prefixed `mlp.0` / `conv.0` / `head.2`,
+    # which no other family has (texgeo's view embedding is `view.mlp.0`)
+    if {"mlp.0.weight", "mlp.2.weight", "conv.0.weight", "head.0.weight", "head.2.weight"} <= keys:
+        return "fu7"
     return None
 
 
@@ -53,8 +57,12 @@ def _count_keys(sd, pattern):
 def shapes_of(arch, sd):
     """Constructor arguments recovered from the weights themselves (do not trust args stored in the checkpoint)."""
     shp = lambda k: tuple(sd[k].shape)
+    if arch == "fu7":
+        # the coarse grid size and max_off are not recoverable from the weights (the convs are size-agnostic): they come from the stored args
+        return dict(base=int(shp("mlp.0.weight")[0]), f_in=int(shp("mlp.0.weight")[1]), fast=False)
     if arch == "impostor":
-        return dict(base=int(shp("in0.c.weight")[0]))
+        # a --fast checkpoint is recognised by its BatchNorm running statistics (the baseline uses GroupNorm, which has none)
+        return dict(base=int(shp("in0.c.weight")[0]), fast="in0.n.running_mean" in sd)
     if arch == "signature":
         # Compositor(signature_dim, low_res, high_res, decoder_ch): 8x8 seed, one FiLMUpBlock per doubling up to low_res, then
         # one PixelShuffle stage per doubling from low_res up to the output resolution (none when low_res == resolution)
@@ -105,12 +113,18 @@ def signature_module():
     return _import("train_neural_texture_geometry_signature")
 
 
+def fu7_module():
+    return _import("train_fu7functest")
+
+
 def build_net(arch, sd):
     """Instantiates the network that matches `sd` (an EMA / raw state-dict) and loads it. Returns (net, T_module)."""
     sh = shapes_of(arch, sd)
+    if arch == "fu7":
+        raise SystemExit("archs.build_net: Fu7Net needs the grid size and max_off from the checkpoint's args; use tools/export_fu7.py")
     if arch == "impostor":
         T = impostor_module()
-        net = T.ImpostorNet(base=sh["base"])
+        net = T.ImpostorNet(base=sh["base"], fast=sh["fast"])
     elif arch == "signature":
         S = signature_module()
         T = impostor_module()
@@ -124,6 +138,31 @@ def build_net(arch, sd):
                                     cond_dim=sh["cond_dim"], view_freqs=sh["view_freqs"])
     net.load_state_dict(sd)
     return net, T
+
+
+# ---- ONNX / TensorRT export patch for the --fast ImpostorNet ------------------------------------------------------------
+def patch_impostor_fast_for_export(net, fuse_view=True):
+    """--fast ImpostorNet: the blend-logit conv h_view is a 1x1 conv over cat([per-view features f, decoder features g repeated K
+    times]). Split along the input channels, the g half is evaluated ONCE and broadcast over the K views (same maths, same trained
+    weights; saves the [B*K, base, H/2, W/2] repeat and a concat). Must run BEFORE the network is converted to half."""
+    import torch
+    if not getattr(net, "fast", False) or not fuse_view:
+        return net
+    c_feat = net.enc[-1].c.out_channels
+    hv = net.h_view
+    mk = lambda cin, bias: torch.nn.Conv2d(cin, 1, 1, bias=bias)
+    net.h_view_f, net.h_view_g = mk(c_feat, True), mk(hv.in_channels - c_feat, False)
+    with torch.no_grad():
+        net.h_view_f.weight.copy_(hv.weight[:, :c_feat])
+        net.h_view_f.bias.copy_(hv.bias)
+        net.h_view_g.weight.copy_(hv.weight[:, c_feat:])
+
+    def view_logits(f, g):
+        B, K, _, h, w = f.shape
+        return net.h_view_f(f.flatten(0, 1)).view(B, K, h, w) + net.h_view_g(g)
+
+    net._view_logits = view_logits
+    return net
 
 
 # ---- ONNX / TensorRT export patches for the texture + geometry network ------------------------------------------------

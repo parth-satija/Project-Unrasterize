@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub mod fu7;
 pub mod scene_gpu;
 pub mod sr_backend;
 
@@ -79,6 +80,9 @@ pub struct Meta {
     pub res_min: usize,
     #[serde(default)]
     pub res_max: usize,
+    /// Fu7Functest (arch "fu7", curve points instead of pixels): how its baked curve points are laid out and what the network takes
+    #[serde(default)]
+    pub fu7: Option<fu7::Fu7Meta>,
 }
 
 fn default_arch() -> String {
@@ -93,12 +97,18 @@ impl Meta {
         match self.arch.as_str() {
             "texgeo" => "Texture + Geometry",
             "signature" => "Asset Signature",
+            "fu7" => "Fu7Functest (curves)",
             _ => "Impostor U-Net",
         }
     }
     /// Model 3: the engine decodes (signature, viewpoint) -> G-buffer. No source views, no warp, no multires; one fixed resolution.
     pub fn is_signature(&self) -> bool {
         self.arch == "signature"
+    }
+    /// Fu7Functest: the network takes curve points (projected through the target camera, visibility-tested against the warped depth) and
+    /// returns a keep/drop gate and an offset per point; the viewer draws the kept curves as an outline / silhouette. No colours, no normals.
+    pub fn is_fu7(&self) -> bool {
+        self.arch == "fu7"
     }
     /// <engine>.signatures.json: the baked per-asset signatures of a signature model (written next to the engine's ONNX by export_onnx.py)
     pub fn signatures_path(engine: &Path) -> PathBuf {
@@ -306,6 +316,8 @@ pub struct Pipeline {
     sig_dim: usize,
     /// asset name -> baked signature (fp16 bits), loaded from <engine>.signatures.json
     sigs: HashMap<String, Vec<u16>>,
+    /// Fu7Functest: curve-point buffers, feature / draw kernels (None for every other model)
+    fu7: Option<fu7::Fu7Gpu>,
     engines: HashMap<usize, EngineSlot>,
     hole_iters: usize,
     finalized: bool,
@@ -410,6 +422,19 @@ impl Pipeline {
         let f_d0half = f("k_d0_to_half")?;
         let f_viewvec = f("k_view_vec")?;
         let scene = scene_gpu::SceneGpu::new(&stream, &module)?;
+        let fu7 = if meta.is_fu7() {
+            let fm = meta.fu7.as_ref().ok_or_else(|| anyhow!("the meta file says arch 'fu7' but has no `fu7` section; re-export the checkpoint with tools/export_fu7.py"))?;
+            if meta.dynamic {
+                bail!("Fu7Functest has no dynamic-resolution engine");
+            }
+            if let Some((r, _)) = engines.iter().find(|(r, _)| *r != src_res) {
+                bail!("Fu7Functest runs at the source resolution {src_res}px only (its visibility test reads the full-frame warped depth); got an engine for {r}px");
+            }
+            let dir = engines[0].1.parent().unwrap_or_else(|| Path::new(".")).join(&fm.points_dir);
+            Some(fu7::Fu7Gpu::new(&stream, &module, fm, k, max_views, &dir)?)
+        } else {
+            None
+        };
 
         let hw_s = src_res * src_res;
         let hw = hw_s; // target-side buffers are sized for the largest possible target
@@ -460,7 +485,7 @@ impl Pipeline {
             focal_s: ((src_res as f64 / 2.0) / h_full) as f32,
             h_full: h_full as f32,
             bg: [meta.bg[0] as f32, meta.bg[1] as f32, meta.bg[2] as f32],
-            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs,
+            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs, fu7,
             engines: engines.iter().map(|(r, p)| (*r, EngineSlot { path: p.clone(), eng: None })).collect(),
             hole_iters: 2, finalized: false,
             dyn_range: if meta.dynamic && meta.res_max > 0 { Some((meta.res_min.max(16), meta.res_max)) } else { None },
@@ -503,7 +528,14 @@ impl Pipeline {
     }
     /// Model 3 only knows the assets that were baked into its signature file; every other model can show any asset.
     pub fn has_signature(&self, name: &str) -> bool {
+        if let Some(f) = &self.fu7 {
+            return f.has_points(name); // Fu7Functest only knows assets whose curves were baked (the ones that passed the alignment gate)
+        }
         !self.sig_mode || self.sigs.contains_key(name)
+    }
+    /// Fu7Functest: the viewer draws curves, not pixels
+    pub fn is_fu7(&self) -> bool {
+        self.fu7.is_some()
     }
     /// Model 3 (signature): decode-only engine, no warp stages
     pub fn is_signature(&self) -> bool {
@@ -532,6 +564,17 @@ impl Pipeline {
         };
         if engine.dynamic && (res < engine.res_range.0 || res > engine.res_range.1 || res % 8 != 0) {
             bail!("engine {} is dynamic for {}..={}px (multiples of 8); {res}px is outside that", slot.path.display(), engine.res_range.0, engine.res_range.1);
+        }
+        if let Some(f) = &self.fu7 {
+            // a curve model has its own tensors (x, xy, valid -> dl, off) and no image outputs
+            f.check_and_bind(&engine, &slot.path)?;
+            if fresh {
+                println!("[engine] loaded {} (Fu7Functest, {} points per frame)", slot.path.display(), f.n_points());
+            }
+            if let Some(s) = self.engines.get_mut(&res) {
+                s.eng = Some(engine);
+            }
+            return Ok(());
         }
         let (r, kk) = (res as i64, self.k as i64);
         let want = |name: &str, dims: &[i64]| -> Result<()> {
@@ -603,6 +646,11 @@ impl Pipeline {
         } else {
             None
         };
+        // Fu7Functest: read and check the asset's baked curve points BEFORE touching any device state (same reason as the signature above)
+        let fu7_pts = match &self.fu7 {
+            Some(f) => Some(f.read_points(&a.name, &a.ids, self.max_views)?),
+            None => None,
+        };
         self.ctx.bind_to_thread()?;
         let vpos: Vec<f32> = a.pos.iter().flat_map(|p| p.iter().map(|&x| x as f32)).collect();
         let vrot: Vec<f32> = a.rot.iter().flat_map(|r| r.iter().map(|&x| x as f32)).collect();
@@ -612,6 +660,12 @@ impl Pipeline {
             result::memcpy_htod_async(self.p.vrot, &vrot, self.cu())?;
             if let Some(bits) = sig_bits {
                 result::memcpy_htod_async(self.p.sig, bits, self.cu())?;
+            }
+        }
+        if let Some(pts) = fu7_pts {
+            let cu = self.cu();
+            if let Some(f) = self.fu7.as_mut() {
+                f.upload(pts, cu)?;
             }
         }
         self.stream.synchronize()?;
@@ -681,6 +735,15 @@ impl Pipeline {
             unsafe { b.launch(cfg1d(hw_t, 1))? };
         }
         mark("close")?;
+        if let Some(fu) = &self.fu7 {
+            // Fu7Functest: no colour warp. d0 (the warped target depth) only serves the visibility test of the curve points; the network
+            // then decides per point whether to keep it and where to move it (drawn in run_compose)
+            fu.features(st, p.params, p.vpos, p.vrot, p.d0, self.res, self.h_full, tol)?;
+            mark("features")?;
+            let eng = self.engine()?;
+            eng.enqueue(self.cu() as *mut c_void)?;
+            return mark("network");
+        }
         {
             let mut b = st.launch_builder(&self.f_warp);
             b.arg(&p.raw).arg(&p.nrm16).arg(&p.depth16).arg(&p.vpos).arg(&p.vrot).arg(&p.params).arg(&p.d0)
@@ -704,6 +767,11 @@ impl Pipeline {
     }
 
     fn run_compose(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        if let Some(fu) = &self.fu7 {
+            // the curves on a dark canvas: one square tile (the session forces a 1 x 1 layout for this model)
+            fu.draw(&self.stream, self.p.params, self.p.disp, self.disp_cfg.size().0 as usize, self.h_full)?;
+            return mark("draw");
+        }
         let (wt, ws) = (self.res as i32, self.src_res as i32);
         let (p, st) = (&self.p, &self.stream);
         {

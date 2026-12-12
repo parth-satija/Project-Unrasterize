@@ -49,7 +49,7 @@ def compress_block(block, level=3):
     return [[cctx.compress(np.ascontiguousarray(block[i, c]).tobytes()) for c in range(ch)] for i in range(n)]
 
 
-def write_asset_file(path, name, res, R, view_ids, frames, level, fp):
+def write_asset_file(path, name, res, R, view_ids, frames, level, fp, ch=N_CH, extra=None):
     offsets, sizes, pos = [], [], 0
     for per_view in frames:
         o, s = [], []
@@ -59,9 +59,10 @@ def write_asset_file(path, name, res, R, view_ids, frames, level, fp):
             pos += (len(f) + ALIGN - 1) // ALIGN * ALIGN
         offsets.append(o)
         sizes.append(s)
-    header = dict(version=VERSION, asset=name, res=int(res), R=float(R), n=len(view_ids), ch=N_CH, align=ALIGN,
+    header = dict(version=VERSION, asset=name, res=int(res), R=float(R), n=len(view_ids), ch=int(ch), align=ALIGN,
                   level=int(level), view_ids=[int(v) for v in view_ids], offsets=offsets, sizes=sizes,
                   data_len=pos, fingerprint=fp)
+    header.update(extra or {})          # e.g. kind="hr_depth" (hr.gzc, 2 planes): header_problem() rejects it as a training cache (ch != 11)
     hb = json.dumps(header).encode("utf-8")
     data_start = (8 + len(hb) + ALIGN - 1) // ALIGN * ALIGN
     tmp = str(path) + ".tmp"

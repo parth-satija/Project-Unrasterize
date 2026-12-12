@@ -1067,20 +1067,14 @@ mod tests {
 
     #[test]
     fn the_graph_says_which_numbers_it_sets_and_leaves_the_rest_alone() {
-        assert_eq!(default_graph().applied(), Applied { tolerance_deg: Some(0.5), max_lights: Some(8), sr_max_objects: None, ..Applied::default() }.with_defaults_of(&default_graph()));
+        assert_eq!(default_graph().applied(), Applied { tolerance_deg: Some(0.5), max_lights: Some(8), ..Applied::default() });
         let g = with("pass \"s2\" kind=\"neural:sprite\" after=\"base\" enabled=#false {\n lod {\n scale 0.5\n }\n}").unwrap();
         assert_eq!(g.applied().lod_scale, None, "a disabled pass sets nothing");
-        let g2 = parse(&DEFAULT_GRAPH.replace("tolerance-deg 0.5", "tolerance-deg 1.5\n}\nlod {\n scale 0.75\n ladder 64 128\n hole-iters min=3 max=9\n}\nbudget {\n max-passes 4\n frame-ms 16.0"), OK).unwrap();
+        let text = "render-graph \"t\" {\n resource \"scene_color\"\n resource \"scene_z\"\n pass \"sprites\" kind=\"neural:sprite\" {\n cache {\n tolerance-deg 1.5\n }\n lod {\n scale 0.75\n ladder 64 128\n hole-iters min=3 max=9\n }\n budget {\n max-passes 4\n frame-ms 16.0\n }\n }\n}";
+        let g2 = parse(text, OK).unwrap();
         let a = g2.applied();
         assert_eq!((a.tolerance_deg, a.lod_scale, a.ladder.clone(), a.hole_iters_min, a.hole_iters_max, a.max_passes, a.frame_ms), (Some(1.5), Some(0.75), Some(vec![64, 128]), Some(3), Some(9), Some(4), Some(16.0)));
         assert_eq!(a.initial_weight, None);
-    }
-
-    impl Applied {
-        /// the test above compares against what the default graph sets; the default graph writes `slots` and `max-lights` too
-        fn with_defaults_of(self, g: &Graph) -> Applied {
-            Applied { sr_enter_ratio: g.applied().sr_enter_ratio, ..self }
-        }
     }
 
     #[test]

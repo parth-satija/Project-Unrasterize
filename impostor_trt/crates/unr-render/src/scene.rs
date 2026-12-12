@@ -25,9 +25,10 @@ use unr_gpu::pipeline::scene_gpu::{
     ObjDraw, SceneFrame, SrMode, LIGHT_STRIDE, MAX_LIGHTS, MAX_OBJ, OBJ_STRIDE, SP_AMBIENT, SP_CAM_POS, SP_CAM_ROT, SP_FOG, SP_H, SP_LIGHTS,
     SP_NLIGHT, SP_OBJ, SP_TH_H, SP_TH_V, SP_W,
 };
+use crate::graph::{Applied, PassRouting, DEFAULT_MODEL};
 use unr_gpu::pipeline::FrameParams;
 use unr_math::geom::{camera_axes, dot, norm, scale as vscale, sub, Selection, V3};
-use unr_world::components::{Camera, Environment, Light, Lod, NeuralSprite, RenderLayers, RenderPolicy, SrMode as PolicySr, Transform};
+use unr_world::components::{Camera, Environment, Light, Lod, Name, NeuralSprite, RenderLayers, RenderPolicy, SrMode as PolicySr, Transform};
 use unr_world::pose::{active_camera, world_pose, Pose};
 use unr_world::spatial::{Extent, Extents};
 use unr_world::World;
@@ -380,6 +381,18 @@ pub struct RenderState {
     pub pass_budget_w: f64,
     /// smoothed measured cost of a scene frame in ms (CPU work + waiting for the GPU), for the HUD
     pub work_ms: f64,
+    /// which passes of the active render graph can draw an object (`RenderPolicy::passes`); empty = no graph, nothing is filtered
+    pub routing: PassRouting,
+    /// most light blocks drawn / lighting per frame (the graph's `max-lights`, at most `MAX_LIGHTS`)
+    pub max_lights: usize,
+    /// only objects on one of these layers go through the sprite pass (the graph's `layers`)
+    pub sprite_layers: RenderLayers,
+    /// (min, max) hole-closing passes of a sprite (the graph's `lod hole-iters`)
+    pub hole_iters: (usize, usize),
+    /// models the renderer can draw with (`RenderPolicy::model`); one today
+    pub models: Vec<String>,
+    /// moves when any of the settings above change, so the scene is drawn again
+    settings_rev: u64,
 }
 
 impl Default for RenderState {
@@ -390,7 +403,82 @@ impl Default for RenderState {
 
 impl RenderState {
     pub fn new() -> Self {
-        Self { hosts: HashMap::new(), sprites: SpriteCache::new(), sprite_tol_deg: 0.5, sprite_budget: 8, frame_ms_target: 25.0, pass_budget_w: 16.0, work_ms: 0.0 }
+        Self {
+            hosts: HashMap::new(),
+            sprites: SpriteCache::new(),
+            sprite_tol_deg: 0.5,
+            sprite_budget: 8,
+            frame_ms_target: 25.0,
+            pass_budget_w: 16.0,
+            work_ms: 0.0,
+            routing: PassRouting::default(),
+            max_lights: MAX_LIGHTS,
+            sprite_layers: RenderLayers::ALL,
+            hole_iters: (2, 12),
+            models: vec![DEFAULT_MODEL.to_string()],
+            settings_rev: 0,
+        }
+    }
+
+    /// Takes the pass routing of the active graph (the next frame is drawn again if it changed).
+    pub fn set_routing(&mut self, r: PassRouting) {
+        if r != self.routing {
+            self.routing = r;
+            self.settings_rev += 1;
+        }
+    }
+
+    /// Takes the numbers a graph sets (`Graph::applied`): only the ones it mentions change. `lod_scale`, the ladder and the DLSS numbers
+    /// belong to the session and are not handled here.
+    pub fn apply(&mut self, a: &Applied) {
+        let before = (self.sprite_tol_deg, self.sprite_budget, self.frame_ms_target, self.pass_budget_w, self.max_lights, self.sprite_layers, self.hole_iters);
+        if let Some(v) = a.tolerance_deg {
+            self.sprite_tol_deg = v;
+        }
+        if let Some(v) = a.max_passes {
+            self.sprite_budget = v;
+        }
+        if let Some(v) = a.frame_ms {
+            self.frame_ms_target = v;
+        }
+        if let Some(v) = a.initial_weight {
+            self.pass_budget_w = v;
+        }
+        if let Some(v) = a.max_lights {
+            self.max_lights = v.min(MAX_LIGHTS);
+        }
+        if let Some(v) = a.sprite_layers {
+            self.sprite_layers = RenderLayers(v);
+        }
+        if a.hole_iters_min.is_some() || a.hole_iters_max.is_some() {
+            let lo = a.hole_iters_min.unwrap_or(self.hole_iters.0);
+            let hi = a.hole_iters_max.unwrap_or(self.hole_iters.1).max(lo);
+            self.hole_iters = (lo, hi);
+        }
+        let after = (self.sprite_tol_deg, self.sprite_budget, self.frame_ms_target, self.pass_budget_w, self.max_lights, self.sprite_layers, self.hole_iters);
+        if before != after {
+            self.settings_rev += 1;
+        }
+    }
+
+    /// What the world asks of the render graph and model set that they cannot give: a `RenderPolicy::passes` that names a pass the graph
+    /// does not have, a `RenderPolicy::model` the renderer does not hold (such an object is not drawn). One line per entity.
+    pub fn policy_problems(&self, world: &World) -> Vec<String> {
+        let mut out = Vec::new();
+        for (e, p) in world.query::<RenderPolicy>() {
+            let who = world.get::<Name>(e).map_or_else(|| format!("{e:?}"), |n| format!("\"{}\"", n.0));
+            for n in p.passes.names() {
+                if !self.routing.knows(n) {
+                    out.push(format!("{who}: RenderPolicy names the pass \"{n}\", which the render graph does not have"));
+                }
+            }
+            if let Some(m) = p.model {
+                if !self.models.iter().any(|x| x == m.name()) {
+                    out.push(format!("{who}: RenderPolicy asks for the model \"{}\", which the renderer does not hold (it is not drawn; models: {})", m.name(), self.models.join(", ")));
+                }
+            }
+        }
+        out
     }
 
     /// The resident assets as spatial queries and scatter generators see them.
@@ -424,7 +512,7 @@ impl RenderState {
             hx ^= nh(k);
         }
         let mut h = DefaultHasher::new();
-        [world.version(), world.len() as u64, hx, self.hosts.len() as u64].hash(&mut h);
+        [world.version(), world.len() as u64, hx, self.hosts.len() as u64, self.settings_rev].hash(&mut h);
         h.finish()
     }
 
@@ -526,7 +614,7 @@ impl RenderState {
         for (e, l) in world.query::<Light>() {
             let Some(t) = world.get::<Transform>(e) else { continue };
             let p = policy(e);
-            if !p.visible || !cam.layers.intersects(p.layers) {
+            if !p.visible || !cam.layers.intersects(p.layers) || !self.routing.admits_base(&p.passes) {
                 continue; // hidden, or on no layer this camera draws: it neither shows nor lights
             }
             let preview = p.alpha < 1.0;
@@ -535,8 +623,8 @@ impl RenderState {
             if preview { previews.push(item) } else { ls.push(item) }
         }
         ls.sort_by(|a, b| a.d.partial_cmp(&b.d).unwrap_or(Ordering::Equal));
-        previews.truncate(MAX_LIGHTS);
-        ls.truncate(MAX_LIGHTS - previews.len());
+        previews.truncate(self.max_lights.min(MAX_LIGHTS));
+        ls.truncate(self.max_lights.min(MAX_LIGHTS) - previews.len());
         ls.extend(previews);
         for (i, l) in ls.iter().enumerate() {
             let o = SP_LIGHTS + i * LIGHT_STRIDE;
@@ -564,15 +652,26 @@ impl RenderState {
         for (e, s) in world.query::<NeuralSprite>() {
             let Some(t) = world.get::<Transform>(e) else { continue };
             let o = Placed { asset: s.asset.clone(), pos: t.position, yaw: t.yaw, scale: t.scale };
-            let p = policy(e);
+            let mut p = policy(e);
             if !p.visible || !cam.layers.intersects(p.layers) || p.draw_distance.map_or(false, |d| norm(sub(t.position, cam.pos)) > d) {
                 continue;
+            }
+            // the render graph decides which passes can draw it, and the model set which model
+            if !self.sprite_layers.intersects(p.layers) || !self.routing.admits_sprite(&p.passes) || !self.routing.admits_composite(&p.passes) {
+                continue;
+            }
+            if p.model.map_or(false, |m| !self.models.iter().any(|x| x == m.name())) {
+                continue;
+            }
+            if !self.routing.admits_superres(&p.passes) {
+                p.sr = PolicySr::Off;
             }
             let key = p.slot_key.unwrap_or_else(|| placed_key(&o));
             cands.push(Cand { o, add: p.tint_add, alpha: p.alpha, key, priority: p.priority, pol: p });
         }
         let tol = self.sprite_tol_deg.max(0.0).to_radians();
         let cfg = cache_cfg(bp);
+        let cfg = if self.hole_iters == (2, 12) { cfg } else { cfg.wrapping_mul(31).wrapping_add((self.hole_iters.0 * 100 + self.hole_iters.1) as u64) };
         let stale = cfg != self.sprites.cfg; // model / LOD settings changed: no cached sprite is valid
         // Pass 1: what does each visible object need? (cheap CPU maths; nothing is decided about the GPU yet)
         struct Pre<'a> {
@@ -671,7 +770,7 @@ impl RenderState {
                 }
             };
             let n = (2.0 * res_draw as f64 * bp.h_full / (bp.src_res as f64 * v.ht)).ceil();
-            let hole_iters = (n as usize).clamp(2, 12);
+            let hole_iters = (n as usize).clamp(self.hole_iters.0, self.hole_iters.1);
             let fp = FrameParams {
                 tpos: [v.tpos[0] as f32, v.tpos[1] as f32, v.tpos[2] as f32],
                 trot: v.trot.map(|x| x as f32),

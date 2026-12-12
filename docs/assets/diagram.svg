@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 160" role="img" aria-label="Pipeline: docs folder to build script to GitHub Pages">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#98a2b3"/>
+    </marker>
+  </defs>
+  <g font-family="Inter, system-ui, sans-serif" font-size="15" text-anchor="middle">
+    <rect x="16" y="40" width="180" height="80" rx="14" fill="#f7f8fa" stroke="#e7e9ee" stroke-width="2"/>
+    <text x="106" y="76" fill="#1c2230" font-weight="600">docs/ + README</text>
+    <text x="106" y="98" fill="#667085" font-size="13">markdown, images, GIFs</text>
+
+    <rect x="270" y="40" width="180" height="80" rx="14" fill="#ecf8f0" stroke="#bfe6cc" stroke-width="2"/>
+    <text x="360" y="76" fill="#15803d" font-weight="600">build-site.mjs</text>
+    <text x="360" y="98" fill="#667085" font-size="13">manifest + _site</text>
+
+    <rect x="524" y="40" width="180" height="80" rx="14" fill="#f7f8fa" stroke="#e7e9ee" stroke-width="2"/>
+    <text x="614" y="76" fill="#1c2230" font-weight="600">GitHub Pages</text>
+    <text x="614" y="98" fill="#667085" font-size="13">live documentation</text>
+
+    <path d="M200 80H264" stroke="#98a2b3" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M454 80H518" stroke="#98a2b3" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+</svg>

@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use unr_scene::{AssetCatalog, SceneBinding, SceneLoader};
-use unr_script::{EngineCmd, Event, Input, InputMap, ScriptHost, ScriptRegistry, Time};
+use unr_script::{EngineCmd, Event, GraphOp, Input, InputMap, ScriptHost, ScriptRegistry, Time};
 use unr_world::components::{Camera, Environment, NeuralSprite, Scripts, Transient};
 use unr_world::pose::{active_camera, root_of, world_pose};
 use unr_world::spatial::Extents;
@@ -82,6 +82,8 @@ pub struct Engine {
     pub pending_generators: bool,
     /// the debug view a script asked for and the app has not picked up yet (`take_aov_request`)
     aov_request: Option<String>,
+    /// the render graph edits scripts recorded and the app has not applied yet (`take_graph_edit`), in order
+    graph_ops: Vec<GraphOp>,
     msg: Option<(String, Instant)>,
     events: Vec<Event>,
     log: Vec<String>,
@@ -97,7 +99,7 @@ impl Engine {
     pub fn with_registry(registry: ScriptRegistry) -> Self {
         let loader = SceneLoader::new();
         let world = loader.load_json("{}", "scene").map(|l| l.world).unwrap_or_default();
-        let mut e = Self { world, host: ScriptHost::new(registry), input: Input::default(), time: Time::default(), loader, file: None, pending_generators: false, aov_request: None, msg: None, events: Vec::new(), log: Vec::new() };
+        let mut e = Self { world, host: ScriptHost::new(registry), input: Input::default(), time: Time::default(), loader, file: None, pending_generators: false, aov_request: None, graph_ops: Vec::new(), msg: None, events: Vec::new(), log: Vec::new() };
         e.attach_editor_tool();
         e
     }
@@ -135,6 +137,7 @@ impl Engine {
                 EngineCmd::RequestFrame => out.request_frame = true,
                 EngineCmd::Quit => out.quit = true,
                 EngineCmd::SetAov(v) => self.aov_request = Some(v),
+                EngineCmd::EditGraph(op) => self.graph_ops.push(op),
                 EngineCmd::SetActiveCamera(_) => {} // applied by the host at the sync point
             }
         }
@@ -151,6 +154,19 @@ impl Engine {
     /// last request counts. The runtime does not know what a view is: it only carries the request to the renderer.
     pub fn take_aov_request(&mut self) -> Option<String> {
         self.aov_request.take()
+    }
+
+    /// The render graph edits scripts recorded since the last call, in order. The renderer applies them as ONE batch (valid as a whole or
+    /// not at all) and calls `reject_graph_edit` when it was not. The runtime does not know what a graph is: it only carries the edits.
+    pub fn take_graph_edit(&mut self) -> Vec<GraphOp> {
+        std::mem::take(&mut self.graph_ops)
+    }
+
+    /// Tells the scripts (an `Event::CommandRejected` at the start of the next tick) and the HUD that a batch of graph edits was rolled back.
+    pub fn reject_graph_edit(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.say(format!("render graph edit rejected: {reason}"));
+        self.events.push(Event::CommandRejected { script: "engine", command: "render().graph()".into(), reason });
     }
 
     /// Puts the player back at the start pose.
