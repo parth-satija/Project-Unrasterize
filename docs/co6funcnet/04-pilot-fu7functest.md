@@ -5,9 +5,6 @@ description: The curve-only viability test, its baseline ladder, metrics and go 
 
 # Pilot first: `fu7functest`, a curve-only model
 
-> [!IMPORTANT]
-> **Design only.** Nothing is implemented. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet.
-
 Before training a Co6Funcnet sibling, train **one small model that does only the curve pipeline**: `fu7functest` (Fu7Functest), the function-only model whose job is to test whether Co6Funcnet is viable.
 
 - It takes the K source curve sets and the target camera and returns the target curve set, with no rgb and no normals, so it isolates the curve question from everything Model 1 already does.
