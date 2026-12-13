@@ -921,7 +921,7 @@ __global__ void k_scene_present(const float* sc, u32* out, int W, int H) {
 //   0 learned curves | 1 learned + dropped candidates (grey) | 2 baseline 3 (visibility test only, no learning)
 //   3 baseline (magenta, under) vs learned | 4 every candidate point (grey, under) + learned
 // ------------------------------------------------------------------------------------------------------------
-#define FU7_F_IN 23
+#define FU7_F_IN 24
 
 // One thread per network point: n < K*Ps are the source views' points (every S-th of Pp), then Qs skeleton points (every Qstride-th).
 // Writes the 23 features (masked by validity), the network's xy input (fp16, clamped), validity, and the float state for drawing.
@@ -1021,15 +1021,15 @@ __global__ void k_fu7_features(const float* P, const float* vpos, const float* v
         if (m < 3.4e38f) {
             havef = 1.f;
             float dz = d - m;
-            float tol = vis_tol * (1.f + (ty == 0 ? 1.f : 0.f));
+            float tol = vis_tol * (1.f + ((ty == 0 || ty == 3) ? 1.f : 0.f));      // contours and interior curves are grazing: 2x
             vis_t = dz <= tol ? 1.f : 0.f;
             dz_c = clampf(dz / vis_tol, -2.f, 2.f);
         }
     }
 
-    int tc3 = min(ty, 2);
+    int tc3 = min(ty, 3);
     float xv[FU7_F_IN] = {xy0, xy1, d - 2.5f, d20, d21,
-                          tc3 == 0 ? 1.f : 0.f, tc3 == 1 ? 1.f : 0.f, tc3 == 2 ? 1.f : 0.f,
+                          tc3 == 0 ? 1.f : 0.f, tc3 == 1 ? 1.f : 0.f, tc3 == 2 ? 1.f : 0.f, tc3 == 3 ? 1.f : 0.f,
                           src_ok ? 1.f : 0.f, dz_c, havef, vis_t, inb ? 1.f : 0.f, angf, bary, skelf,
                           clampf(sx, -3.f, 3.f), clampf(sy, -3.f, 3.f), corv,
                           slot == 0 ? 1.f : 0.f, slot == 1 ? 1.f : 0.f, slot == 2 ? 1.f : 0.f, slot == 3 ? 1.f : 0.f};
@@ -1050,7 +1050,7 @@ __global__ void k_fu7_features(const float* P, const float* vpos, const float* v
 // The canvas is 0x00RRGGBB with the top byte used as a draw PRIORITY while a frame is drawn (atomicMax on the whole word, so a higher
 // priority always wins and, within one priority, the brighter colour): contours 4 > creases 3 > material boundaries 2 > dim layers 1.
 // k_fu7_finish clears the priority byte afterwards.
-__device__ __forceinline__ u32 fu7_rgb(int ty) { return ty == 0 ? 0xF2F4F8u : (ty == 1 ? 0xFFB04Au : 0x4FC3F7u); }
+__device__ __forceinline__ u32 fu7_rgb(int ty) { return ty == 0 ? 0xF2F4F8u : (ty == 1 ? 0xFFB04Au : (ty == 2 ? 0x4FC3F7u : 0xB794F6u)); }
 __device__ __forceinline__ u32 fu7_prio(int ty) { return ty == 0 ? 4u : (ty == 1 ? 3u : 2u); }
 
 // anti-aliased disc of radius r pixels at pixel position (x, y)
@@ -1138,7 +1138,7 @@ __global__ void k_fu7_gt_prep(const float* P, const float* pos, const u8* typ_, 
     bool ok = val_[o] != 0 && vis_[o] > 127 && fabsf(x) < 1.f && fabsf(y) < 1.f && c2 < -1e-3f;
     gt_xy[2 * j] = x;
     gt_xy[2 * j + 1] = y;
-    gt_flags[j] = (ok ? 1u : 0u) | ((u32)min((int)typ_[o], 2) << 2);
+    gt_flags[j] = (ok ? 1u : 0u) | ((u32)min((int)typ_[o], 3) << 2);
     gt_cid[j] = cid_[o];
 }
 

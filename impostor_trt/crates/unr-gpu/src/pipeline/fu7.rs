@@ -26,8 +26,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// features per point (see `build_inputs` in train_fu7functest.py)
-pub const F_IN: usize = 23;
+/// features per point (see `build_inputs` in train_fu7functest.py): 4 curve types (contour, crease, material, interior) since 24 features
+pub const F_IN: usize = 24;
 const MAGIC: &[u8; 4] = b"FU7P";
 /// canvas colour 0x00RRGGBB (the top byte is the draw priority while a frame is being drawn)
 const BG: u32 = 0x0010_1418;

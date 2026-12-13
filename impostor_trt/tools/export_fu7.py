@@ -4,9 +4,9 @@ export_fu7.py - Fu7Functest checkpoint (train_fu7functest.py) -> ONNX + <name>.m
 
 Fu7Functest is the curve-only pilot of Co6Funcnet: it works on POINTS sampled along the visible curves of K source views, not on pixels.
 The runner does the non-learned part on the GPU (project the points through the target camera, test them against the warped depth,
-build 23 features per point: `k_fu7_features` in kernels.cu, a port of `build_inputs`) and runs only the learned part in TensorRT:
+build 24 features per point: `k_fu7_features` in kernels.cu, a port of `build_inputs`) and runs only the learned part in TensorRT:
 
-    x     [1,N,23]  per-point features (masked by validity)
+    x     [1,N,24]  per-point features (masked by validity)
     xy    [1,N,2]   projected position in the target frame, frame units (1 = half the frame)
     valid [1,N]     1 = the point is a real, in-frame point
     ->  dl [1,N]    gate logit residual (the runner adds the prior 4 * (keep0 - 0.5), so step 0 of training is baseline 3)
@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.modules.setdefault("training_controller", None)      # never talk to the training controller
 import archs  # noqa: E402
 
-F_IN = 23                                                 # features per point (kernels.cu FU7_F_IN)
+F_IN = 24                                                 # features per point (kernels.cu FU7_F_IN): 4 curve-type one-hots since the "interior" type
 K = 3
 
 
@@ -202,7 +202,9 @@ def run(a, ck_path, ck, sd, cfg, split, calib):
     if a.res and {int(r) for r in str(a.res).split(",") if r.strip()} != {src_res}:
         raise SystemExit(f"export_fu7: Fu7Functest runs at the source resolution only ({src_res}px); --res {a.res} is not possible")
     if sh["f_in"] != F_IN:
-        raise SystemExit(f"export_fu7: the checkpoint takes {sh['f_in']} features per point but the runner builds {F_IN}; the training script changed, update k_fu7_features")
+        old = " (a checkpoint from before the 4th curve type 'interior' was added; it needs the older runner)" if sh["f_in"] == 23 else ""
+        raise SystemExit(f"export_fu7: the checkpoint takes {sh['f_in']} features per point but the runner builds {F_IN}{old}; "
+                         "if the training script changed again, update build_inputs' port k_fu7_features (kernels.cu) and F_IN here and in fu7.rs")
 
     variant = str(cfg.get("variant", "A"))
     pts, S = int(cfg.get("pts", 1024)), int(cfg.get("src_stride", 2))

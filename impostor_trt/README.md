@@ -26,6 +26,7 @@ The models themselves are trained by the Python code one folder up; see the proj
 | [`docs/architecture/sketches/`](docs/architecture/sketches) | API sketches ([`script_api.rs`](docs/architecture/sketches/script_api.rs), [`player_camera_scripts.rs`](docs/architecture/sketches/player_camera_scripts.rs)); not compiled |
 | [`DYNAMIC_RESOLUTION.md`](DYNAMIC_RESOLUTION.md) | one TensorRT engine for any target resolution, and per-object LOD in scene mode |
 | [`SIGNATURE_MODEL.md`](SIGNATURE_MODEL.md) | running the asset-signature model (decode half only) |
+| [`FU7FUNCTEST.md`](FU7FUNCTEST.md) | the curve model (Fu7Functest): frame stages, files, test plan; summary in [this section](#fu7functest-curves-instead-of-pixels) |
 | [`docs/baseline/README.md`](docs/baseline/README.md) | what refactors must not break, and the golden tests that check it |
 | [`../README.md`](../README.md) | the training side: datasets, models, research direction |
 
@@ -51,6 +52,7 @@ depend on. Docs 02 and 03 and the baseline doc have been kept closer to the code
 | Script hot-reload, separate render thread | not started (optional, doc 06 phase 7) | |
 | A separate `unr-editor` crate | not created: the egui GUI stays in this package | `src/gui/` |
 | Signature model (Model 3) | orbit viewer only (decode half); scene mode refuses it | [`SIGNATURE_MODEL.md`](SIGNATURE_MODEL.md) |
+| Fu7Functest (curve model) | orbit viewer only; draws curves, not pixels; scene mode refuses it. Builds and loads; **its output and the original-curve views are not yet confirmed visually** | [section below](#fu7functest-curves-instead-of-pixels) |
 | DLSS Super Resolution per object | **tried, did not work**; leave it off | [section below](#dlss-super-resolution-per-object-tried-did-not-work) |
 
 ## Architecture
@@ -427,6 +429,9 @@ All device buffers are allocated once (sized for the largest asset), so switchin
 A third model, the **asset-signature model** (`train_neural_texture_geometry_signature.py`), runs through a decode-only path in the orbit viewer: no warp,
 no source views, one fixed resolution. It is not available in scene mode (scene mode refuses it). See [`SIGNATURE_MODEL.md`](SIGNATURE_MODEL.md).
 
+A fourth model family, **Fu7Functest** (`train_fu7functest.py`), does not produce an image at all: it works on curve points and the viewer
+draws the outline. See [the next section](#fu7functest-curves-instead-of-pixels).
+
 The first two consume the same warp tensors, so the CUDA warp, the compose kernel, the CUDA graph and the viewer are shared. The
 exporter (`tools\export_onnx.py`, helpers in `tools\archs.py`) recognises the architecture from the weights and, for the
 texture/geometry network, applies identical-maths rewrites that make the TensorRT graph smaller and faster:
@@ -442,6 +447,69 @@ Impostor engines are exported exactly as before (3 outputs), so engines you alre
 
 `impostor_trt run` / the GUI show: `1` RGB, `2` normals, `3` RGB+normals, `4` RGB+normals+depth, `D` depth; compare/error
 modes (`O`, `C`) work for depth too (error heat-map: 0.1 R = full scale).
+
+## Fu7Functest: curves instead of pixels
+
+**Status: builds and loads, not yet verified on screen.** The Rust compiles, the kernels compile with NVRTC, the ONNX exports (the wrapper check passes), the
+TensorRT engine builds and the session reaches the asset load. The drawn curves, the baseline views and the original-curve views (added later, with the
+24-feature layout) have not been checked against training yet. Test plan in [`FU7FUNCTEST.md`](FU7FUNCTEST.md).
+
+Fu7Functest is the curve-only pilot of Co6Funcnet. It never draws colour, normals or depth. Its input is a fixed-size set of **points sampled
+along the visible curves** of K = 3 source views (contours, creases, material boundaries, interior curves; variant B adds the asset's static 3D
+skeleton). For each point it predicts a keep/drop gate and a small 2D offset. The viewer draws what survives as anti-aliased curve segments on a
+dark canvas, so you see the **outline and silhouette of the object** and its edges.
+
+**Per frame** (all on the GPU, one CUDA graph like the other models):
+
+| Stage | Where | What |
+|---|---|---|
+| clear, splat, close holes, min over K | the shared warp kernels | the warped target depth, used only for the visibility test |
+| `k_fu7_features` | `kernels.cu` | one thread per point: project through the target camera, test against the warped depth (3x3 min, tolerance `vis_tol`, 2x for contours and interior curves), build the **24 features**. A port of `build_inputs` |
+| TensorRT | `x, xy, valid -> dl, off` | point MLP + 32x32 coarse-grid convolution context + head |
+| `k_fu7_draw` | `kernels.cu` | a point is kept when `4 * (keep0 - 0.5) + dl > 0`, moved by `off`, and joined to its neighbour on the same curve when both are kept |
+
+The point sets are not computed at run time. `tools\export_fu7.py` bakes them per asset (same resampling and cache as training) into
+`engines\<run>__<checkpoint>\fu7_points\<asset>.fu7pts`, and the runner uploads one file per asset into buffers allocated once, so switching asset
+never invalidates the CUDA graph. Only assets whose curves passed the alignment gate (and the calibration check) get a file; the viewer starts on
+one that has data and skips the others when you press `[` `]`.
+
+**Use.** In the GUI, pick the checkpoint like any other: it is detected as "Fu7Functest (curves)" and exported, baked and built for you. By hand:
+
+```powershell
+python tools\export_fu7.py --ckpt ..\models\fu7_s50k_a60_r1.pt --out engines\fu7_fp16.onnx --calib_dir <the training run's calib_cache>
+cargo run --release -- build --onnx engines\fu7_fp16.onnx --engine engines\fu7_fp16.engine
+cargo run --release -- run   --engine engines\fu7_fp16.engine
+```
+
+The exporter finds the curves under the `data_root` stored in the checkpoint (a WSL path such as `/mnt/d/project/assets3` is translated on Windows),
+then the `--data_root` you pass, and prints which folder it used and why any asset was skipped.
+
+**Colours.** White = contour (outline / silhouette), orange = crease, cyan = material boundary, violet = interior curve.
+
+**Keys** (the usual orbit-viewer keys, with a different meaning for this model):
+
+| Key | Shows |
+|---|---|
+| `1` | the learned curves |
+| `N` | learned curves + the candidates the model dropped (grey) |
+| `3` | baseline 3: the visibility test only, no learning |
+| `D` | baseline (magenta, under) against the learned curves |
+| `4` | every candidate point (grey, under) + learned curves |
+| `O` / `C` | **original curves** of the snapped dataset view: original only / compare (original in green under the learned curves) / error (red = learned curve with no original within ~0.8 % of the canvas, blue = original curve the model missed, dim green = agreement) |
+| `V`, `H`, `[` `]` | snap to a dataset view, hold-out, previous / next asset |
+
+The original-curve views need the camera to sit exactly on a dataset view, so choosing one snaps the camera. With hold-out on (the default) that
+view is left out of the model's sources, so the comparison is genuinely held out.
+
+**Limits.**
+
+* Source resolution only, K = 3, no multires, no dynamic-resolution engine, no int8. Scene mode refuses it (curves, not objects).
+* The runner builds **24 features** per point, the layout of the current `train_fu7functest.py` (4 curve types). Checkpoints trained before the
+  "interior" type was added (23 features) are rejected at export with a message. If the training script changes its inputs again, update
+  `k_fu7_features` (`kernels.cu`) and `F_IN` (`tools\export_fu7.py`, `pipeline/fu7.rs`) together.
+* The target frame is the tight per-asset crop used in training (`half_ext`), so the object fills the canvas; the warp depth stays full-frame.
+* The export rewrites the model's scatter pooling as a one-hot matmul (no ScatterElements node for TensorRT). The exporter checks the rewrite against
+  the original `Fu7Net.forward` on random inputs and refuses to export when they differ.
 
 ## Command line
 
@@ -539,6 +607,11 @@ jitter / upscale path described here.
 * **Dynamic-resolution engines** were written without being compiled or run ([`DYNAMIC_RESOLUTION.md`](DYNAMIC_RESOLUTION.md) lists the checks).
   With "One dynamic-resolution engine" off (the default) the old static per-resolution engines are used exactly as before.
 * The C++ shim targets the TensorRT 10.x API (`enqueueV3`, `setTensorAddress`, strongly-typed networks).
+* **Fu7Functest is only partly verified.** Confirmed on the development machine: `cargo build`, NVRTC kernel compilation, the export-wrapper equivalence check
+  (relative error ~3e-4), the ONNX export, the TensorRT build, and loading the engine. **Not yet confirmed**: the drawn curves themselves, the 24-feature port after the
+  "interior" type was added, and the original / compare / error views. First tests, in order: `run` on a held-out asset with key `3` (baseline: it should
+  already look like a clean outline), then `1`, then `C`. If curves look shifted or scaled against the originals, compare `host.half_ext` (Rust) with
+  `AssetPlan.half_ext` (training) first; if the engine build complains, try `--precision fp32` or `tools\bisect_trt.py`.
 * Remaining headroom, in order of likely payoff once `bench` shows where the time is: CUDA-OpenGL/D3D interop to skip the
   PCIe read-back (small at 256 px x scale), background pre-decoding of neighbouring assets (asset switch currently
   decodes synchronously, ~0.1 s), fusing `k_close`/`k_close_min` into one shared-memory pass.
@@ -553,17 +626,17 @@ impostor_trt/
                               scene_cli.rs (the `scene` command), settings.rs, prep.rs, tools.rs
   crates/
     unr-math/  unr-assets/  unr-world/  unr-scene/  unr-script/  unr-runtime/  unr-gpu/  unr-render/
-      unr-gpu/src/kernels.cu, csrc/trt_shim.cpp, src/dlss/, src/pipeline/
+      unr-gpu/src/kernels.cu, csrc/trt_shim.cpp, src/dlss/, src/pipeline/ (fu7.rs = the curve model)
       unr-render/src/graph.rs, default.ugraph, aov.rs, scene.rs, sr_plan.rs, tests/golden/
       unr-script/src/behavior.rs, ctx.rs, host.rs, input.rs, first_person.rs, builder.rs, ijkl_mover.rs
   scenes/                     example scenes (ijkl_demo.uscn)
   graphs/                     optional: default.ugraph overrides the built-in render graph
   input.kdl                   optional: key rebinding (only what differs from the defaults)
   engines/                    ONNX files, TensorRT engines and .meta.json (cached per checkpoint; safe to delete and rebuild)
-  tools/                      Python: export_onnx.py, archs.py, inspect_ckpt.py, dump_reference.py, bisect_trt.py, sl_abi/gen.py
+  tools/                      Python: export_onnx.py, export_fu7.py, archs.py, inspect_ckpt.py, dump_reference.py, bisect_trt.py, sl_abi/gen.py
   refs/                       frozen PyTorch frames for `check`
   docs/architecture/          design docs 00-06 and API sketches
   docs/baseline/              what refactors must not break, and the golden tests
   third_party/streamline/     DLSS / Streamline DLLs (only with --features dlss)
-  DYNAMIC_RESOLUTION.md  SIGNATURE_MODEL.md
+  DYNAMIC_RESOLUTION.md  SIGNATURE_MODEL.md  FU7FUNCTEST.md
 ```
