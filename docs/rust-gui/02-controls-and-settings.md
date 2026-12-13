@@ -1,0 +1,60 @@
+---
+title: Controls and settings
+description: Keyboard and mouse controls for the viewer, the error heat-maps, and every key in impostor_gui.json.
+---
+
+# Controls and settings
+
+## Controls
+
+These apply to the GUI and to `impostor_trt run`, and match the browser viewer.
+
+| Input | Action |
+|---|---|
+| drag / wheel / double-click or `R` | Orbit / dolly (1.6 to 4.0 R; the models train at 2.5 R) / reset |
+| `1` `2` `3` `4` | RGB / normals / RGB + normals / RGB + normals + depth |
+| `N`, `D` | Toggle normals, toggle depth |
+| `O`, `C` | Cycle source (neural, original, compare, error) / toggle compare |
+| `V`, `H` | Snap to dataset views / hold-out (removes that view from the sources so the network is not given the answer) |
+| arrows, `Space` | Rotate 5 deg / auto-orbit |
+| `P`, `+` `-` | Smooth or pixelated scaling / tile size |
+| `[` `]` | Previous / next asset (assets tagged `VAL` were held out of training) |
+| `T`, `X`, `,` `.` | Multires: target resolution / crop mode / tighter, looser crop |
+| `Esc` | Quit |
+
+> [!TIP]
+> Use **hold-out** (`H`) before judging quality on a training asset. Otherwise the view you are looking at is one of the sources and the network is effectively handed the answer.
+
+### Error views
+
+The error views are heat-maps against the real render.
+
+| Channel | Error scale |
+|---|---|
+| Colour | 0.25 |
+| Normal | 30 deg |
+| Depth | 0.1 R |
+
+Elevation is clamped to ±88 deg because the roll convention is undefined at the poles. The window title shows fps, GPU ms per frame and the source views in use.
+
+## Settings (`impostor_gui.json`)
+
+| Group | Keys |
+|---|---|
+| Python | `python`, `use_wsl`, `wsl_distro`, `python_wsl` (how to start Python) |
+| Model | `ckpt`, `weights` (`ema` / `raw`), `precision` (`fp16` / `fp32`), `k` (3 / 6) |
+| TensorRT | `opt_level` (0 to 5, default 5), `workspace_mb` (default 4096) |
+| Paths | `cache_dir`, `data_root`, `calib_dir`, `engines_dir` |
+| Display | `use_graph`, `smooth`, `auto_tile` / `tile` |
+| Resolution | `wanted_res`, `dynamic_res` / `dynamic_min` |
+| Scene | `scene_scale`, `scene_file`, `vsync` |
+
+- `scene_scale` is the internal render scale as a fraction of the window (default 0.6, at most 1920 x 1080).
+- `vsync` is off by default so the scene is not capped at the monitor refresh. It takes effect on restart.
+
+> [!NOTE]
+> Saved values override defaults key by key, so new settings appear with sensible defaults in old files.
+
+## Next
+
+- [Scene mode](03-scene-mode.md)
