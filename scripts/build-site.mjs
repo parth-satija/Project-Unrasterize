@@ -175,6 +175,48 @@ async function collectExtraAssets(mdRel, text, assets) {
   }
 }
 
+// ------------------------------------------- markdown living outside docs/
+// site/external-docs.json lists files to show as pages. They are read at build
+// time, so the originals stay the single source of truth.
+function rebaseLinks(md, fromDir, toDir) {
+  let fence = false;
+  return md.split(/\r?\n/).map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; return line; }
+    if (fence) return line;
+    return line.replace(/(\]\(\s*<?)([^)\s>]+)/g, (all, open, ref) => {
+      if (isExternal(ref) || ref.startsWith('#') || ref.startsWith('/')) return all;
+      const i = ref.indexOf('#');
+      const file = i >= 0 ? ref.slice(0, i) : ref;
+      const hash = i >= 0 ? ref.slice(i) : '';
+      return open + path.posix.relative(toDir, path.posix.join(fromDir, file)) + hash;
+    });
+  }).join('\n');
+}
+
+async function addExternalDocs(nav) {
+  let groups = [];
+  try {
+    groups = JSON.parse(await fs.readFile(path.join(SITE_DIR, 'external-docs.json'), 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  for (const g of groups) {
+    const dir = `docs/${g.dir}`;
+    const items = [];
+    for (const p of g.pages) {
+      const raw = await fs.readFile(path.join(ROOT, p.source), 'utf8').catch(() => null);
+      if (raw === null) { console.warn(`  skipped missing file: ${p.source}`); continue; }
+      const rel = `${dir}/${p.slug}.md`;
+      const text = rebaseLinks(raw, path.posix.dirname(p.source), dir);
+      await fs.mkdir(path.join(OUT_DIR, dir), { recursive: true });
+      await fs.writeFile(path.join(OUT_DIR, rel), text);
+      mdFiles.push({ rel, text });
+      items.push({ type: 'doc', title: p.title, slug: `${g.dir}/${p.slug}`, path: rel, source: p.source, description: '' });
+    }
+    if (items.length) nav.push({ type: 'group', title: g.label, path: dir, items });
+  }
+}
+
 // -------------------------------------------------------------------- main
 async function main() {
   if (!(await stat(SITE_DIR))) throw new Error('Missing ./site (the viewer sources).');
@@ -204,6 +246,7 @@ async function main() {
     const root = await walk(DOCS_DIR, 'docs', 'docs');
     nav = root.items;
   }
+  await addExternalDocs(nav);
 
   // README
   let readme = null;

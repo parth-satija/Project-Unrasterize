@@ -70,7 +70,7 @@ The actual number of kept views per asset is whatever the calibration keeps (pol
 
 Poses come from `--data-root`, normal space and `half_ext` from `--calib-dir`. It also measures the object's extent (`Bounds`: z range, horizontal radius, bounding-sphere radius, robust quantiles) for scene mode.
 
-Loading `asset17` (118 views) took 446 ms in the benchmark in [12.6](../../README.md#126-runtime-rust--tensorrt) (synchronous decode).
+Loading `asset17` (118 views) took 446 ms in the benchmark in [the runtime results](../results/02-training-cost-and-runtime.md#runtime-rust--tensorrt) (synchronous decode).
 
 ## History: the Blosc2 cache and the benchmarks
 

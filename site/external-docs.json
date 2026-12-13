@@ -1,0 +1,39 @@
+[
+  {
+    "dir": "runtime-notes",
+    "label": "Rust Runtime Notes",
+    "pages": [
+      { "source": "impostor_trt/README.md", "slug": "runtime-readme", "title": "Runtime README" },
+      { "source": "impostor_trt/DYNAMIC_RESOLUTION.md", "slug": "dynamic-resolution", "title": "Dynamic resolution and LOD" },
+      { "source": "impostor_trt/FU7FUNCTEST.md", "slug": "fu7functest", "title": "Fu7Functest in the engine" },
+      { "source": "impostor_trt/SIGNATURE_MODEL.md", "slug": "signature-model", "title": "Signature model in the runner" },
+      { "source": "impostor_trt/docs/baseline/README.md", "slug": "baseline", "title": "Restyle baseline checks" }
+    ]
+  },
+  {
+    "dir": "engine-architecture",
+    "label": "Engine Architecture",
+    "pages": [
+      { "source": "impostor_trt/docs/architecture/00_OVERVIEW.md", "slug": "overview", "title": "Overview" },
+      { "source": "impostor_trt/docs/architecture/01_SCENE_AND_OBJECTS.md", "slug": "scene-and-objects", "title": "Scene and objects" },
+      { "source": "impostor_trt/docs/architecture/02_SCENE_FORMAT.md", "slug": "scene-format", "title": "Scene format" },
+      { "source": "impostor_trt/docs/architecture/03_RENDER_GRAPH.md", "slug": "render-graph", "title": "Render graph" },
+      { "source": "impostor_trt/docs/architecture/04_SCRIPTING.md", "slug": "scripting", "title": "Scripting" },
+      { "source": "impostor_trt/docs/architecture/05_RUNTIME_AND_GPU.md", "slug": "runtime-and-gpu", "title": "Runtime and GPU" },
+      { "source": "impostor_trt/docs/architecture/06_MIGRATION_AND_STYLE.md", "slug": "migration-and-style", "title": "Migration and style" }
+    ]
+  },
+  {
+    "dir": "temporaries",
+    "label": "Temporaries",
+    "pages": [
+      { "source": "OPTIMIZATION_PLAN.md", "slug": "optimization-plan", "title": "Optimisation plan" },
+      { "source": "project_memory.md", "slug": "project-memory", "title": "Project memory" },
+      { "source": "todays_updates.md", "slug": "todays-updates", "title": "Today's updates" },
+      { "source": ".VSCodeCounter/2026-11-27_22-21-54/results.md", "slug": "line-count-summary", "title": "Line count: summary" },
+      { "source": ".VSCodeCounter/2026-11-27_22-21-54/details.md", "slug": "line-count-details", "title": "Line count: details" },
+      { "source": ".VSCodeCounter/2026-11-27_22-21-54/diff.md", "slug": "line-count-diff", "title": "Line count: diff" },
+      { "source": ".VSCodeCounter/2026-11-27_22-21-54/diff-details.md", "slug": "line-count-diff-details", "title": "Line count: diff details" }
+    ]
+  }
+]
