@@ -984,6 +984,21 @@ impl Pipeline {
     pub fn dl_nrm(&self) -> Result<Vec<u16>> {
         self.dl(&self.o_nrm, 3 * self.res * self.res)
     }
+    /// Ground truth of source view `vt` as derived on the GPU: (world-space normals [3][HW], depth [HW]), both fp16.
+    pub fn dl_view_gt(&self, vt: usize) -> Result<(Vec<u16>, Vec<u16>)> {
+        if vt >= self.n_views {
+            bail!("view {vt} is not loaded");
+        }
+        self.ctx.bind_to_thread()?;
+        let hw = self.src_res * self.src_res;
+        let (mut nrm, mut depth) = (vec![0u16; 3 * hw], vec![0u16; hw]);
+        unsafe {
+            result::memcpy_dtoh_async(&mut nrm[..], self.p.nrm16 + (vt * 3 * hw * 2) as u64, self.cu())?;
+            result::memcpy_dtoh_async(&mut depth[..], self.p.depth16 + (vt * hw * 2) as u64, self.cu())?;
+        }
+        self.stream.synchronize()?;
+        Ok((nrm, depth))
+    }
     /// network depth if the engine has that output, else the warp's depth (see `net_depth`)
     pub fn dl_depth(&self) -> Result<Vec<u16>> {
         self.dl(&self.o_depth, self.res * self.res)

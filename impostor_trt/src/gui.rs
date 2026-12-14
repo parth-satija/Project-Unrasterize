@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod bench_ui;
 mod dlss_ui;
 mod editor_ui;
 mod gizmo;
@@ -146,6 +147,7 @@ struct GuiApp {
     look: u8,
     dlss: dlss_ui::DlssUi,
     editor: editor_ui::EditorUi,
+    bench: bench_ui::BenchUi,
 }
 
 fn trt_label(v: i32) -> String {
@@ -188,6 +190,7 @@ impl GuiApp {
             look: 0,
             dlss: Default::default(),
             editor: Default::default(),
+            bench: Default::default(),
             paths,
             settings,
         };
@@ -616,6 +619,17 @@ impl GuiApp {
         };
         match req {
             Some(r) => {
+                // full checkpoint path (names benchmark exports); an engine file records it in its meta json
+                let ckpt = match &self.source {
+                    Some(Source::Ckpt { path, .. }) => path.to_string_lossy().into_owned(),
+                    Some(Source::Engine { path, .. }) => std::fs::read(Meta::path_for(path))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .and_then(|v| v["ckpt_path"].as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                self.bench.opened(ckpt);
                 self.session = None; // free VRAM before the new model loads
                 self.loading = Some(r);
                 self.loading_painted = false;
@@ -733,6 +747,7 @@ impl GuiApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.toggle_value(&mut self.show_log, "Log");
+                ui.toggle_value(&mut self.bench.open, "Benchmark");
             });
         });
     }
@@ -1536,6 +1551,7 @@ impl eframe::App for GuiApp {
         }
 
         self.ui_layout(ctx);
+        self.ui_bench(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| self.ui_central(ui));
         // leaving scene mode (or closing the model) must give the mouse back

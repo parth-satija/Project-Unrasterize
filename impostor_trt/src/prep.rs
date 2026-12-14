@@ -222,6 +222,26 @@ pub fn inspect_ckpt(py: &PyCmd, paths: &Paths, ckpt: &Path) -> std::result::Resu
     }
 }
 
+/// LPIPS of the (prediction, ground truth) pairs in `data` (see bench_all.rs), one value per pair.
+pub fn run_lpips(py: &PyCmd, paths: &Paths, data: &[u8]) -> std::result::Result<Vec<f64>, String> {
+    #[derive(Deserialize)]
+    struct Out {
+        ok: bool,
+        #[serde(default)]
+        values: Vec<f64>,
+        #[serde(default)]
+        error: String,
+    }
+    let file = paths.crate_dir.join("bench_lpips.tmp");
+    std::fs::write(&file, data).map_err(|e| e.to_string())?;
+    let out = run_capture(py, paths, "lpips_eval.py", &[py.arg_path(&file)]).map_err(|e| format!("{e:#}"));
+    let _ = std::fs::remove_file(&file);
+    let out = out?;
+    let line = last_json_line(&out).ok_or_else(|| format!("unexpected output: {}", out.trim()))?;
+    let r: Out = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    if r.ok { Ok(r.values) } else { Err(r.error) }
+}
+
 // ---- engine cache ---------------------------------------------------------------------------------------------------
 
 /// What an engine was built for / with. Everything that makes a cached engine stale.

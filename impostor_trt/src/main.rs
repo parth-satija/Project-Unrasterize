@@ -6,6 +6,7 @@ use unr_gpu::{pipeline, trt};
 use unr_math::geom;
 use unr_render::{scene, sr_plan};
 
+mod bench_all;
 mod gui;
 mod prep;
 mod scene_cli;

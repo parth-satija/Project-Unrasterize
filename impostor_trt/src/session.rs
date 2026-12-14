@@ -334,6 +334,36 @@ impl Session {
         Ok((fp, info))
     }
 
+    /// Benchmark: runs the network once for dataset view `t`, held out from its own sources, at the training distance.
+    /// The outputs stay in the pipeline's buffers. Call with no frame in flight (`flush` first).
+    pub fn eval_view(&mut self, t: usize) -> Result<FrameParams> {
+        let k = self.meta.k;
+        let snap = std::mem::replace(&mut self.snap, true);
+        let ht = self.target_h();
+        self.snap = snap;
+        let a = &mut self.host;
+        let sel = a.loo_select(t, k)?;
+        let (tpos, trot) = (a.pos[t], a.rot[t]);
+        let h_full = self.meta.h_full();
+        let fp = FrameParams {
+            tpos: [tpos[0] as f32, tpos[1] as f32, tpos[2] as f32],
+            trot: trot.map(|x| x as f32),
+            sel,
+            view_t: t as i32,
+            chan: 0,
+            src: 0,
+            ht: ht as f32,
+            rel: if self.meta.is_fu7() { (self.host.half_ext / h_full).clamp(0.02, 1.0) as f32 } else { (ht / h_full) as f32 },
+        };
+        let (res, want) = (self.pipe.res, self.iters_for(self.pipe.res, ht));
+        if want != self.pipe.hole_iters() {
+            self.pipe.set_target(res, want, &fp)?;
+        }
+        self.pipe.run_once(&fp)?;
+        self.dirty = true;
+        Ok(fp)
+    }
+
     fn present(&mut self, p: Pending) -> Result<Shown> {
         let out = self.pipe.wait_n(p.slot, (p.w * p.h) as usize)?;
         self.gpu_ms = self.gpu_ms * 0.9 + out.gpu_ms * 0.1;
