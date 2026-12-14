@@ -72,7 +72,7 @@ DASH_WIDGETS = [("loss", "curve"), ("val_f1_2_learn", "curve"), ("val_p90_learn"
 # =============================================================================
 # Args
 # =============================================================================
-def parse_args(argv=None):
+def parse_args(argv=None, extra=None):
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--mode", default="train", choices=["train", "validate"])
     p.add_argument("--data_root", default=r"D:\project\assets2")
@@ -136,6 +136,8 @@ def parse_args(argv=None):
     p.add_argument("--pose_resid_max", type=float, default=0.05)
     p.add_argument("--reproj_err_max", type=float, default=0.05)
     p.add_argument("--min_views", type=int, default=20)
+    if extra is not None:                  # train_fu7curves.py adds its own flags to the same parser
+        extra(p)
     return p.parse_args(argv)
 
 

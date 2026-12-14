@@ -26,8 +26,9 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]            # D:\project
-ARCHS = ("impostor", "texgeo", "signature", "fu7")
-ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature", "fu7": "Fu7Functest (curves)"}
+ARCHS = ("impostor", "texgeo", "signature", "fu7", "fu8")
+ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature", "fu7": "Fu7Functest (curves)",
+              "fu8": "Fu8Curves (curves)"}
 VIEW_DIM = 16                                            # viewpoint vector of the signature model (train_..._signature.VIEW_DIM)
 
 
@@ -41,6 +42,12 @@ def detect_arch(sd):
         return "texgeo"
     if {"in0.c.weight", "h_view.weight"} <= keys:
         return "impostor"
+    # Fu8Curves (train_fu8curves.Fu8CurveNet) EXTENDS Fu7Net, so its state-dict holds every Fu7Net key too: it has to be recognised first.
+    # The set decoder's own keys: learned slot queries `q`, the memory projection `kv`, the decoder layers `dec.N.*` and the two curve heads
+    # (Sequential LayerNorm, Linear, SiLU, Linear: the output Linear is index 3)
+    if {"mlp.0.weight", "conv.0.weight", "head.2.weight", "q", "kv.weight", "dec.0.sa.in_proj_weight", "dec.0.ca.in_proj_weight",
+            "sil_head.3.weight", "int_head.3.weight"} <= keys:
+        return "fu8"
     # Fu7Functest (train_fu7functest.Fu7Net): point MLP + coarse-grid conv + head. Its keys are un-prefixed `mlp.0` / `conv.0` / `head.2`,
     # which no other family has (texgeo's view embedding is `view.mlp.0`)
     if {"mlp.0.weight", "mlp.2.weight", "conv.0.weight", "head.0.weight", "head.2.weight"} <= keys:
@@ -60,6 +67,16 @@ def shapes_of(arch, sd):
     if arch == "fu7":
         # the coarse grid size and max_off are not recoverable from the weights (the convs are size-agnostic): they come from the stored args
         return dict(base=int(shp("mlp.0.weight")[0]), f_in=int(shp("mlp.0.weight")[1]), fast=False)
+    if arch == "fu8":
+        # Fu7Net's shapes plus the set decoder's: the slot count (silhouette + interior), the decoder depth and the number of control points
+        # of each family. How the slots split into silhouette / interior, the grid size, max_off and the number of samples per curve come from
+        # the stored args (the spline bases B_sil / B_int hold the sample count when they are in the state-dict).
+        out = dict(base=int(shp("mlp.0.weight")[0]), f_in=int(shp("mlp.0.weight")[1]), fast=False,
+                   n_slots=int(shp("q")[0]), layers=_count_keys(sd, r"^dec\.\d+\.n1\.weight$"),
+                   k_sil=(int(shp("sil_head.3.weight")[0]) - 1) // 3, k_int=(int(shp("int_head.3.weight")[0]) - 1) // 3)
+        if "B_sil" in sd and "B_int" in sd:
+            out.update(samples=int(shp("B_sil")[0]), k_sil=int(shp("B_sil")[1]), k_int=int(shp("B_int")[1]))
+        return out
     if arch == "impostor":
         # a --fast checkpoint is recognised by its BatchNorm running statistics (the baseline uses GroupNorm, which has none)
         return dict(base=int(shp("in0.c.weight")[0]), fast="in0.n.running_mean" in sd)
@@ -117,11 +134,17 @@ def fu7_module():
     return _import("train_fu7functest")
 
 
+def fu8_module():
+    return _import("train_fu8curves")
+
+
 def build_net(arch, sd):
     """Instantiates the network that matches `sd` (an EMA / raw state-dict) and loads it. Returns (net, T_module)."""
     sh = shapes_of(arch, sd)
     if arch == "fu7":
         raise SystemExit("archs.build_net: Fu7Net needs the grid size and max_off from the checkpoint's args; use tools/export_fu7.py")
+    if arch == "fu8":
+        raise SystemExit("archs.build_net: Fu8CurveNet needs its slot / grid configuration from the checkpoint's args; use tools/export_fu8.py")
     if arch == "impostor":
         T = impostor_module()
         net = T.ImpostorNet(base=sh["base"], fast=sh["fast"])

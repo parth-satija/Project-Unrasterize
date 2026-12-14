@@ -27,6 +27,7 @@ The models themselves are trained by the Python code one folder up; see the proj
 | [`DYNAMIC_RESOLUTION.md`](DYNAMIC_RESOLUTION.md) | one TensorRT engine for any target resolution, and per-object LOD in scene mode |
 | [`SIGNATURE_MODEL.md`](SIGNATURE_MODEL.md) | running the asset-signature model (decode half only) |
 | [`FU7FUNCTEST.md`](FU7FUNCTEST.md) | the curve model (Fu7Functest): frame stages, files, test plan; summary in [this section](#fu7functest-curves-instead-of-pixels) |
+| [`FU8CURVES.md`](FU8CURVES.md) | Fu8Curves: Fu7's point head plus B-spline curve slots for contours / interior curves; what changed, test plan |
 | [`docs/baseline/README.md`](docs/baseline/README.md) | what refactors must not break, and the golden tests that check it |
 | [`../README.md`](../README.md) | the training side: datasets, models, research direction |
 

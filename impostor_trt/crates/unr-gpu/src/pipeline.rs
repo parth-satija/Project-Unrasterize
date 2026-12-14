@@ -80,7 +80,8 @@ pub struct Meta {
     pub res_min: usize,
     #[serde(default)]
     pub res_max: usize,
-    /// Fu7Functest (arch "fu7", curve points instead of pixels): how its baked curve points are laid out and what the network takes
+    /// Fu7Functest / Fu8Curves (arch "fu7" / "fu8", curve points instead of pixels): how its baked curve points are laid out and what the network takes
+    /// (Fu8Curves adds the curve-slot sizes `n_sil`, `n_int`, `samples`; both models share this section)
     #[serde(default)]
     pub fu7: Option<fu7::Fu7Meta>,
 }
@@ -98,6 +99,7 @@ impl Meta {
             "texgeo" => "Texture + Geometry",
             "signature" => "Asset Signature",
             "fu7" => "Fu7Functest (curves)",
+            "fu8" => "Fu8Curves (curves)",
             _ => "Impostor U-Net",
         }
     }
@@ -105,10 +107,15 @@ impl Meta {
     pub fn is_signature(&self) -> bool {
         self.arch == "signature"
     }
-    /// Fu7Functest: the network takes curve points (projected through the target camera, visibility-tested against the warped depth) and
-    /// returns a keep/drop gate and an offset per point; the viewer draws the kept curves as an outline / silhouette. No colours, no normals.
+    /// Fu7Functest / Fu8Curves: the network takes curve points (projected through the target camera, visibility-tested against the warped depth) and
+    /// returns a keep/drop gate and an offset per point (Fu8Curves also curve slots); the viewer draws the kept curves as an outline / silhouette.
+    /// No colours, no normals. Both share the point files, the feature kernel, the display modes and the session / GUI behaviour.
     pub fn is_fu7(&self) -> bool {
-        self.arch == "fu7"
+        self.arch == "fu7" || self.arch == "fu8"
+    }
+    /// Fu8Curves: Fu7Functest's outputs plus B-spline curve slots for the contours (closed loops) and the interior curves
+    pub fn is_fu8(&self) -> bool {
+        self.arch == "fu8"
     }
     /// <engine>.signatures.json: the baked per-asset signatures of a signature model (written next to the engine's ONNX by export_onnx.py)
     pub fn signatures_path(engine: &Path) -> PathBuf {
@@ -423,15 +430,15 @@ impl Pipeline {
         let f_viewvec = f("k_view_vec")?;
         let scene = scene_gpu::SceneGpu::new(&stream, &module)?;
         let fu7 = if meta.is_fu7() {
-            let fm = meta.fu7.as_ref().ok_or_else(|| anyhow!("the meta file says arch 'fu7' but has no `fu7` section; re-export the checkpoint with tools/export_fu7.py"))?;
+            let fm = meta.fu7.as_ref().ok_or_else(|| anyhow!("the meta file says arch '{}' but has no `fu7` section; re-export the checkpoint with tools/export_fu7.py / export_fu8.py", meta.arch))?;
             if meta.dynamic {
-                bail!("Fu7Functest has no dynamic-resolution engine");
+                bail!("Fu7Functest / Fu8Curves have no dynamic-resolution engine");
             }
             if let Some((r, _)) = engines.iter().find(|(r, _)| *r != src_res) {
-                bail!("Fu7Functest runs at the source resolution {src_res}px only (its visibility test reads the full-frame warped depth); got an engine for {r}px");
+                bail!("Fu7Functest / Fu8Curves run at the source resolution {src_res}px only (the visibility test reads the full-frame warped depth); got an engine for {r}px");
             }
             let dir = engines[0].1.parent().unwrap_or_else(|| Path::new(".")).join(&fm.points_dir);
-            Some(fu7::Fu7Gpu::new(&stream, &module, fm, k, max_views, &dir)?)
+            Some(fu7::Fu7Gpu::new(&stream, &module, fm, k, max_views, &dir, meta.is_fu8())?)
         } else {
             None
         };

@@ -1091,8 +1091,10 @@ __device__ void fu7_emit(u32* out, int T, bool on_a, bool on_b, bool link, float
 
 struct Fu7Pt { float bx, by, lx, ly; int ty, slot; bool valid, learn, drop, base; };
 
-// state of point n: its projected place (b), its learned place (l = b + offset), and which layers it belongs to
-__device__ Fu7Pt fu7_pt(int n, const float* xy32, const u32* flags, const u16* dl, const u16* off) {
+// state of point n: its projected place (b), its learned place (l = b + offset), and which layers it belongs to.
+// cm != 0 = Fu8Curves: the point head only decides the STATIC curves (creases, material boundaries); contours (type 0) and interior curves
+// (type 3) are predicted as B-spline curve slots (k_fu8_curve_draw), so those points are neither kept nor dropped here.
+__device__ Fu7Pt fu7_pt(int n, const float* xy32, const u32* flags, const u16* dl, const u16* off, int cm) {
     Fu7Pt q;
     u32 f = flags[n];
     q.valid = (f & 1u) != 0u;
@@ -1102,8 +1104,9 @@ __device__ Fu7Pt fu7_pt(int n, const float* xy32, const u32* flags, const u16* d
     q.bx = xy32[2 * n]; q.by = xy32[2 * n + 1];
     q.lx = q.bx + h2f(off[2 * n]); q.ly = q.by + h2f(off[2 * n + 1]);
     float logit = (keep0 ? 2.f : -2.f) + h2f(dl[n]);   // 4 * (keep0 - 0.5) + learned residual, like predict() in the training script
-    q.learn = q.valid && logit > 0.f;
-    q.drop = q.valid && !q.learn;
+    bool head = !(cm != 0 && (q.ty == 0 || q.ty == 3));
+    q.learn = q.valid && head && logit > 0.f;
+    q.drop = q.valid && head && !q.learn;
     q.base = q.valid && keep0;
     return q;
 }
@@ -1116,6 +1119,30 @@ __device__ bool fu7_near_gt(float x, float y, const float* gt_xy, const u32* gt_
         if (!(gt_flags[j] & 1u)) continue;
         float dx = gt_xy[2 * j] - x, dy = gt_xy[2 * j + 1] - y;
         if (dx * dx + dy * dy < FU7_TOL * FU7_TOL) return true;
+    }
+    return false;
+}
+
+// Fu8Curves: is (x, y) within FU7_TOL of any PRESENT curve of one family (presence logit > 0)? Distance to the polyline through the samples
+// (not to the samples themselves: 48 samples over a long silhouette are further apart than the tolerance). `closed` = the last sample
+// joins the first (silhouette loops).
+__device__ bool fu8_near(const u16* pres, const u16* ys, int J, int Tn, int closed, float x, float y) {
+    for (int j = 0; j < J; j++) {
+        if (!(h2f(pres[j]) > 0.f)) continue;
+        for (int t = 0; t < Tn; t++) {
+            int t2 = t + 1;
+            if (t2 >= Tn) {
+                if (!closed) break;
+                t2 = 0;
+            }
+            int a = j * Tn + t, b = j * Tn + t2;
+            float ax = h2f(ys[3 * a]), ay = h2f(ys[3 * a + 1]);
+            float ex = h2f(ys[3 * b]) - ax, ey = h2f(ys[3 * b + 1]) - ay;
+            float l2 = ex * ex + ey * ey;
+            float u = l2 > 1e-12f ? clampf(((x - ax) * ex + (y - ay) * ey) / l2, 0.f, 1.f) : 0.f;
+            float dx = ax + u * ex - x, dy = ay + u * ey - y;
+            if (dx * dx + dy * dy < FU7_TOL * FU7_TOL) return true;
+        }
     }
     return false;
 }
@@ -1145,7 +1172,8 @@ __global__ void k_fu7_gt_prep(const float* P, const float* pos, const u8* typ_, 
 // P_SRC: 0 = model only | 1 = original only | 2 = compare: original (green, under) + model | 3 = error: model points without an original curve
 // nearby are red (drawn in k_fu7_draw), original points the model missed are blue (here), agreeing model points dim green
 __global__ void k_fu7_gt_draw(const float* P, const float* gt_xy, const u32* gt_flags, const int* gt_cid,
-                              const float* xy32, const u32* flags, const u16* dl, const u16* off, u32* disp, int Pp, int N, int T, float lw) {
+                              const float* xy32, const u32* flags, const u16* dl, const u16* off, u32* disp, int Pp, int N, int T, float lw,
+                              int cm, const u16* ps, const u16* ys, int Js, const u16* pi, const u16* yi, int Ji, int Tn) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= Pp) return;
     int src = (int)P[P_SRC];
@@ -1164,24 +1192,27 @@ __global__ void k_fu7_gt_draw(const float* P, const float* gt_xy, const u32* gt_
     if (src == 2) { fu7_emit(disp, T, true, true, link, x, y, nx, ny, 0.9f * lw, 0x3DDC84u, 1u); return; }
     bool miss = true;
     for (int n = 0; n < N && miss; n++) {
-        Fu7Pt a = fu7_pt(n, xy32, flags, dl, off);
+        Fu7Pt a = fu7_pt(n, xy32, flags, dl, off, cm);
         if (!a.learn) continue;
         float dx = a.lx - x, dy = a.ly - y;
         if (dx * dx + dy * dy < FU7_TOL * FU7_TOL) miss = false;
+    }
+    if (miss && cm != 0) {                // Fu8Curves: contours and interior curves are covered by the predicted curve slots
+        if (fu8_near(ps, ys, Js, Tn, 1, x, y) || fu8_near(pi, yi, Ji, Tn, 0, x, y)) miss = false;
     }
     fu7_emit(disp, T, miss, miss, link, x, y, nx, ny, 1.1f * lw, 0x3B82F6u, 5u);
 }
 
 __global__ void k_fu7_draw(const float* P, const float* xy32, const u32* flags, const int* cidn, const u16* dl, const u16* off, u32* disp,
-                           int N, int T, float lw, const float* gt_xy, const u32* gt_flags, int Pp) {
+                           int N, int T, float lw, const float* gt_xy, const u32* gt_flags, int Pp, int cm) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
-    Fu7Pt a = fu7_pt(n, xy32, flags, dl, off);
+    Fu7Pt a = fu7_pt(n, xy32, flags, dl, off, cm);
     if (!a.valid) return;
     Fu7Pt b = a;
     bool link = false;
     if (n + 1 < N) {
-        b = fu7_pt(n + 1, xy32, flags, dl, off);
+        b = fu7_pt(n + 1, xy32, flags, dl, off, cm);
         link = b.valid && b.slot == a.slot && cidn[n + 1] == cidn[n];
     }
     int src = (int)P[P_SRC];
@@ -1206,6 +1237,56 @@ __global__ void k_fu7_draw(const float* P, const float* xy32, const u32* flags, 
 __global__ void k_fu7_finish(u32* disp, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) disp[i] &= 0x00FFFFFFu;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// FU8CURVES (train_fu8curves.py): Fu7Functest's input + point head (kept for the static creases / material boundaries) plus a set decoder
+// that emits CURVE SLOTS: n_sil closed silhouette loops (type 0) and n_int open interior curves (type 3). A slot is one presence logit and
+// `Tn` samples (x, y, depth) of its cubic B-spline in target-frame units (the unit of the point positions: 1 = half the frame, y up); the
+// network evaluates the spline basis, so the samples arrive ready to draw. A slot is drawn when its presence logit is > 0.
+// One thread per (slot, sample): the segment to the next sample (the first one again for a closed loop). Same display modes as k_fu7_draw
+// (P_SRC: 1 original only draws nothing here, 3 error view colours the segments, P_CHAN 2 = baseline only draws no curves).
+// ------------------------------------------------------------------------------------------------------------
+// segment a -> b in frame coordinates as anti-aliased dots; curve samples can be far apart on a long silhouette, so the jump rule of
+// fu7_emit (a gap between visible pieces) does not apply here: a slot is one continuous curve
+__device__ void fu8_seg(u32* out, int T, float ax, float ay, float bx, float by, bool link, float r, u32 rgb, u32 prio) {
+    float px = (ax * 0.5f + 0.5f) * (float)T, py = (0.5f - ay * 0.5f) * (float)T;
+    if (!link) { fu7_dot(out, T, px, py, r, rgb, prio); return; }
+    float qx = (bx * 0.5f + 0.5f) * (float)T, qy = (0.5f - by * 0.5f) * (float)T;
+    float dx = qx - px, dy = qy - py;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (!(len < 8.f * (float)T)) return;      // NaN / absurd sample: nothing sensible to draw
+    int steps = min((int)ceilf(len / fmaxf(0.5f * r, 0.4f)), 512);
+    for (int s = 0; s <= steps; s++) {
+        float f = steps > 0 ? (float)s / (float)steps : 0.f;
+        fu7_dot(out, T, px + dx * f, py + dy * f, r, rgb, prio);
+    }
+}
+
+__global__ void k_fu8_curve_draw(const float* P, const u16* pres, const u16* ys, int J, int Tn, int ty, int closed, u32* disp, int T, float lw,
+                                 const float* gt_xy, const u32* gt_flags, int Pp) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= J * Tn) return;
+    int j = n / Tn, t = n % Tn;
+    if (!(h2f(pres[j]) > 0.f)) return;                // slot not present
+    int src = (int)P[P_SRC];
+    if (src == 1) return;                             // original only
+    if ((int)P[P_CHAN] == 2) return;                  // baseline 3 only (no learning)
+    int t2 = t + 1;
+    bool link = true;
+    if (t2 >= Tn) {
+        if (closed) t2 = 0; else link = false;
+    }
+    int m = j * Tn + t2;
+    float ax = h2f(ys[3 * n]), ay = h2f(ys[3 * n + 1]);
+    float bx = link ? h2f(ys[3 * m]) : ax, by = link ? h2f(ys[3 * m + 1]) : ay;
+    if (src == 3) {                                   // error view: a segment with no original curve nearby is red, the others dim green
+        bool bad = !fu7_near_gt(ax, ay, gt_xy, gt_flags, Pp) || (link && !fu7_near_gt(bx, by, gt_xy, gt_flags, Pp));
+        if (bad) fu8_seg(disp, T, ax, ay, bx, by, link, 1.1f * lw, 0xFF3B30u, 5u);
+        else fu8_seg(disp, T, ax, ay, bx, by, link, 0.7f * lw, 0x2E7D5Bu, 1u);
+        return;
+    }
+    fu8_seg(disp, T, ax, ay, bx, by, link, ty == 0 ? lw : 0.75f * lw, fu7_rgb(ty), fu7_prio(ty));
 }
 
 }  // extern "C"

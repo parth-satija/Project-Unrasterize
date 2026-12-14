@@ -3,7 +3,7 @@
   "use_wsl": false,
   "wsl_distro": "",
   "python_wsl": "python3",
-  "ckpt": "D:\\project\\models\\fu7_s50k_a60_r2.pt",
+  "ckpt": "D:\\project\\models\\fu8_s50k_a60_r2.pt",
   "weights": "ema",
   "precision": "fp16",
   "k": 3,

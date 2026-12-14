@@ -1034,6 +1034,36 @@ Before training a Co6Funcnet sibling, train **one small model that does only the
 
 If the pipeline test already reaches most of the gain, the right architecture is a deferrable pass like M4 and M5, and a joint Co6Funcnet may not be needed. A sibling is justified only if feeding curve information into Model 1 improves hole filling and blend weights beyond that.
 
+### 6c.7b Fu8Curves: a curve-structured successor of the pilot
+
+Status: implemented, not yet trained or validated. Full description: [FU8CURVES.md](FU8CURVES.md).
+
+The per-point Fu7Functest model drew its output as independently gated points, which gave jagged targets reproduced as many short straight
+pieces, parallel duplicate strokes where two source views saw the same edge, almost no silhouette class, and no frame-to-frame identity
+(flicker). Fu8Curves (`train_fu8curves.py`) keeps the same data, warp, depth test, splits and training harness and changes three things:
+
+* **Targets** (`rebuild_targets.py`, writes `curves2.npz`): the silhouette (type 0) is the boundary of the 1024 px mask, every loop as one
+  closed smoothed curve; interior contours (type 3) are the old contour chains kept only where there is a real depth step, merged,
+  de-duplicated and capped at 30 per view; crease and material curves are unchanged. `plot_targets.py` draws them over neighbouring views
+  (PNG + GIF) for a visual check before training.
+* **Output**: the silhouette and interior contours are slots of a set decoder, each a closed (silhouette) or open (interior) cubic B-spline
+  with few control points and a presence logit; crease and material curves keep the point-wise keep-or-drop head.
+* **Losses**: a cost per present curve and a jerk (smoothness) penalty so fewer, longer, smoother curves win; presence is labelled by whether a
+  slot is the nearest curve of some target points, which kills duplicates; and a temporal term: each sample is trained with its nearest
+  neighbouring view, the predicted curves are lifted to 3D, re-projected into the neighbour and must land on its curves, penalised only
+  beyond the discrepancy the ground-truth curves have themselves.
+
+Data steps that come with it (no re-render): `regate_curves.py` re-judges existing assets with the final alignment gate (version 3, frozen
+before any training; 42 of 60 `assets3` assets pass), reading `curves.npz`, the poses and `hr.gzc` (the 1024 px depth pack in the GZC
+container, written by `blender_render_asset.py --hires_res 1024 --hires_gzc`; the curator does this by default).
+
+```
+python rebuild_targets.py --data_root assets3 --workers 4
+python plot_targets.py --data_root assets3 --asset asset14 --compare curves.npz --mask
+python train_fu8curves.py --data_root assets3 --cache_dir ./assets3_zstd --data_mode gpuzstd --steps 50000 --compile \
+       --out_dir runs/fu8curves --calib_dir <calib_cache used for the cache conversion>
+```
+
 ### 6c.8 Risks and open questions
 
 * **Prediction accuracy is bounded by geometry.** The network sees the same K warped sources as Model 1, plus the exact source curves. Model 1's held-out depth error of 0.0087 R is roughly 3 to 4 px at 1024 (one pixel at 1024 px spans about 0.0025 R, 6b.5), so the visibility test in the target and the contour position are the weak points.

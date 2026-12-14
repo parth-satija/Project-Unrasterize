@@ -61,7 +61,9 @@ class WrapFu7(torch.nn.Module):
         self.net, self.g, self.max_off, self.half = net, int(grid), float(max_off), half
         self.register_buffer("cells", torch.arange(self.g * self.g, dtype=torch.float32).view(1, 1, -1), persistent=False)
 
-    def forward(self, x, xy, valid):
+    def encode(self, x, xy, valid):
+        """The shared front half (point MLP, coarse-grid pooling, conv context, per-point sample + global max): returns (f, samp, gmax, v) with the
+        head input being cat([f, samp, gmax]). Fu8Curves reuses it (tools/export_fu8.py): its encoder IS Fu7Net's."""
         net, g, c = self.net, self.g, self.net.c
         if not self.half:
             x, xy, valid = x.float(), xy.float(), valid.float()
@@ -81,6 +83,11 @@ class WrapFu7(torch.nn.Module):
         gxy = torch.stack([xyf[..., 0], -xyf[..., 1]], -1).unsqueeze(2)
         samp = F.grid_sample(gf, gxy, mode="bilinear", padding_mode="border", align_corners=False)[..., 0].transpose(1, 2)
         gmax = fv.masked_fill(~v.unsqueeze(-1), -10.0).amax(1, keepdim=True).clamp_min(-10.0).expand(-1, x.shape[1], -1)
+        return f, samp, gmax, v
+
+    def forward(self, x, xy, valid):
+        net = self.net
+        f, samp, gmax, _ = self.encode(x, xy, valid)
         h = net.head(torch.cat([f.float(), samp, gmax], -1).to(f.dtype)).float()
         return h[..., 0].half(), (torch.tanh(h[..., 1:3]) * self.max_off).half()
 

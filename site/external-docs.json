@@ -24,6 +24,13 @@
     ]
   },
   {
+    "dir": "curve-models",
+    "label": "Curve Models",
+    "pages": [
+      { "source": "FU8CURVES.md", "slug": "fu8curves", "title": "Fu8Curves: curve-structured model" }
+    ]
+  },
+  {
     "dir": "temporaries",
     "label": "Temporaries",
     "pages": [

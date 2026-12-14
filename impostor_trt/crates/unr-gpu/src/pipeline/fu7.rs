@@ -10,6 +10,12 @@
 //!   4. `k_fu7_draw` keeps the points whose gate is positive, moves them by the offset and draws them as anti-aliased curve segments on a
 //!      dark canvas: contours white, creases orange, material boundaries cyan. Together they outline the object's silhouette and edges.
 //!
+//! Fu8Curves (`train_fu8curves.py`, arch "fu8") runs through the same module: same input features, same point head (it keeps the static
+//! creases and material boundaries as gated points), plus four more engine outputs, the curve SLOTS of a set decoder: `ps` / `ys` (closed
+//! silhouette loops, type 0) and `pi` / `yi` (open interior curves, type 3), each a presence logit and `samples` points of the slot's B-spline
+//! (the network evaluates the spline basis). `k_fu8_curve_draw` draws the slots whose presence logit is positive; `k_fu7_draw` then leaves the
+//! contour / interior points alone (`cm` = 1). Everything else (point files, features, display modes) is shared with Fu7Functest.
+//!
 //! The per-asset point sets are NOT computed here: `tools/export_fu7.py` bakes them (same resampling as training) into
 //! `<engine folder>/fu7_points/<asset>.fu7pts`, and this module uploads one file per asset into buffers that are allocated once, so an
 //! asset switch never invalidates the CUDA graph.
@@ -50,6 +56,13 @@ pub struct Fu7Meta {
     pub max_off: f64,
     /// points per frame the engine was exported for: K * per_view() [+ n_skel()]
     pub n_points: usize,
+    /// Fu8Curves only: silhouette slots (closed loops), interior slots (open curves) and samples drawn along every slot
+    #[serde(default)]
+    pub n_sil: usize,
+    #[serde(default)]
+    pub n_int: usize,
+    #[serde(default)]
+    pub samples: usize,
 }
 
 impl Fu7Meta {
@@ -112,6 +125,8 @@ struct Ptrs {
     sk_pos: u64, sk_tg: u64, sk_typ: u64, sk_val: u64, sk_cid: u64,
     x: u64, xy16: u64, valid16: u64, xy32: u64, flags: u64, cidn: u64, dl: u64, off: u64,
     gt_xy: u64, gt_flags: u64, gt_cid: u64,
+    /// Fu8Curves slot outputs (presence logits and samples) of the silhouette and the interior family
+    c_ps: u64, c_ys: u64, c_pi: u64, c_yi: u64,
 }
 
 #[allow(dead_code)] // the slices keep the device buffers alive; kernels use the cached raw pointers
@@ -127,6 +142,9 @@ pub struct Fu7Gpu {
     f_fill: CudaFunction,
     f_gt_prep: CudaFunction,
     f_gt_draw: CudaFunction,
+    f_curve: CudaFunction,
+    /// 1 = Fu8Curves (curve slots; contour / interior points are not drawn from the point head), 0 = Fu7Functest
+    cm: i32,
     names: HashSet<String>,
     dir: PathBuf,
     /// the host copy of the asset that was uploaded last (kept alive until its async copies are done)
@@ -137,6 +155,8 @@ pub struct Fu7Gpu {
     dl: CudaSlice<u16>, off: CudaSlice<u16>,
     /// the snapped view's own visible curves in the target frame (the "original" of the compare / error views)
     gt_xy: CudaSlice<f32>, gt_flags: CudaSlice<u32>, gt_cid: CudaSlice<i32>,
+    /// Fu8Curves slot outputs (1 element each for Fu7Functest)
+    cps: CudaSlice<u16>, cys: CudaSlice<u16>, cpi: CudaSlice<u16>, cyi: CudaSlice<u16>,
     p: Ptrs,
 }
 
@@ -157,9 +177,13 @@ fn scan(dir: &Path) -> HashSet<String> {
 
 impl Fu7Gpu {
     /// `k` source views per frame, `max_views` = views of the largest asset (the buffers are sized once), `dir` = folder of the `.fu7pts` files.
-    pub fn new(st: &Arc<CudaStream>, module: &Arc<CudaModule>, meta: &Fu7Meta, k: usize, max_views: usize, dir: &Path) -> Result<Self> {
+    /// `curves` = Fu8Curves (the engine also returns the curve slots described in the module comment).
+    pub fn new(st: &Arc<CudaStream>, module: &Arc<CudaModule>, meta: &Fu7Meta, k: usize, max_views: usize, dir: &Path, curves: bool) -> Result<Self> {
         if meta.pts == 0 || meta.src_stride == 0 || meta.skel_stride == 0 {
             bail!("the fu7 section of the meta file has a zero point count or stride; re-export the checkpoint");
+        }
+        if curves && (meta.n_sil == 0 || meta.n_int == 0 || meta.samples < 2) {
+            bail!("the meta file says arch 'fu8' but its fu7 section has n_sil={} n_int={} samples={}; re-export the checkpoint with tools/export_fu8.py", meta.n_sil, meta.n_int, meta.samples);
         }
         let (ps, qs) = (meta.per_view(), meta.n_skel());
         let n = k * ps + qs;
@@ -170,6 +194,7 @@ impl Fu7Gpu {
         let f = |name: &str| module.load_function(name).map_err(|e| anyhow!("kernel {name}: {e:?}"));
         let (f_feat, f_draw, f_fin, f_fill) = (f("k_fu7_features")?, f("k_fu7_draw")?, f("k_fu7_finish")?, f("k_fill_u32")?);
         let (f_gt_prep, f_gt_draw) = (f("k_fu7_gt_prep")?, f("k_fu7_gt_draw")?);
+        let f_curve = f("k_fu8_curve_draw")?;
         let names = scan(dir);
         if names.is_empty() {
             bail!("no .fu7pts files in {} (tools/export_fu7.py bakes them next to the ONNX file; re-export the checkpoint)", dir.display());
@@ -199,19 +224,30 @@ impl Fu7Gpu {
         let gt_xy = st.alloc_zeros::<f32>(meta.pts * 2)?;
         let gt_flags = st.alloc_zeros::<u32>(meta.pts)?;
         let gt_cid = st.alloc_zeros::<i32>(meta.pts)?;
+        let (js, ji, tn) = if curves { (meta.n_sil, meta.n_int, meta.samples) } else { (0, 0, 0) };
+        let cps = st.alloc_zeros::<u16>(js.max(1))?;
+        let cys = st.alloc_zeros::<u16>((js * tn * 3).max(1))?;
+        let cpi = st.alloc_zeros::<u16>(ji.max(1))?;
+        let cyi = st.alloc_zeros::<u16>((ji * tn * 3).max(1))?;
         let p = Ptrs {
             pos: dp(&pos, st), tg: dp(&tg, st), typ: dp(&typ, st), vis: dp(&vis, st), cor: dp(&cor, st), val: dp(&val, st), cid: dp(&cid, st),
             sk_pos: dp(&sk_pos, st), sk_tg: dp(&sk_tg, st), sk_typ: dp(&sk_typ, st), sk_val: dp(&sk_val, st), sk_cid: dp(&sk_cid, st),
             x: dp(&x, st), xy16: dp(&xy16, st), valid16: dp(&valid16, st), xy32: dp(&xy32, st), flags: dp(&flags, st), cidn: dp(&cidn, st),
             dl: dp(&dl, st), off: dp(&off, st),
             gt_xy: dp(&gt_xy, st), gt_flags: dp(&gt_flags, st), gt_cid: dp(&gt_cid, st),
+            c_ps: dp(&cps, st), c_ys: dp(&cys, st), c_pi: dp(&cpi, st), c_yi: dp(&cyi, st),
         };
-        println!("[fu7] Fu7Functest variant {}: {n} points per frame ({k} x {ps}{}), baked curve points for {} assets in {}",
-                 meta.variant, if qs > 0 { format!(" + {qs} skeleton") } else { String::new() }, names.len(), dir.display());
+        if curves {
+            println!("[fu8] Fu8Curves variant {}: {n} points per frame ({k} x {ps}{}), {js} silhouette + {ji} interior curve slots x {tn} samples, baked curve points for {} assets in {}",
+                     meta.variant, if qs > 0 { format!(" + {qs} skeleton") } else { String::new() }, names.len(), dir.display());
+        } else {
+            println!("[fu7] Fu7Functest variant {}: {n} points per frame ({k} x {ps}{}), baked curve points for {} assets in {}",
+                     meta.variant, if qs > 0 { format!(" + {qs} skeleton") } else { String::new() }, names.len(), dir.display());
+        }
         Ok(Self {
-            meta: meta.clone(), k, ps, qs, n, f_feat, f_draw, f_fin, f_fill, f_gt_prep, f_gt_draw, names, dir: dir.to_path_buf(), cur: None,
+            meta: meta.clone(), k, ps, qs, n, f_feat, f_draw, f_fin, f_fill, f_gt_prep, f_gt_draw, f_curve, cm: curves as i32, names, dir: dir.to_path_buf(), cur: None,
             pos, tg, typ, vis, cor, val, cid, sk_pos, sk_tg, sk_typ, sk_val, sk_cid,
-            x, xy16, valid16, xy32, flags, cidn, dl, off, gt_xy, gt_flags, gt_cid, p,
+            x, xy16, valid16, xy32, flags, cidn, dl, off, gt_xy, gt_flags, gt_cid, cps, cys, cpi, cyi, p,
         })
     }
 
@@ -310,6 +346,17 @@ impl Fu7Gpu {
         for (name, ptr) in [("x", self.p.x), ("xy", self.p.xy16), ("valid", self.p.valid16), ("dl", self.p.dl), ("off", self.p.off)] {
             e.set_addr(name, ptr)?;
         }
+        if self.cm != 0 {
+            // Fu8Curves: the slot outputs of the set decoder
+            let (js, ji, tn) = (self.meta.n_sil as i64, self.meta.n_int as i64, self.meta.samples as i64);
+            want("ps", &[1, js])?;
+            want("ys", &[1, js, tn, 3])?;
+            want("pi", &[1, ji])?;
+            want("yi", &[1, ji, tn, 3])?;
+            for (name, ptr) in [("ps", self.p.c_ps), ("ys", self.p.c_ys), ("pi", self.p.c_pi), ("yi", self.p.c_yi)] {
+                e.set_addr(name, ptr)?;
+            }
+        }
         Ok(())
     }
 
@@ -333,6 +380,7 @@ impl Fu7Gpu {
     pub fn draw(&self, st: &Arc<CudaStream>, params: u64, disp: u64, tile: usize, h_full: f32) -> Result<()> {
         let (t, npx, n) = (tile as i32, (tile * tile) as i32, self.n as i32);
         let bg = BG;
+        let cm = self.cm;
         let lw = (tile as f32 / 640.0).max(1.1);
         let p = &self.p;
         {
@@ -351,14 +399,27 @@ impl Fu7Gpu {
             let pp = self.meta.pts as i32;
             let mut b = st.launch_builder(&self.f_draw);
             b.arg(&params).arg(&p.xy32).arg(&p.flags).arg(&p.cidn).arg(&p.dl).arg(&p.off).arg(&disp).arg(&n).arg(&t).arg(&lw)
-                .arg(&p.gt_xy).arg(&p.gt_flags).arg(&pp);
+                .arg(&p.gt_xy).arg(&p.gt_flags).arg(&pp).arg(&cm);
             unsafe { b.launch(cfg1d(self.n, 1))? };
+        }
+        if cm != 0 {
+            // Fu8Curves: the predicted contour loops (closed, type 0) and interior curves (open, type 3), one thread per slot sample
+            let (pp, tn) = (self.meta.pts as i32, self.meta.samples as i32);
+            for (cnt, pres, ys, ty, closed) in [(self.meta.n_sil, p.c_ps, p.c_ys, 0i32, 1i32), (self.meta.n_int, p.c_pi, p.c_yi, 3i32, 0i32)] {
+                let j = cnt as i32;
+                let mut b = st.launch_builder(&self.f_curve);
+                b.arg(&params).arg(&pres).arg(&ys).arg(&j).arg(&tn).arg(&ty).arg(&closed).arg(&disp).arg(&t).arg(&lw)
+                    .arg(&p.gt_xy).arg(&p.gt_flags).arg(&pp);
+                unsafe { b.launch(cfg1d(cnt * self.meta.samples, 1))? };
+            }
         }
         {
             let pp = self.meta.pts as i32;
+            let (js, ji, tn) = (self.meta.n_sil as i32, self.meta.n_int as i32, self.meta.samples as i32);
             let mut b = st.launch_builder(&self.f_gt_draw);
             b.arg(&params).arg(&p.gt_xy).arg(&p.gt_flags).arg(&p.gt_cid).arg(&p.xy32).arg(&p.flags).arg(&p.dl).arg(&p.off).arg(&disp)
-                .arg(&pp).arg(&n).arg(&t).arg(&lw);
+                .arg(&pp).arg(&n).arg(&t).arg(&lw)
+                .arg(&cm).arg(&p.c_ps).arg(&p.c_ys).arg(&js).arg(&p.c_pi).arg(&p.c_yi).arg(&ji).arg(&tn);
             unsafe { b.launch(cfg1d(self.meta.pts, 1))? };
         }
         {

@@ -187,15 +187,16 @@ impl CkptInfo {
     pub fn is_signature(&self) -> bool {
         self.arch == "signature"
     }
-    /// Fu7Functest: curve points in, kept curves out (drawn as an outline / silhouette); fixed resolution, K = 3, no scene mode
+    /// Fu7Functest / Fu8Curves: curve points in, kept curves out (drawn as an outline / silhouette); fixed resolution, K = 3, no scene mode
     pub fn is_fu7(&self) -> bool {
-        self.arch == "fu7"
+        self.arch == "fu7" || self.arch == "fu8"
     }
     pub fn arch_name(&self) -> &str {
         match self.arch.as_str() {
             "texgeo" => "Texture + Geometry",
             "signature" => "Asset Signature",
             "fu7" => "Fu7Functest (curves)",
+            "fu8" => "Fu8Curves (curves)",
             _ => "Impostor U-Net",
         }
     }
