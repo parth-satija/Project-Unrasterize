@@ -41,7 +41,7 @@ This is an active research project: **no component is considered final**, and wo
 | Component | Status |
 |---|---|
 | **`co6funcnet` (Co6Funcnet, primary research direction)** | **Planned, design only** ([Co6Funcnet docs](../co6funcnet/01-the-idea.md)): nothing implemented. Needs a mesh-derived curve export in the render pass; the first step is the curve-only test model `fu7functest` with pass/fail gates ([pilot](../co6funcnet/04-pilot-fu7functest.md)) |
-| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Planned, design only** ([pilot](../co6funcnet/04-pilot-fu7functest.md)): nothing implemented. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
+| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Functional** ([pilot](../co6funcnet/04-pilot-fu7functest.md)): Implemented. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
 | **`re4edge` (M4): edge refiner (engineering direction)** | **Planned, design only** ([`re4edge`](../refinement-stages/02-re4edge.md)): nothing implemented. Edges up to 256 px need no new data; edges above 256 px need 1024 px mask and depth renders |
 | **`re5detail` (M5): RGB detail refiner (engineering direction)** | **Planned, design only** ([`re5detail`](../refinement-stages/03-re5detail.md)): nothing implemented. Needs 1024 px re-renders of the assets and a detail-band cache |
 
