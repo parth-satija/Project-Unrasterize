@@ -95,10 +95,50 @@ An impostor-only architecture aimed at faster **inference**:
 
 A `--fast` checkpoint can only resume with `--fast`. `train_fast.sh` runs a self-test, then a 50,000-step run with `gpuzstd`, `--compile` and `--multires`.
 
-> [!NOTE]
-> The speed-up targets for this student are estimates. This page records no measured quality or speed results for it.
-
 The script trains against ground truth. It does not implement the distillation or quantization steps proposed in the optimisation plan.
+
+### Benchmark: with and without `--fast`
+
+Source: `impostor_trt/bench_results`. Baseline is `s50k_a60_r2`; fast is `co1impostor_s50k_a60_r3`. Both are step 50,000, EMA weights, fp16, K = 3. Quality is the mean over 24 views (8 each of `asset17`, `asset21`, `asset28`).
+
+**Speed**
+
+| Resolution | GPU ms, baseline | GPU ms, fast | Speed-up | FPS, baseline | FPS, fast |
+|---|---|---|---|---|---|
+| 64 | 0.496 | 0.185 | 2.7x | 1804 | 3735 |
+| 96 | 0.630 | 0.163 | 3.9x | 1448 | 4568 |
+| 128 | 0.848 | 0.170 | 5.0x | 1100 | 4234 |
+| 192 | 1.459 | 0.280 | 5.2x | 643 | 2856 |
+| 256 | 2.328 | 0.447 | 5.2x | 416 | 1899 |
+
+**Foreground PSNR (dB, higher is better)**
+
+| Resolution | Baseline | Fast | Change |
+|---|---|---|---|
+| 64 | 26.43 | 24.25 | -2.18 |
+| 96 | 27.28 | 25.62 | -1.66 |
+| 128 | 27.89 | 26.88 | -1.01 |
+| 192 | 28.00 | 27.44 | -0.56 |
+| 256 | 27.28 | 25.03 | -2.25 |
+
+**Other metrics at 256 px**
+
+| Metric | Baseline | Fast |
+|---|---|---|
+| PSNR, composited (dB) | 33.46 | 31.07 |
+| SSIM | 0.9795 | 0.9679 |
+| LPIPS (lower is better) | 0.0221 | 0.0334 |
+| Alpha IoU | 0.9532 | 0.9277 |
+| Normal error, mean (deg) | 7.02 | 7.08 |
+| Contrast gain (1 is best) | 1.034 | 0.823 |
+| Frame time, wall (ms) | 2.406 | 0.527 |
+
+The fast model is under 1 ms per frame at every tested resolution, at a cost in quality. The loss is smallest at 192 px.
+
+> [!NOTE]
+> Depth L1 and RMSE are identical for the two models because the Model 1 engine takes depth from the warp. These figures do not compare the networks' depth output.
+
+Results for every model are in the [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark).
 
 ## Measured training cost
 

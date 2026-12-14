@@ -1,0 +1,31 @@
+Checkpoint: D:\project\models\u_s50k_a60_r1.pt | u_s50k_a60_r1.pt | Texture + Geometry | ema fp16 | K=3 | step 50000 | best val PSNR 25.56
+
+== 256 px ==
+PSNR, composited (dB, up): 33.1500 (sd 5.4393)
+PSNR, foreground (dB, up): 27.1284 (sd 4.2039)
+SSIM (up): 0.9786 (sd 0.0130)
+LPIPS alex (down): 0.0214 (sd 0.0147)
+RGB MAE (down): 0.0052 (sd 0.0034)
+Alpha IoU (up): 0.9525 (sd 0.0216)
+Alpha MAE (down): 0.0078 (sd 0.0028)
+Depth L1 (R, down): 0.0140 (sd 0.0070)
+Depth RMSE (R, down): 0.0555 (sd 0.0309)
+Normal error, mean (deg, down): 6.6476 (sd 3.1592)
+Normal error, median (deg, down): 1.1391 (sd 0.9439)
+Normals within 11.25 deg (%, up): 85.1957 (sd 7.3861)
+Normals within 30 deg (%, up): 93.2778 (sd 3.8012)
+Glow core (signed, 0 best): 0.0075 (sd 0.0086)
+Glow rim (signed, 0 best): 0.0166 (sd 0.0161)
+Glow halo (signed, 0 best): 0.1411 (sd 0.1115)
+Contrast gain (1 best): 1.0380 (sd 0.0875)
+Throughput (FPS): 370
+Frame time, wall (ms): mean 2.703 | p50 2.698 | p95 2.749 | p99 2.781
+Frame time, GPU (ms): mean 2.616 | p50 2.609 | p95 2.656 | p99 2.696
+Latency, one frame (ms): mean 2.935 | p50 2.939 | p95 3.018 | p99 3.023
+Stage: clear (ms): 0.015
+Stage: splat (ms): 0.017
+Stage: close (ms): 0.034
+Stage: warp (ms): 0.045
+Stage: network (ms): 3.035
+Stage: compose (ms): 0.008
+GPU memory, whole device (used, total): 862 MiB, 8151 MiB

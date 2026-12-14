@@ -1,6 +1,6 @@
 # Fu8Curves: a curve-structured model for the Fu7Functest pilot
 
-Status: implemented, **not yet trained or validated**. Everything below describes what the code does, not results. The script is
+Status: implemented. A 50,000-step checkpoint (`fu8_s50k_a60_r2`) runs at 0.372 ms GPU and 0.446 ms wall per frame at 256 px (2241 FPS). Its edge quality is not reported here, so everything below describes what the code does. The script is
 `train_fu8curves.py`; it imports the data, warp, depth-test and training-harness code of `train_fu7functest.py` and
 `train_neural_impostor.py`, so the per-point Fu7Functest model stays available as the baseline to compare against.
 
@@ -102,7 +102,7 @@ run has few curves and a predicted discrepancy close to the ground truth's.
 
 ## Limits and open questions
 
-* Not run yet: the first run may need fixes; the loss weights (`--w_count`, `--w_smooth`, `--w_temporal`) are first guesses. If the output
+* The loss weights (`--w_count`, `--w_smooth`, `--w_temporal`) are first guesses. If the output
   collapses to nothing or one blob, lower `--w_count`; if curves wobble, raise `--w_smooth`.
 * No CUDA-graph step in this script (pair batches and set losses are not captured); `--compile` is supported.
 * The silhouette depth comes from the surface around the boundary and is least reliable at grazing silhouettes; a depth error shifts the curve

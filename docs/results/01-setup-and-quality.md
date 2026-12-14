@@ -6,7 +6,7 @@ description: Experiment settings and held-out quality of the current checkpoints
 # Setup and quality
 
 > [!NOTE]
-> These results cover the two current checkpoints, `co1impostor_s50k_a60_r2` (Model 1) and `co2texgeo_s50k_a60_r1` (Model 2), plus benchmark timings of all three architectures. The signature model (Model 3) is work in progress: it has checkpoints and a runtime engine, but only one stored quality figure and no diagnostics. **WIP** marks what is not measured yet.
+> These results cover the two current checkpoints, `co1impostor_s50k_a60_r2` (Model 1) and `co2texgeo_s50k_a60_r1` (Model 2), plus benchmark timings of all three architectures. The signature model (Model 3) is work in progress: it has checkpoints and a runtime engine, but only one stored quality figure and no diagnostics. **WIP** marks what is not measured yet. Engine-level quality and speed for every model is in the [per-model benchmark](02-training-cost-and-runtime.md#per-model-benchmark); it uses a different protocol from the validation figures on this page.
 
 ## Experiment setup
 

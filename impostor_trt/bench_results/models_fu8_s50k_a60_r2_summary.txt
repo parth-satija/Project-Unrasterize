@@ -1,0 +1,14 @@
+Checkpoint: D:\project\models\fu8_s50k_a60_r2.pt | fu8_s50k_a60_r2.pt | Fu8Curves (curves) | ema fp16 | K=3 | step 50000 | best val PSNR ?
+
+== 256 px ==
+Throughput (FPS): 2241
+Frame time, wall (ms): mean 0.446 | p50 0.440 | p95 0.483 | p99 0.513
+Frame time, GPU (ms): mean 0.372 | p50 0.371 | p95 0.385 | p99 0.414
+Latency, one frame (ms): mean 0.479 | p50 0.479 | p95 0.496 | p99 0.500
+Stage: clear (ms): 0.024
+Stage: splat (ms): 0.010
+Stage: close (ms): 0.032
+Stage: features (ms): 0.017
+Stage: network (ms): 0.520
+Stage: draw (ms): 0.152
+GPU memory, whole device (used, total): 814 MiB, 8151 MiB

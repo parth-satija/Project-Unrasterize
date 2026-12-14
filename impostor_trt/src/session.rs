@@ -523,6 +523,21 @@ impl Session {
         Ok((placed, wanted))
     }
 
+    /// `populate` with exactly these assets (used by the scene benchmark). Returns how many objects were placed.
+    pub fn populate_with(&mut self, cfg: &PopulateCfg, names: &[String]) -> Result<usize> {
+        let _ = self.flush()?;
+        builder::clear_objects(&mut self.engine.world);
+        for n in names {
+            self.ensure_resident_keep(n, names)?;
+        }
+        let st = BuilderState::read(&self.engine.world);
+        let ext = self.scene.extents();
+        let mut rng = Rng::new(cfg.seed.max(1));
+        let placed = builder::populate_objects(&mut self.engine.world, &ext, cfg, st.scale, names, &mut rng);
+        self.dirty = true;
+        Ok(placed)
+    }
+
     /// Saves the scene as a `.uscn` file (`SceneState::save`: the file the scene came from is edited in place).
     pub fn save_scene(&mut self, path: &Path) -> Result<unr_runtime::SaveReport> {
         self.engine.save(path)

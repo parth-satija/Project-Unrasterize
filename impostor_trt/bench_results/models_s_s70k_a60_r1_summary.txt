@@ -1,0 +1,28 @@
+Checkpoint: D:\project\models\s_s70k_a60_r1.pt | s_s70k_a60_r1.pt | Asset Signature | ema fp16 | K=3 | step 70000 | best val PSNR 14.19
+
+== 256 px ==
+PSNR, composited (dB, up): 12.7917 (sd 1.1194)
+PSNR, foreground (dB, up): 5.7409 (sd 1.4000)
+SSIM (up): 0.8062 (sd 0.0667)
+LPIPS alex (down): 0.3714 (sd 0.0836)
+RGB MAE (down): 0.0875 (sd 0.0253)
+Alpha IoU (up): 0.3700 (sd 0.1286)
+Alpha MAE (down): 0.1171 (sd 0.0394)
+Depth L1 (R, down): 0.2645 (sd 0.0726)
+Depth RMSE (R, down): 0.3172 (sd 0.0812)
+Normal error, mean (deg, down): 48.7432 (sd 16.5534)
+Normal error, median (deg, down): 45.8061 (sd 25.6382)
+Normals within 11.25 deg (%, up): 23.8502 (sd 23.0100)
+Normals within 30 deg (%, up): 37.7655 (sd 21.7790)
+Glow core (signed, 0 best): 0.1537 (sd 0.4257)
+Glow rim (signed, 0 best): 0.1266 (sd 0.3800)
+Glow halo (signed, 0 best): -0.0513 (sd 0.2782)
+Contrast gain (1 best): 2.9532 (sd 2.2537)
+Throughput (FPS): 987
+Frame time, wall (ms): mean 1.013 | p50 1.012 | p95 1.043 | p99 1.062
+Frame time, GPU (ms): mean 0.938 | p50 0.939 | p95 0.953 | p99 0.969
+Latency, one frame (ms): mean 1.066 | p50 1.058 | p95 1.095 | p99 1.421
+Stage: view (ms): 0.021
+Stage: network (ms): 1.812
+Stage: compose (ms): 0.010
+GPU memory, whole device (used, total): 924 MiB, 8151 MiB

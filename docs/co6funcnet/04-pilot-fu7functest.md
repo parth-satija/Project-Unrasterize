@@ -46,6 +46,10 @@ Run the pilot's curves together with the frozen `co1impostor_s50k_a60_r2` throug
 
 using alpha edge error, IoU, LPIPS, stability when orbiting, and GPU ms with a fixed curve-segment cap. The existing `re4sharpedge.py` LOD configurations (`256:2`, `256:4`) are the natural way to set this up.
 
+## Measured speed
+
+The `fu7_s50k_a60_r3` checkpoint (stored step 18,000) runs at 0.228 ms GPU and 0.322 ms wall per frame at 256 px (3104 FPS). These results do not include edge metrics, so the gates below cannot be judged from them.
+
 ## Go / no-go gates
 
 > [!WARNING]

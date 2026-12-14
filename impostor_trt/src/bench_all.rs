@@ -49,11 +49,13 @@ pub struct Options {
     pub all_res: bool,
     pub lpips: bool,
     pub frames: usize,
+    /// full benchmark: one held-out and one trained asset, images dumped to <dir>/raw.bin
+    pub visuals: Option<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { scope: Scope::HeldOut, views: 8, all_res: false, lpips: true, frames: 300 }
+        Self { scope: Scope::HeldOut, views: 8, all_res: false, lpips: true, frames: 300, visuals: None }
     }
 }
 
@@ -96,6 +98,7 @@ pub struct Run {
     /// records for tools/lpips_eval.py, one per row
     lpips_data: Vec<u8>,
     pub quality: bool,
+    pub visuals: Option<PathBuf>,
     pub started: Instant,
 }
 
@@ -114,6 +117,15 @@ impl Run {
             Scope::All => usable,
             Scope::HeldOut => usable.into_iter().filter(|&i| s.meta.split.get(&s.names[i]).map_or(false, |x| x == "VAL")).collect(),
         };
+        let assets = if opts.visuals.is_some() {
+            let val = |i: &usize| s.meta.split.get(&s.names[*i]).map_or(false, |x| x == "VAL");
+            let all: Vec<usize> = (0..s.names.len()).filter(|&i| s.pipe.has_signature(&s.names[i])).collect();
+            let pair = (all.iter().copied().find(|i| val(i)), all.iter().copied().find(|i| !val(i)));
+            let (Some(held), Some(trained)) = pair else { bail!("the full benchmark needs one held-out (VAL) and one trained asset") };
+            vec![held, trained]
+        } else {
+            assets
+        };
         if assets.is_empty() || res_list.is_empty() {
             bail!("nothing to benchmark: no matching assets (try the scope 'All assets')");
         }
@@ -121,7 +133,8 @@ impl Run {
         let saved = Saved { asset: s.asset_idx, res: s.pipe.res, crop: s.crop, loosen: s.loosen };
         let total = queue.len();
         let quality = !s.meta.is_fu7();
-        Ok(Self { opts, queue, views: VecDeque::new(), cur: None, saved, perf_done: Vec::new(), done: 0, total, rows: Vec::new(), perf: Vec::new(), lpips_data: Vec::new(), quality, started: Instant::now() })
+        let visuals = opts.visuals.clone();
+        Ok(Self { visuals, opts, queue, views: VecDeque::new(), cur: None, saved, perf_done: Vec::new(), done: 0, total, rows: Vec::new(), perf: Vec::new(), lpips_data: Vec::new(), quality, started: Instant::now() })
     }
 
     /// One unit of work (load an asset, one performance pass, or one view). Returns true when everything is finished.
@@ -255,6 +268,26 @@ impl Run {
         }
         let g = glow(&rgb, &gt, res);
         m[13..17].copy_from_slice(&g);
+
+        if let Some(dir) = &self.opts.visuals {
+            let split = s.meta.split.get(&s.host.name).map_or("TRAIN", |x| x.as_str());
+            let head = serde_json::json!({"asset": s.host.name, "view": s.host.ids[t] as i64, "res": res, "split": split}).to_string();
+            let mut rec = (head.len() as u32).to_le_bytes().to_vec();
+            rec.extend_from_slice(head.as_bytes());
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rec.extend(gt.rgb.iter().chain(&comp).map(|&v| byte(v)));
+            rec.extend(gt.nrm.iter().chain(&nrm).map(|&v| byte(v * 0.5 + 0.5)));
+            // depth: 0 = background, 1..255 spans the ground truth's range in this view
+            let fg = || gt.depth.iter().copied().filter(|d| *d > 0.0);
+            let lo = fg().fold(f32::MAX, f32::min);
+            let span = (fg().fold(0.0, f32::max) - lo).max(1e-6);
+            let code = |d: f32| 1 + (((d - lo) / span).clamp(0.0, 1.0) * 254.0) as u8;
+            rec.extend((0..hw).map(|i| if gt.mask[i] { code(gt.depth[i]) } else { 0 }));
+            rec.extend((0..hw).map(|i| if alpha[i] > 0.5 { code(depth[i]) } else { 0 }));
+            rec.extend(gt.mask.iter().map(|&x| if x { 255u8 } else { 0 }));
+            rec.extend(alpha.iter().map(|&v| byte(v)));
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join("raw.bin"))?.write_all(&rec)?;
+        }
 
         if self.opts.lpips {
             // record: u32 res, then prediction and ground truth as interleaved RGB8

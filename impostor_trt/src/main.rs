@@ -7,6 +7,7 @@ use unr_math::geom;
 use unr_render::{scene, sr_plan};
 
 mod bench_all;
+mod bench_scene;
 mod gui;
 mod prep;
 mod scene_cli;

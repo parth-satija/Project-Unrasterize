@@ -57,10 +57,10 @@ Every new checkpoint uses the new convention only.
 |---|---|
 | Data generation, calibration, `.gzc` cache, the three loading modes | Functional; under continued refinement |
 | `co1impostor` (Model 1): training, validation, ONNX/TensorRT export, Rust runtime | Functional (checkpoint `co1impostor_s50k_a60_r2`); evaluation and tuning ongoing |
-| `co2texgeo` (Model 2): training, export, Rust runtime | Trained and exported (checkpoint `co2texgeo_s50k_a60_r1`); evaluation, runtime benchmark and parity check **work in progress** |
+| `co2texgeo` (Model 2): training, export, Rust runtime | Trained and exported (checkpoint `co2texgeo_s50k_a60_r1`); runtime benchmarked (12.6); further evaluation and parity check **work in progress** |
 | **`co6funcnet` (Co6Funcnet, primary research direction)** | **Planned, design only** (6c): nothing implemented. Needs a mesh-derived curve export in the render pass; the first step is the curve-only test model `fu7functest` with pass/fail gates (6c.7) |
-| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Planned, design only** (6c.7): nothing implemented. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
-| **`co3signature` (Model 3, secondary research direction)** | **Work in progress**: architecture and scripts implemented; training, evaluation and diagnostics are in development; decode-only Rust/TensorRT runtime implemented (orbit viewer; no scene mode, parity and timings WIP) |
+| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Implemented** (6c.7): runtime timed (12.6); edge quality not reported. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
+| **`co3signature` (Model 3, secondary research direction)** | **Work in progress**: architecture and scripts implemented; training, evaluation and diagnostics are in development; decode-only Rust/TensorRT runtime implemented (orbit viewer; no scene mode, timings in 12.6, parity WIP) |
 | Dedicated benchmark section (multi-seed, three-model comparison, generalisation gap) | **Work in progress** (12.8) |
 | Scene mode: render-on-demand, sprite cache, pass budget, per-object LOD (9.3.1) | Implemented; not yet benchmarked (12.6) |
 | Scene mode: DLSS Super Resolution (`sr_plan.rs`, `dlss/`) | **Work in progress**: planning logic and Streamline backend exist, not wired into scene mode, disabled by default (9.3.1) |
@@ -118,7 +118,7 @@ Parameter counts, speeds and PSNR values are the ones reported in sections 5 and
 | Needs source views at runtime | yes | yes | no (code only) |
 | Needs ground-truth depth at runtime | yes (warp) | yes (warp) | no |
 | Held-out `psnr_fg` | 26.03 dB at step 50,000 (best seen 26.49) | 25.56 dB best seen; step-50,000 value WIP | 14.19 dB best seen (`co3signature_s70k_a60_r1`, step 70,000) |
-| GPU time at 256 px (TensorRT) | 2.25 ms | WIP | WIP (engine built) |
+| GPU time at 256 px (TensorRT, per-model benchmark, 12.6) | 2.33 ms (0.45 ms `--fast`) | 2.62 ms | 0.94 ms |
 | Training step (bench) | 54 ms | 74 ms | 63 ms |
 | Runtime / multires / LOD | yes / yes / yes | exportable (`texgeo`) / yes / yes | decode-only engine, no scene mode / no / no |
 
@@ -141,7 +141,7 @@ Parameter counts, speeds and PSNR values are the ones reported in sections 5 and
 | Splits appearance (texture decoder: rgb, alpha) from shape (geometry decoder: normal, depth), which is cleaner for relighting and for diagnosing which part fails | Not shown to beat Model 1 so far: its best validation `psnr_fg` (25.56 dB) is below Model 1's best (26.49 dB), with a single seed and three assets, so this is weak evidence either way |
 | Asset-level and view-level conditioning (signature + Fourier view embedding, FiLM at every stage) is a stepping stone towards Model 3 | About 2.2x the parameters and a slower training step (74 ms vs 54 ms) for no demonstrated quality gain yet |
 | Same runtime path as Model 1 (exportable as `texgeo`) | Its "signature" is only a conditioning vector on top of the full warp, so it carries none of Model 3's storage or generalisation benefits |
-| | Final-step validation, runtime benchmark and parity check are all WIP (12.2, 12.6) |
+| | Final-step training validation and parity check are WIP; runtime benchmark in 12.6 |
 
 **`co3signature` (Model 3; secondary research direction, work in progress)**
 
@@ -840,7 +840,7 @@ The Rust runtime has a third architecture, `signature`, that runs only the **dec
 * `kernels.cu` has `k_view_vec`, which computes the 16-d viewpoint vector on the GPU. Per frame the pipeline runs only that kernel and the network; compose, the CUDA graph and the viewer are shared with the warp models.
 * The GUI detects the checkpoint as "Asset Signature" and builds and runs it like the others. A fp16 TensorRT engine (256 px, 78.5 MB, 29 s build) has been built from `models/co3signature_s70k_a60_r1.pt`.
 
-**Limits** (from `SIGNATURE_MODEL.md`): scene mode is not available (refused in the UI; it would need a per-object signature binding and a sprite camera pinned to the model's fixed 2.5 R, which was not validated). The view vector uses the camera direction only, so dolly distance has no effect. Fixed resolution, no multires or dynamic shapes, and K is meaningless. Only baked assets are reachable, and "hold out" cannot apply because the baked signature averages all views of the asset, including the one shown. **Not yet done:** a `check` parity run against PyTorch for this model and runtime timings (12.6).
+**Limits** (from `SIGNATURE_MODEL.md`): scene mode is not available (refused in the UI; it would need a per-object signature binding and a sprite camera pinned to the model's fixed 2.5 R, which was not validated). The view vector uses the camera direction only, so dolly distance has no effect. Fixed resolution, no multires or dynamic shapes, and K is meaningless. Only baked assets are reachable, and "hold out" cannot apply because the baked signature averages all views of the asset, including the one shown. **Not yet done:** a `check` parity run against PyTorch for this model. Runtime timings are in 12.6.
 
 ---
 
@@ -1036,7 +1036,7 @@ If the pipeline test already reaches most of the gain, the right architecture is
 
 ### 6c.7b Fu8Curves: a curve-structured successor of the pilot
 
-Status: implemented, not yet trained or validated. Full description: [FU8CURVES.md](FU8CURVES.md).
+Status: implemented; a 50,000-step checkpoint runs at 0.37 ms GPU per frame at 256 px (12.6). Edge quality is not reported. Full description: [FU8CURVES.md](FU8CURVES.md).
 
 The per-point Fu7Functest model drew its output as independently gated points, which gave jagged targets reproduced as many short straight
 pieces, parallel duplicate strokes where two source views saw the same edge, almost no silhouette class, and no frame-to-frame identity
@@ -1632,7 +1632,7 @@ If features agree but PSNR is low, export with `--precision fp32` to rule out fp
 
 > Scope for now: the **two current checkpoints** (`co1impostor_s50k_a60_r2` = Model 1, `co2texgeo_s50k_a60_r1` = Model 2) and the **benchmark timings of all three architectures**.
 > A three-model comparison is deferred, and the signature model (Model 3) is work in progress: it has checkpoints and a runtime engine, but only one stored quality figure (12.2) and no diagnostics.
-> Data come from the checkpoints' stored `args`, the controller log row, and `--mode bench` runs. **Work in progress** (marked WIP below): Model 2 runtime benchmark and `check` parity, Model 2's final-step validation metrics, the three-model comparison, figures, and a dedicated benchmark section (12.8).
+> Data come from the checkpoints' stored `args`, the controller log row, and `--mode bench` runs. **Work in progress** (marked WIP below): `check` parity, Model 2's final-step validation metrics, the three-model comparison, figures, and a dedicated benchmark section (12.8).
 
 ### 12.1 Experiment setup
 
@@ -1695,7 +1695,7 @@ The final `lr` of 4e-6 is the cosine schedule's floor (2% of 2e-4). These are mu
 
 ### 12.3 Generalisation gap and three-model comparison
 
-**Work in progress.** A like-for-like comparison of the three models (and train-versus-held-out gaps) is planned as part of the dedicated benchmark section (12.8). Model 3 is not trained yet.
+**Work in progress.** A like-for-like comparison of the three models (and train-versus-held-out gaps) is planned as part of the dedicated benchmark section (12.8). Model 3 is not trained yet. Like-for-like engine results on the held-out assets are in 12.6; the train-side metrics below are still missing.
 
 | Model | Train metric | Held-out metric | Gap |
 |---|---|---|---|
@@ -1739,14 +1739,14 @@ The benches' own budget line is 20 ms per frame. Eager timings at batch 1 are la
 
 ### 12.6 Runtime (Rust + TensorRT)
 
-Measured with `impostor_trt bench` on the Impostor model (Model 1) as a dynamic-resolution fp16 engine. The `check` parity run, Model 2, Model 3 and scene-mode numbers are work in progress. Build times are from the engine metadata (RTX 5070 Laptop GPU, TensorRT 10.16.1, optimisation level 5):
+Measured with `impostor_trt bench` on the Impostor model (Model 1) as a dynamic-resolution fp16 engine. The `check` parity run and scene-mode numbers are work in progress. Model 2, Model 3 and curve-model timings are in the per-model benchmark below. Build times are from the engine metadata (RTX 5070 Laptop GPU, TensorRT 10.16.1, optimisation level 5):
 
 | Engine | Precision | Resolution | Wall fps | GPU ms / frame | `clear / splat / close / warp / network / compose` (ms) | Engine build time | `check` PSNR |
 |---|---|---|---|---|---|---|---|
 | `co1impostor_s50k_a60_r2`, dynamic engine, run at 256 px | fp16 | 32 to 256 (256 shown) | 404 (rgb panel) | 2.25 | see below | 17 s | WIP |
-| `co2texgeo_s50k_a60_r1`, static | fp16 | 256 | WIP | WIP | WIP | 33 s | WIP |
+| `co2texgeo_s50k_a60_r1`, static (per-model benchmark) | fp16 | 256 | 370 | 2.62 | not listed | 33 s | WIP |
 | Scene (N objects) | fp16 | LOD | WIP | WIP | | | |
-| `co3signature_s70k_a60_r1`, static, decode only | fp16 | 256 | WIP | WIP | WIP | 29 s | WIP |
+| `co3signature_s70k_a60_r1`, static, decode only (per-model benchmark) | fp16 | 256 | 987 | 0.94 | not listed | 29 s | WIP |
 
 **`impostor_trt bench`, Model 1** (`ema_k3_fp16_rdyn.engine`: EMA weights, fp16, K = 3, FOV 54.8 deg, dynamic 32 to 256 px, depth taken from the warp; asset `asset17`, 118 views, a held-out validation asset; CUDA graph on; 256 px target, 256 px source).
 The asset loaded in 446 ms. The model was exported with the multires target list 256 / 32 to 248 in steps of 8.
@@ -1773,6 +1773,34 @@ Per-stage GPU time (eager launches, rgb / neural, 200-frame mean; graph replay r
 **Reading the numbers.** The TensorRT network is 95% of the frame; the whole CUDA warp (clear + splat + close + warp) costs 0.084 ms. For comparison with the PyTorch eager inference in 12.5 (warp 2.9 to 3.7 ms + network 4.5 to 6.5 ms = 8.2 to 9.4 ms per frame):
 the full frame here is about 3.3 to 3.8 times faster (2.48 ms wall, which also includes the panel composition and the pipelined read-back), the warp stage alone roughly 35 to 45 times faster, and the network about 2 to 3 times faster.
 The PyTorch figures were measured on a different software stack (WSL2, PyTorch 2.15) and without the compose stage, so treat the ratios as indicative. Larger windows and the error view cost mostly in compose and read-back (GPU time rises only 2.25 to 2.55 ms).
+
+#### Per-model benchmark (`impostor_trt/bench_results`)
+
+All engines are EMA fp16, K = 3, at 256 px. Quality is the mean over 24 views (8 each of `asset17`, `asset21`, `asset28`). This protocol differs from the training validation in 12.2 and from the engine benchmark above, so do not compare figures across them.
+
+| Checkpoint | Steps | `psnr_fg` (dB) | PSNR (dB) | SSIM | LPIPS | Alpha IoU | Depth L1 (R) | Normal (deg) | GPU ms | Wall ms | FPS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `co1impostor_s50k_a60_r2` | 50,000 | 27.28 | 33.46 | 0.9795 | 0.0221 | 0.953 | 0.0268 | 7.02 | 2.328 | 2.406 | 416 |
+| `co1impostor_s50k_a60_r3` (`--fast`) | 50,000 | 25.03 | 31.07 | 0.9679 | 0.0334 | 0.928 | 0.0268 | 7.08 | 0.447 | 0.527 | 1899 |
+| `co2texgeo_s50k_a60_r1` | 50,000 | 27.13 | 33.15 | 0.9786 | 0.0214 | 0.953 | 0.0140 | 6.65 | 2.616 | 2.703 | 370 |
+| `co3signature_s70k_a60_r1` | 70,000 | 5.74 | 12.79 | 0.8062 | 0.3714 | 0.370 | 0.2645 | 48.74 | 0.938 | 1.013 | 987 |
+| `fu7functest_s50k_a60_r3` | 18,000 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0.228 | 0.322 | 3104 |
+| `fu8_s50k_a60_r2` | 50,000 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0.372 | 0.446 | 2241 |
+
+* The curve models output curves, so image metrics do not apply. Their edge scores are not in these results.
+* The `fu7` checkpoint is named `s50k` but stores step 18,000.
+* The two Model 1 rows share the same depth error because their engines take depth from the warp.
+* The Model 3 `psnr_fg` here (5.74 dB) is far below its stored validation figure (14.19 dB). Its `check` parity run has not been done, so a runtime or protocol fault is not ruled out.
+
+Model 1 across resolutions, standard (`r2`) against `--fast` (`r3`):
+
+| Resolution | `psnr_fg` r2 | `psnr_fg` fast | GPU ms r2 | GPU ms fast |
+|---|---|---|---|---|
+| 64 | 26.43 | 24.25 | 0.496 | 0.185 |
+| 96 | 27.28 | 25.62 | 0.630 | 0.163 |
+| 128 | 27.89 | 26.88 | 0.848 | 0.170 |
+| 192 | 28.00 | 27.44 | 1.459 | 0.280 |
+| 256 | 27.28 | 25.03 | 2.328 | 0.447 |
 
 ### 12.7 Figures and qualitative results
 
@@ -1812,7 +1840,7 @@ A proper, reproducible benchmark is planned. It will replace the single-run numb
 **Work in progress / roadmap**
 
 * Primary direction (Co6Funcnet, 6c): export mesh-derived curves in the render pass with the alignment gate, measure the headroom against Model 1's own contours, then train the curve-only pilot `fu7functest` and run the pipeline test with the frozen Model 1 (6c.9). Design only today.
-* Signature model (Model 3, secondary direction): complete training, evaluation, diagnostics (`sig_div`, `material`, bake-versus-encode consistency, signature swap and interpolation) and finish the inference side (scene mode, plus `check` parity and timings for the baked-signature runtime, 6.6).
+* Signature model (Model 3, secondary direction): complete training, evaluation, diagnostics (`sig_div`, `material`, bake-versus-encode consistency, signature swap and interpolation) and finish the inference side (scene mode, plus `check` parity for the baked-signature runtime, 6.6).
 * Engineering direction (6b): benchmark Model 1 scene mode first (12.6), then prototype the non-learned detail transfer, then M4, then M5, each measured against the bilinear magnification scene mode uses today.
 * Dedicated benchmark section (12.8), three-model comparison and generalisation gap, more validation assets and seeds.
 * Model 2: final-step validation row, Rust runtime benchmark and `check` parity; Model 1 `check` parity.

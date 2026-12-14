@@ -17,6 +17,26 @@ pub struct BenchUi {
     result_ckpt: String,
     /// an export is waiting for the user to decide what to do with existing files of this name
     confirm: Option<String>,
+    full_confirm: Option<String>,
+    full_dir: Option<std::path::PathBuf>,
+    visuals_rx: Option<Receiver<std::result::Result<(), String>>>,
+    /// "all models": checkpoints still to do, where the current one is, and what was skipped
+    queue: std::collections::VecDeque<PathBuf>,
+    batch: Option<(Stage, PathBuf)>,
+    pending: Option<Options>,
+    redo: bool,
+    skipped: Vec<String>,
+    scene: Option<crate::bench_scene::SceneBench>,
+    scene_done: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Next,
+    Inspect,
+    Build,
+    Open,
+    Run,
 }
 
 impl BenchUi {
@@ -27,6 +47,8 @@ impl BenchUi {
     }
 
     fn abort(&mut self) {
+        self.scene = None;
+        self.scene_done = false;
         if self.run.take().is_some() {
             self.status = "Stopped: another model was opened.".into();
         }
@@ -34,8 +56,191 @@ impl BenchUi {
 }
 
 impl GuiApp {
+    /// Queues the newest checkpoint of every model (one per run folder).
+    fn start_batch(&mut self) {
+        self.rescan();
+        let mut seen = std::collections::HashSet::new();
+        // `ckpts` is sorted newest first
+        self.bench.queue = self.ckpts.iter().filter(|p| seen.insert(p.parent().map(Path::to_path_buf))).cloned().collect();
+        self.bench.skipped.clear();
+        self.bench.batch = Some((Stage::Next, PathBuf::new()));
+    }
+
+    fn batch_tick(&mut self, ctx: &egui::Context) {
+        let Some((stage, path)) = self.bench.batch.clone() else { return };
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let mut skip: Option<&str> = None;
+        let mut next = Some((stage, path.clone()));
+        match stage {
+            Stage::Next => match self.bench.queue.pop_front() {
+                None => {
+                    self.bench.status = format!("All models done. Skipped: {}", if self.bench.skipped.is_empty() { "none".into() } else { self.bench.skipped.join("; ") });
+                    next = None;
+                }
+                Some(p) => {
+                    let dir = self.paths.crate_dir.join("bench_results").join(bench_all::export_stem(&p.to_string_lossy()));
+                    if dir.exists() && !self.bench.redo {
+                        self.bench.skipped.push(format!("{} (already benchmarked)", self.rel(&p)));
+                    } else if self.job.is_none() {
+                        self.select_ckpt(p.clone());
+                        next = Some((Stage::Inspect, p));
+                    } else {
+                        self.bench.queue.push_front(p); // wait for a build the user started
+                    }
+                }
+            },
+            Stage::Inspect => match &self.source {
+                Some(Source::Ckpt { path: p, info }) if *p == path => match info {
+                    InfoState::Loading => {}
+                    InfoState::Err(_) => skip = Some("unreadable checkpoint"),
+                    InfoState::Ok(_) => {
+                        self.refresh_states();
+                        if self.ready_engines().is_empty() {
+                            self.start_prepare(true);
+                            next = Some((Stage::Build, path.clone()));
+                        } else {
+                            self.open_model();
+                            next = Some((Stage::Open, path.clone()));
+                        }
+                    }
+                },
+                _ => skip = Some("selection was changed"),
+            },
+            Stage::Build => {
+                if self.job.is_none() {
+                    next = Some((Stage::Open, path.clone()));
+                }
+            }
+            Stage::Open => {
+                if self.loading.is_none() {
+                    if self.session.is_none() || self.bench.loaded_ckpt != path.to_string_lossy() {
+                        skip = Some("engine build or load failed (see Log)");
+                    } else {
+                        let dir = self.paths.crate_dir.join("bench_results").join(bench_all::export_stem(&self.bench.loaded_ckpt));
+                        // only reached for an existing folder when "redo" is ticked
+                        let _ = std::fs::remove_dir_all(&dir);
+                        match std::fs::create_dir_all(&dir) {
+                            Ok(()) => {
+                                self.bench.open = true;
+                                self.bench.pending = Some(Options { views: 0, all_res: true, lpips: true, visuals: Some(dir), ..self.bench.opts.clone() });
+                                next = Some((Stage::Run, path.clone()));
+                            }
+                            Err(_) => skip = Some("could not create the export folder"),
+                        }
+                    }
+                }
+            }
+            Stage::Run => {
+                let b = &self.bench;
+                if b.pending.is_none() && b.run.is_none() && b.lpips_rx.is_none() && b.visuals_rx.is_none() && b.scene.is_none() {
+                    if !b.status.ends_with("Report ready.") {
+                        let why = format!("{}: {}", self.rel(&path), b.status);
+                        self.bench.skipped.push(why);
+                    }
+                    next = Some((Stage::Next, PathBuf::new()));
+                }
+            }
+        }
+        if let Some(why) = skip {
+            let line = format!("{} ({why})", self.rel(&path));
+            self.bench.skipped.push(line);
+            next = Some((Stage::Next, PathBuf::new()));
+        }
+        self.bench.batch = next;
+    }
+
+    /// The one-click button; returns the options once the output folder is settled.
+    fn full_button(&mut self, ui: &mut egui::Ui, enabled: bool) -> Option<Options> {
+        let root = self.paths.crate_dir.join("bench_results");
+        let stem = bench_all::export_stem(&self.bench.loaded_ckpt);
+        let mut go: Option<String> = None;
+        if let Some(name) = self.bench.full_confirm.clone() {
+            ui.colored_label(WARN, format!("'{name}' already has a full benchmark."));
+            if ui.button("Overwrite").clicked() {
+                match std::fs::remove_dir_all(root.join(&name)) {
+                    Ok(()) => go = Some(name.clone()),
+                    Err(e) => self.bench.status = format!("Could not remove the old export: {e}"),
+                }
+            }
+            if ui.button("Keep both").clicked() {
+                go = (2..).map(|i| format!("{name}_{i}")).find(|n| !root.join(n).exists());
+            }
+            if ui.button("Cancel").clicked() {
+                self.bench.full_confirm = None;
+            }
+        } else if ui.add_enabled(enabled, egui::Button::new(RichText::new("Full benchmark").strong())).clicked() {
+            if root.join(&stem).exists() {
+                self.bench.full_confirm = Some(stem);
+            } else {
+                go = Some(stem);
+            }
+        }
+        let dir = root.join(go?);
+        self.bench.full_confirm = None;
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.bench.status = format!("Could not create {}: {e}", dir.display());
+            return None;
+        }
+        Some(Options { views: 0, all_res: true, lpips: true, visuals: Some(dir), ..self.bench.opts.clone() })
+    }
+
+    /// After the metrics of a full benchmark: write the tables, then build images, videos and the report.
+    fn bench_visuals(&mut self) {
+        // the scene stress test runs first; it calls back here when it is over
+        if !self.bench.scene_done {
+            if let (Some(dir), Some(s)) = (self.bench.full_dir.clone(), self.session.as_mut()) {
+                if !s.meta.is_fu7() {
+                    match crate::bench_scene::SceneBench::new(s, dir) {
+                        Ok(b) => {
+                            self.bench.scene = Some(b);
+                            return;
+                        }
+                        Err(e) => self.bench.status = format!("{} Scene test skipped: {e:#}.", self.bench.status),
+                    }
+                }
+            }
+        }
+        self.bench.scene_done = false;
+        let Some(dir) = self.bench.full_dir.take() else { return };
+        let stem = bench_all::export_stem(&self.bench.result_ckpt);
+        let header = format!("Checkpoint: {} | {}", self.bench.result_ckpt, self.bench.model);
+        if let Err(e) = bench_all::export(&dir, &stem, &header, &self.bench.rows, &self.bench.perf) {
+            self.bench.status = format!("Export failed: {e:#}");
+            return;
+        }
+        let (py, paths) = (self.py(), self.paths.clone());
+        let (tx, rx) = channel();
+        self.bench.status = format!("{} Building images, videos and report in {}...", self.bench.status, dir.display());
+        std::thread::spawn(move || {
+            let _ = tx.send(prep::run_visuals(&py, &paths, &dir));
+        });
+        self.bench.visuals_rx = Some(rx);
+    }
+
+    fn scene_tick(&mut self, ctx: &egui::Context) {
+        let Some(mut b) = self.bench.scene.take() else { return };
+        let Some(s) = self.session.as_mut() else { return };
+        ctx.request_repaint();
+        match b.step(s) {
+            Ok(false) => {
+                self.bench.status = b.label();
+                self.bench.scene = Some(b);
+                return;
+            }
+            Ok(true) => self.bench.status = "Scene test done.".into(),
+            Err(e) => self.bench.status = format!("Scene test failed: {e:#}."),
+        }
+        if let Err(e) = b.restore(s) {
+            self.bench.status = format!("{} Could not restore the scene: {e:#}.", self.bench.status);
+        }
+        self.bench.scene_done = true;
+        self.bench_visuals();
+    }
+
     pub(super) fn ui_bench(&mut self, ctx: &egui::Context) {
+        self.scene_tick(ctx);
         self.bench_tick(ctx);
+        self.batch_tick(ctx);
         if !self.bench.open {
             return;
         }
@@ -55,8 +260,16 @@ impl GuiApp {
                 }
                 Err(e) => self.bench.status = format!("Done, without LPIPS: {e}"),
             }
+            self.bench_visuals();
         }
-        if self.bench.lpips_rx.is_some() {
+        if let Some(r) = self.bench.visuals_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.bench.visuals_rx = None;
+            match r {
+                Ok(()) => self.bench.status.push_str(" Report ready."),
+                Err(e) => self.bench.status = format!("Visuals failed: {e}"),
+            }
+        }
+        if self.bench.lpips_rx.is_some() || self.bench.visuals_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let Some(mut run) = self.bench.run.take() else { return };
@@ -100,6 +313,8 @@ impl GuiApp {
             });
             self.bench.lpips_rx = Some(rx);
             self.bench.status = "Computing LPIPS in Python...".into();
+        } else {
+            self.bench_visuals();
         }
         if let Some(Err(e)) = restored {
             self.fail_session(e);
@@ -108,7 +323,7 @@ impl GuiApp {
 
     fn bench_body(&mut self, ui: &mut egui::Ui) {
         let ready = self.session.as_ref().map_or(false, |s| !s.scene_mode) && self.loading.is_none();
-        let idle = self.bench.run.is_none() && self.bench.lpips_rx.is_none();
+        let idle = self.bench.run.is_none() && self.bench.lpips_rx.is_none() && self.bench.visuals_rx.is_none() && self.bench.scene.is_none();
         let o = &mut self.bench.opts;
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal(|ui| {
@@ -128,8 +343,22 @@ impl GuiApp {
             ui.checkbox(&mut o.lpips, "LPIPS (needs `pip install lpips` in the Python environment)");
         });
         ui.horizontal(|ui| {
-            if ui.add_enabled(ready && idle, egui::Button::new("Run benchmark")).clicked() {
-                let opts = self.bench.opts.clone();
+            if self.bench.batch.is_none() {
+                if ui.add_enabled(idle && self.job.is_none(), egui::Button::new(RichText::new("Full benchmark: all latest models").strong())).clicked() {
+                    self.start_batch();
+                }
+                ui.checkbox(&mut self.bench.redo, "Redo finished ones (overwrites their exports)");
+            } else {
+                ui.label(format!("All models: {} waiting", self.bench.queue.len()));
+                if ui.button("Stop after this model").clicked() {
+                    self.bench.queue.clear();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let clicked = ui.add_enabled(ready && idle, egui::Button::new("Run benchmark")).clicked();
+            let full = self.full_button(ui, ready && idle);
+            if let Some(opts) = self.bench.pending.take().or(full).or_else(|| clicked.then(|| self.bench.opts.clone())) {
                 if let Some(s) = self.session.as_mut() {
                     match Run::new(s, opts) {
                         Ok(run) => {
@@ -145,6 +374,7 @@ impl GuiApp {
                             self.bench.status.clear();
                             self.bench.confirm = None;
                             self.bench.result_ckpt = if self.bench.loaded_ckpt.is_empty() { m.ckpt.clone() } else { self.bench.loaded_ckpt.clone() };
+                            self.bench.full_dir = run.visuals.clone();
                             self.bench.run = Some(run);
                             ui.ctx().request_repaint();
                         }

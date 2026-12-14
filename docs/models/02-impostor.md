@@ -9,6 +9,8 @@ description: Model 1, the warp-and-blend U-Net, its heads and what it paints whe
 
 Script: `train_neural_impostor.py`. 0.42 M parameters; the strongest measured result today ([12.2](../../README.md#122-quality-on-held-out-assets-ema-weights-k--3-full-frame-validation)).
 
+At 256 px in the [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark), the standard model reaches 27.28 dB `psnr_fg` at 2.33 ms GPU, and the `--fast` variant 25.03 dB at 0.45 ms.
+
 ## Architecture
 
 ```text

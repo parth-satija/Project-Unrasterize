@@ -9,6 +9,8 @@ description: Model 2, the warp model with a signature-conditioned texture / geom
 
 Script: `train_neural_texture_geometry.py`. 0.92 M parameters.
 
+At 256 px in the [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark): 27.13 dB `psnr_fg`, 33.15 dB composited PSNR, depth L1 0.0140 R, 2.62 ms GPU.
+
 ## Architecture
 
 ```text

@@ -12,6 +12,8 @@ description: Model 3, the signature-only encoder and decoders (secondary researc
 
 Script: `train_neural_texture_geometry_signature.py`. 49.77 M parameters.
 
+At 256 px in the [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark): 5.74 dB `psnr_fg`, alpha IoU 0.370, 0.94 ms GPU. The quality figures are far below the stored validation result and no `check` parity run has been done.
+
 This is the architecture of the original "Project Unrasterize" script (`..._legacy.py`, see [the legacy script](05-legacy-script.md)) running on the shared data pipeline. Module and layer shapes and the **state-dict key names are identical to the legacy `Compositor`**.
 
 ## Architecture

@@ -33,15 +33,15 @@ This is an active research project: **no component is considered final**, and wo
 | Model | Status |
 |---|---|
 | `co1impostor` (Model 1): training, validation, ONNX/TensorRT export, Rust runtime | Functional (checkpoint `co1impostor_s50k_a60_r2`); evaluation and tuning ongoing |
-| `co2texgeo` (Model 2): training, export, Rust runtime | Trained and exported (checkpoint `co2texgeo_s50k_a60_r1`); evaluation, runtime benchmark and parity check **work in progress** |
-| `co3signature` (Model 3, secondary research direction) | **Work in progress**: architecture and scripts implemented; training, evaluation and diagnostics are in development; decode-only Rust/TensorRT runtime implemented (orbit viewer; no scene mode, parity and timings WIP) |
+| `co2texgeo` (Model 2): training, export, Rust runtime | Trained and exported (checkpoint `co2texgeo_s50k_a60_r1`); runtime benchmarked ([per-model results](../results/02-training-cost-and-runtime.md#per-model-benchmark)); further evaluation and parity check **work in progress** |
+| `co3signature` (Model 3, secondary research direction) | **Work in progress**: architecture and scripts implemented; training, evaluation and diagnostics are in development; decode-only Rust/TensorRT runtime implemented (orbit viewer; no scene mode; timed, parity WIP) |
 
 ## Research and engineering directions
 
 | Component | Status |
 |---|---|
 | **`co6funcnet` (Co6Funcnet, primary research direction)** | **Planned, design only** ([Co6Funcnet docs](../co6funcnet/01-the-idea.md)): nothing implemented. Needs a mesh-derived curve export in the render pass; the first step is the curve-only test model `fu7functest` with pass/fail gates ([pilot](../co6funcnet/04-pilot-fu7functest.md)) |
-| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Functional** ([pilot](../co6funcnet/04-pilot-fu7functest.md)): Implemented. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
+| **`fu7functest` (Fu7Functest, viability test of Co6Funcnet)** | **Functional** ([pilot](../co6funcnet/04-pilot-fu7functest.md)): Implemented; runtime timed ([per-model results](../results/02-training-cost-and-runtime.md#per-model-benchmark)), edge quality not reported. Curves in, curves out, no rgb; needs the same mesh-derived curve export as Co6Funcnet |
 | **`re4edge` (M4): edge refiner (engineering direction)** | **Planned, design only** ([`re4edge`](../refinement-stages/02-re4edge.md)): nothing implemented. Edges up to 256 px need no new data; edges above 256 px need 1024 px mask and depth renders |
 | **`re5detail` (M5): RGB detail refiner (engineering direction)** | **Planned, design only** ([`re5detail`](../refinement-stages/03-re5detail.md)): nothing implemented. Needs 1024 px re-renders of the assets and a detail-band cache |
 

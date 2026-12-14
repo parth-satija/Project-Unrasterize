@@ -222,6 +222,14 @@ pub fn inspect_ckpt(py: &PyCmd, paths: &Paths, ckpt: &Path) -> std::result::Resu
     }
 }
 
+/// Sheets, videos, comparisons and report.html from a full benchmark's export folder.
+pub fn run_visuals(py: &PyCmd, paths: &Paths, dir: &Path) -> std::result::Result<(), String> {
+    let out = run_capture(py, paths, "bench_visuals.py", &[py.arg_path(dir)]).map_err(|e| format!("{e:#}"))?;
+    let line = last_json_line(&out).ok_or_else(|| format!("unexpected output: {}", out.trim()))?;
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    if v["ok"] == true { Ok(()) } else { Err(v["error"].to_string()) }
+}
+
 /// LPIPS of the (prediction, ground truth) pairs in `data` (see bench_all.rs), one value per pair.
 pub fn run_lpips(py: &PyCmd, paths: &Paths, data: &[u8]) -> std::result::Result<Vec<f64>, String> {
     #[derive(Deserialize)]

@@ -36,4 +36,4 @@ From `SIGNATURE_MODEL.md`:
 | Only baked assets are reachable | "Hold out" cannot apply, because the baked signature averages all views of the asset, including the one shown |
 
 > [!NOTE]
-> **Not yet done:** a `check` parity run against PyTorch for this model, and runtime timings ([12.6](../../README.md#126-runtime-rust--tensorrt)).
+> **Not yet done:** a `check` parity run against PyTorch for this model. Runtime timings are in the [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark).

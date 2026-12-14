@@ -63,7 +63,7 @@ Parameter counts, speeds and PSNR values are the ones reported on the [model pag
 | Needs source views at runtime | yes | yes | no (code only) |
 | Needs ground-truth depth at runtime | yes (warp) | yes (warp) | no |
 | Held-out `psnr_fg` | 26.03 dB at step 50,000 (best seen 26.49) | 25.56 dB best seen; step-50,000 value WIP | 14.19 dB best seen (`co3signature_s70k_a60_r1`, step 70,000) |
-| GPU time at 256 px (TensorRT) | 2.25 ms | WIP | WIP (engine built) |
+| GPU time at 256 px (TensorRT, [per-model benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark)) | 2.33 ms (0.45 ms `--fast`) | 2.62 ms | 0.94 ms |
 | Training step (bench) | 54 ms | 74 ms | 63 ms |
 | Runtime / multires / LOD | yes / yes / yes | exportable (`texgeo`) / yes / yes | decode-only engine, no scene mode / no / no |
 
@@ -88,7 +88,7 @@ The strongest measured result today.
 | Splits appearance (texture decoder: rgb, alpha) from shape (geometry decoder: normal, depth), which is cleaner for relighting and for diagnosing which part fails | Not shown to beat Model 1 so far: its best validation `psnr_fg` (25.56 dB) is below Model 1's best (26.49 dB), with a single seed and three assets, so this is weak evidence either way |
 | Asset-level and view-level conditioning (signature + Fourier view embedding, FiLM at every stage) is a stepping stone towards Model 3 | About 2.2x the parameters and a slower training step (74 ms vs 54 ms) for no demonstrated quality gain yet |
 | Same runtime path as Model 1 (exportable as `texgeo`) | Its "signature" is only a conditioning vector on top of the full warp, so it carries none of Model 3's storage or generalisation benefits |
-| | Final-step validation, runtime benchmark and parity check are all WIP ([12.2](../../README.md#122-quality-on-held-out-assets-ema-weights-k--3-full-frame-validation), [12.6](../../README.md#126-runtime-rust--tensorrt)) |
+| | Final-step training validation and parity check are WIP; [runtime benchmark](../results/02-training-cost-and-runtime.md#per-model-benchmark) available |
 
 ### `co3signature` (Model 3)
 

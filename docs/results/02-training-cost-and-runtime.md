@@ -31,6 +31,34 @@ description: Training speed for all three architectures and Rust + TensorRT runt
 > [!NOTE]
 > Model 3 has about 50 times the parameters of Model 2 but a cheaper step and the lowest VRAM, because it has no warp and decodes at 64 px. Its optimiser step is about 10x longer.
 
+## Per-model benchmark
+
+From `impostor_trt/bench_results`: EMA fp16, K = 3, 256 px, mean over 24 views of the three held-out assets. This protocol differs from training validation and from the engine benchmark above, so do not compare figures across them.
+
+| Checkpoint | Steps | `psnr_fg` (dB) | PSNR (dB) | SSIM | LPIPS | Alpha IoU | Depth L1 (R) | Normal (deg) | GPU ms | Wall ms | FPS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `co1impostor_s50k_a60_r2` | 50,000 | 27.28 | 33.46 | 0.9795 | 0.0221 | 0.953 | 0.0268 | 7.02 | 2.328 | 2.406 | 416 |
+| `co1impostor_s50k_a60_r3` (`--fast`) | 50,000 | 25.03 | 31.07 | 0.9679 | 0.0334 | 0.928 | 0.0268 | 7.08 | 0.447 | 0.527 | 1899 |
+| `co2texgeo_s50k_a60_r1` | 50,000 | 27.13 | 33.15 | 0.9786 | 0.0214 | 0.953 | 0.0140 | 6.65 | 2.616 | 2.703 | 370 |
+| `co3signature_s70k_a60_r1` | 70,000 | 5.74 | 12.79 | 0.8062 | 0.3714 | 0.370 | 0.2645 | 48.74 | 0.938 | 1.013 | 987 |
+| `fu7functest_s50k_a60_r3` | 18,000 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0.228 | 0.322 | 3104 |
+| `fu8_s50k_a60_r2` | 50,000 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0.372 | 0.446 | 2241 |
+
+- The curve models output curves, so image metrics do not apply. Their edge scores are not in these results.
+- The `fu7` checkpoint is named `s50k` but stores step 18,000.
+- The two Model 1 rows share the same depth error because their engines take depth from the warp.
+- Model 3's `psnr_fg` here is far below its stored validation figure (14.19 dB). Its `check` parity run has not been done, so a runtime or protocol fault is not ruled out.
+
+### Impostor across resolutions
+
+| Resolution | `psnr_fg` r2 | `psnr_fg` fast | GPU ms r2 | GPU ms fast |
+|---|---|---|---|---|
+| 64 | 26.43 | 24.25 | 0.496 | 0.185 |
+| 96 | 27.28 | 25.62 | 0.630 | 0.163 |
+| 128 | 27.89 | 26.88 | 0.848 | 0.170 |
+| 192 | 28.00 | 27.44 | 1.459 | 0.280 |
+| 256 | 27.28 | 25.03 | 2.328 | 0.447 |
+
 ## PyTorch eager inference
 
 Batch 1, bf16. These are **not** the deployed numbers.
@@ -50,9 +78,9 @@ Measured with `impostor_trt bench`. Build times come from engine metadata (Tenso
 | Engine | Resolution | Wall fps | GPU ms | Build time | `check` PSNR |
 |---|---|---|---|---|---|
 | Model 1, dynamic | 32 to 256 (256 shown) | 404 (rgb) | 2.25 | 17 s | WIP |
-| Model 2, static | 256 | WIP | WIP | 33 s | WIP |
+| Model 2, static (per-model benchmark) | 256 | 370 | 2.62 | 33 s | WIP |
 | Scene (N objects) | LOD | WIP | WIP | WIP | WIP |
-| Model 3, static, decode only | 256 | WIP | WIP | 29 s | WIP |
+| Model 3, static, decode only (per-model benchmark) | 256 | 987 | 0.94 | 29 s | WIP |
 
 ### Model 1 by layout
 
