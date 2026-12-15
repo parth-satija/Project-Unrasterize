@@ -364,15 +364,15 @@ function renderRun(run, copied, ctx) {
   const multi = run.sections.length > 1;
   const resList = run.sections.map((s) => s.res);
 
-  L.push(`# ${ctx.latest ? 'Latest benchmark results' : `Benchmark run: ${run.folder}`}`);
-  L.push('');
+  // on the latest page the title and the model selector are written once by renderLatest; each model is a panel without its own H1
+  if (!ctx.panel) L.push(`# ${ctx.latest ? 'Latest benchmark results' : `Benchmark run: ${run.folder}`}`, '');
   L.push(`<p class="lead">${esc(run.info.arch || 'Model')} · ${esc(run.info.weights)} · step ${esc(run.info.step || '?')} · ${esc(fmtDate(run.finished))}</p>`);
   L.push('');
   L.push('> [!NOTE]');
   if (ctx.latest) {
-    L.push(`> This page is generated from \`${BENCH_ROOT}/${run.folder}\` every time the site is built, so it always shows the newest full benchmark. Earlier runs are listed under [all runs](all-runs.md). How the numbers are measured: [methodology](02-methodology.md) and [metric reference](03-metrics.md).`);
+    L.push(`> This page is generated from \`${BENCH_ROOT}/${run.folder}\` every time the site is built, so it always shows the newest full benchmark of each model. Switch model with the selector at the top; every run is listed under [all runs](all-runs.md). How the numbers are measured: [methodology](02-methodology.md) and [metric reference](03-metrics.md).`);
   } else {
-    L.push(`> An earlier full benchmark (\`${BENCH_ROOT}/${run.folder}\`). The newest run is on [latest results](${up}latest.md); all runs are compared in [all runs](${up}all-runs.md).`);
+    L.push(`> An earlier full benchmark (\`${BENCH_ROOT}/${run.folder}\`). Every model's newest run is on [latest results](${up}latest.md), which has a model selector; all runs are compared in [all runs](${up}all-runs.md).`);
   }
 
   // ---- model card
@@ -584,15 +584,15 @@ function headline(run) {
   return { s, cap };
 }
 
-function renderAllRuns(runs, rel) {
+function renderAllRuns(runs, rel, defaultRun = runs[0]) {
   const L = ['# All benchmark runs', '', '<p class="lead">Every full benchmark found in the repository, newest first.</p>', ''];
   L.push('> [!NOTE]', `> Generated from \`${BENCH_ROOT}\`. Quality and speed are taken at each run's largest resolution. Runs of curve models report performance only.`, '');
   L.push('## Comparison', '');
   const rows = runs.map((r, i) => {
     const { s, cap } = headline(r);
     const q = s.quality;
-    const link = i === 0 ? '[Latest](latest.md)' : `[${r.folder}](${rel(r)})`;
-    return [`${link}${i === 0 ? ` (${r.folder})` : ''}`, `${r.info.arch || '–'} · step ${r.info.step || '?'}`, fmtDate(r.finished), r.sections.map((x) => x.res).join(', '), Number.isFinite(s.fps) ? Math.round(s.fps) : '–', s.gpu ? num(s.gpu.p50) : '–',
+    const link = r === defaultRun ? '[Latest](latest.md)' : `[${r.folder}](${rel(r)})`;
+    return [`${link}${r === defaultRun ? ` (${r.folder})` : ''}`, `${r.info.arch || '–'} · step ${r.info.step || '?'}`, fmtDate(r.finished), r.sections.map((x) => x.res).join(', '), Number.isFinite(s.fps) ? Math.round(s.fps) : '–', s.gpu ? num(s.gpu.p50) : '–',
       q.psnr ? num(q.psnr.mean, 2) : '–', q.ssim ? num(q.ssim.mean, 3) : '–', q.lpips ? num(q.lpips.mean, 3) : '–', q.normal_deg ? num(q.normal_deg.mean, 1) : '–', cap.all !== undefined ? cap.all : '–'];
   });
   L.push(table(['Run', 'Model', 'Finished', 'Resolutions (px)', 'FPS', 'GPU p50 (ms)', 'PSNR (dB)', 'SSIM', 'LPIPS', 'Normal err (°)', 'Scene objects @16.7 ms'], rows, ['l', 'l', 'l', 'l', 'r', 'r', 'r', 'r', 'r', 'r', 'r']), '');
@@ -608,6 +608,29 @@ function renderAllRuns(runs, rel) {
     const lp = withQ.filter((r) => headline(r).s.quality.lpips);
     if (lp.length) L.push(hbarChart(lp.map((r, i) => ({ label: label(r), value: headline(r).s.quality.lpips.mean, color: PALETTE[i % PALETTE.length] })), { caption: 'LPIPS, lower is better', fmt: (v) => num(v, 3), labelW: 230 }), '');
   }
+  return L.join('\n');
+}
+
+// the model the latest page opens on: the co1 model (co1, co1impostor, ... but not co10+), else the newest run
+const DEFAULT_MODEL = /^co1(?!\d)/;
+function pickDefaultRun(runs) {
+  return runs.find((r) => DEFAULT_MODEL.test(r.family)) || runs[0];
+}
+
+const modelLabel = (r) => `${r.family}${r.info.arch ? ` · ${r.info.arch}` : ''}`;
+
+/**
+ * The latest page: a model selector at the very top, then one panel per model (newest run of each).
+ * `runs` is ordered with the default model first. The site viewer (site/assets/app.js) shows the selected panel and hides the rest.
+ * Markdown is kept outside the one-line HTML blocks, separated by blank lines, so it still renders.
+ */
+function renderLatest(runs, copiedBy) {
+  const L = ['# Latest benchmark results', ''];
+  const opts = runs.map((r, i) => `<option value="${esc(r.slug)}"${i === 0 ? ' selected' : ''}>${esc(modelLabel(r))}</option>`).join('');
+  L.push(`<div class="bench-picker"><label>Model <select class="bench-model-select" data-bench-select aria-label="Model">${opts}</select></label></div>`, '');
+  runs.forEach((r, i) => {
+    L.push(`<div class="bench-model-panel" data-model="${esc(r.slug)}"${i ? ' hidden' : ''}>`, '', renderRun(r, copiedBy.get(r.slug), { latest: true, panel: true }), '', '</div>', '');
+  });
   return L.join('\n');
 }
 
@@ -668,20 +691,23 @@ export async function addBenchmarks({ root, outDir, nav, mdFiles }) {
     await add('latest.md', 'benchmarks/latest', 'Latest results', 'No full benchmark has been run yet.', 4, renderEmpty(), generated);
   } else {
     const relFor = (r) => `runs/${r.slug}.md`;
+    const defaultRun = pickDefaultRun(runs);
+    const copiedBy = new Map();
+    for (const r of runs) copiedBy.set(r.slug, await copyRunAssets(r, root, outDir));
+    const descOf = (r) => `${r.info.arch || 'Model'}, step ${r.info.step || '?'}, ${fmtDate(r.finished)}`;
+    // the latest page holds the newest run of every model behind a selector; the co1 model comes first and is selected
+    const ordered = [defaultRun, ...runs.filter((r) => r !== defaultRun)];
+    await add('latest.md', 'benchmarks/latest', 'Latest results', descOf(defaultRun), 4, renderLatest(ordered, copiedBy), generated);
     for (let i = 0; i < runs.length; i++) {
       const r = runs[i];
-      const copied = await copyRunAssets(r, root, outDir);
-      const latest = i === 0;
-      const desc = `${r.info.arch || 'Model'}, step ${r.info.step || '?'}, ${fmtDate(r.finished)}`;
-      const text = renderRun(r, copied, { latest });
-      if (latest) await add('latest.md', 'benchmarks/latest', 'Latest results', desc, 4, text, generated);
-      else await add(relFor(r), `benchmarks/runs/${r.slug}`, r.folder, desc, 100 - i, text, older);
+      if (r === defaultRun) continue;
+      await add(relFor(r), `benchmarks/runs/${r.slug}`, r.folder, descOf(r), 100 - i, renderRun(r, copiedBy.get(r.slug), { latest: false }), older);
     }
-    await add('all-runs.md', 'benchmarks/all-runs', 'All runs', `${runs.length} full benchmark run${runs.length === 1 ? '' : 's'} side by side`, 5, renderAllRuns(runs, relFor), generated);
+    await add('all-runs.md', 'benchmarks/all-runs', 'All runs', `${runs.length} full benchmark run${runs.length === 1 ? '' : 's'} side by side`, 5, renderAllRuns(runs, relFor, defaultRun), generated);
   }
 
   group.items.push(...generated);
   if (older.length) group.items.push({ type: 'group', title: 'Earlier runs', path: `${PAGE_DIR}/runs`, order: 6, items: older });
   group.items.sort((a, b) => (a.order ?? 1000) - (b.order ?? 1000) || a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' }));
-  console.log(`  benchmarks: ${runs.length} full run${runs.length === 1 ? '' : 's'}${runs.length ? `, latest ${runs[0].folder}` : ''}`);
+  console.log(`  benchmarks: ${runs.length} full run${runs.length === 1 ? '' : 's'}${runs.length ? `, latest ${pickDefaultRun(runs).folder}` : ''}`);
 }

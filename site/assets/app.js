@@ -226,7 +226,15 @@
   function scrollToAnchor(anchor, smooth) {
     if (!anchor) { window.scrollTo({ top: 0, behavior: smooth ? 'smooth' : 'instant' }); return; }
     const el = findAnchor(anchor);
-    if (el) el.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'instant' });
+    if (el) {
+      // an anchor inside a model panel that is hidden: switch the selector to that model first
+      const panel = el.closest('.bench-model-panel');
+      if (panel && panel.hidden) {
+        const sel = $('select[data-bench-select]', els.content);
+        if (sel) { sel.value = panel.dataset.model; sel.dispatchEvent(new Event('change')); }
+      }
+      el.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'instant' });
+    }
     else window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
@@ -278,8 +286,7 @@
       els.content.appendChild(meta);
     }
 
-    renderToc(entry, toc);
-    renderPager(entry);
+    if (!bindModelPicker(entry, toc)) { renderToc(entry, toc); renderPager(entry); }
   }
 
   function renderMarkdown(entry, md) {
@@ -310,7 +317,7 @@
       a.textContent = '#';
       h.prepend(a);
       if (h.tagName === 'H2' || h.tagName === 'H3') {
-        toc.push({ id, level: h.tagName === 'H2' ? 2 : 3, text: h.textContent.replace(/^#/, '').trim() });
+        toc.push({ id, level: h.tagName === 'H2' ? 2 : 3, text: h.textContent.replace(/^#/, '').trim(), model: h.closest('[data-model]')?.dataset.model || '' });
       }
     });
 
@@ -410,6 +417,22 @@
     });
 
     return { frag: root, toc, hasH1 };
+  }
+
+  /* ------------------------------------------------ benchmark model selector */
+  // The generated "Latest results" page holds one .bench-model-panel per model and a <select data-bench-select> on top.
+  // Show the selected panel, hide the others, and keep "On this page" to the headings of the selected model.
+  function bindModelPicker(entry, toc) {
+    const sel = $('select[data-bench-select]', els.content);
+    if (!sel) return false;
+    const apply = () => {
+      $$('.bench-model-panel', els.content).forEach((p) => { p.hidden = p.dataset.model !== sel.value; });
+      renderToc(entry, toc.filter((t) => !t.model || t.model === sel.value));
+    };
+    sel.addEventListener('change', apply);
+    apply();
+    renderPager(entry);
+    return true;
   }
 
   /* --------------------------------------------------------- toc / pager */
