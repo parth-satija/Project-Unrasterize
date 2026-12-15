@@ -1,6 +1,9 @@
 # Fu8Curves: a curve-structured model for the Fu7Functest pilot
 
-Status: implemented. A 50,000-step checkpoint (`fu8_s50k_a60_r2`) runs at 0.372 ms GPU and 0.446 ms wall per frame at 256 px (2241 FPS). Its edge quality is not reported here, so everything below describes what the code does. The script is
+Status: implemented. The curve loss was rewritten after the first checkpoint (`fu8_s50k_a60_r2`, 0.372 ms GPU and 0.446 ms wall per frame at 256 px,
+2241 FPS) showed collapsed presence and short straight curves; that checkpoint was trained with the old loss and cannot be loaded by the current
+script (different curve shapes), so retrain. The edge quality of the retrained model is not reported here, so everything below describes what the
+code does. See also [the plan for a 2D silhouette](08-plan-2d-silhouette.md). The script is
 `train_fu8curves.py`; it imports the data, warp, depth-test and training-harness code of `train_fu7functest.py` and
 `train_neural_impostor.py`, so the per-point Fu7Functest model stays available as the baseline to compare against.
 
@@ -54,31 +57,47 @@ depth maps are splatted into the target (Co1's `Geom.splat` + `close_holes`) and
 
 * **Static curves (types 1, 2)** keep the Fu7Functest point head (keep-or-drop gate plus offset; the gate logit starts from the visibility
   test). They project exactly, so this part is a visibility decision, not a drawing task.
-* **Silhouette and interior contours (types 0, 3)** are drawn by a set decoder: learned slot queries (`--n_sil` 6, `--n_int` 24)
+* **Silhouette and interior contours (types 0, 3)** are drawn by a set decoder: learned slot queries (`--n_sil` 6, `--n_int` 32)
   cross-attend over the warped point features (point MLP + coarse-grid conv context, as in Fu7Functest). Every slot outputs a presence logit
-  and control points (normalised target-frame x, y and a camera depth).
-  * silhouette slot: a **closed** uniform cubic B-spline with `--k_sil` 10 control points: closed and smooth by construction; several slots
+  and control points (normalised target-frame x, y and a camera depth). The control-point biases start as an ordered counter-clockwise circle
+  (silhouette) or a short stroke (interior), so point *i* of a slot has a meaning from step 0.
+  * silhouette slot: a **closed** uniform cubic B-spline with `--k_sil` 48 control points: closed and smooth by construction; several slots
     give several loops.
-  * interior slot: an **open clamped** cubic B-spline with `--k_int` 6 control points: too few to draw a chain of straight pieces.
-  * every curve is sampled at `--samples` 48 points for the losses and the metrics.
+  * interior slot: an **open clamped** cubic B-spline with `--k_int` 12 control points.
+  * every curve is sampled at `--samples` 96 points for the losses, the metrics and drawing.
 
 ## Losses
 
-For each curve family (distances in pixels of a 1024 px render of the full frame, Huber, capped):
+For each curve family (distances in pixels of a 1024 px render of the full frame, Huber). The first version of this loss capped distances at
+`--cap_px` and labelled a slot present only if it already sat within `--tau_gate` of target points. Both failed: a curve further than the cap
+from its edge received no gradient (the silhouette stayed a loop somewhere near the centre), and slots that started far away were labelled
+absent and switched off. The loss is now a **set matching**:
 
-* **precision** of the sampled curve points against the nearest same-type target curve (weighted by presence, detached);
-* **recall** of the target points, each served by its best point of any slot at a price `--drop_pen` for relying on an absent slot;
-* **presence** (BCE): a slot is labelled present only if it is the nearest curve for at least `--min_support` target points, so a duplicate or
-  stray slot gets label 0;
-* **count**: every present curve costs `--w_count` (interior ×1.5), so merging two curves into one longer one always pays;
+* **matching**: every target curve of the view (found through its curve id; the points of a curve are stored in order) is resampled by arc
+  length to `--samples` points and assigned to exactly one slot by the Hungarian algorithm. The cost is the mean L1 distance between the
+  ordered point lists, minimised over equivalent orderings (every start point and both directions for a closed curve; both directions for an
+  open one), minus a small bonus for slots that are already confident. The longest `n` target curves are kept when there are more than slots;
+* **recall** (`rec`): Huber distance between each matched slot's samples and its target, point by point, with **no distance cap**;
+* **precision** (`prec`): Chamfer distance between a matched slot and its own target curve, both ways, which tightens the curve onto the edge
+  between the ordered points;
+* **presence** (BCE): matched slots are labelled present, all other slots absent, so a duplicate or stray slot gets label 0 without any
+  per-curve cost (`--w_count` now defaults to 0);
+* **junctions** (`--w_junction`): where an end of a target interior curve lies within 10 px of another target curve (interior or silhouette),
+  the predicted end is pulled onto the matching predicted curve, so connected curves stay connected;
 * **smoothness** `--w_smooth`: the dimensionless third difference (jerk) of the sampled curve; constant-curvature arcs are free, wiggles are not;
-* **depth** `--w_depth`: predicted camera depth against the nearest target point's depth (needed for the temporal term).
+* **zig-zag** `--w_curv` (default 0.3): the L1 (not squared) second difference of the sampled curve in pixels. Noise on the control points
+  costs at every sample; a real corner costs once. This term is new and its effect on real data is untested;
+* **depth** `--w_depth`: predicted camera depth against the matched target's depth (needed for the temporal term).
+
+On a synthetic outline with interior edges the old loss left the outline 100.8 px from the target (mean, target to prediction) with no interior
+curve present, and the matching loss reached 7.2 px with both interior curves present at about 1 px. That test fits the curves directly, without
+the network, so it shows that the loss can pull curves onto the edges, not how the trained model performs.
 
 **Temporal consistency.** Each training sample is run together with its nearest neighbouring view of the same asset (`--batch_size` counts both
 halves). The predicted curves of one view are lifted to 3D with the predicted depth, re-projected into the neighbour and compared with the curves
 predicted there (soft Chamfer both ways). The loss is a hinge on how much worse that discrepancy is than the same discrepancy measured on the
 ground-truth curves plus `--temporal_margin` px, so real silhouette change is free and flicker is penalised (`--w_temporal`, default 2.0;
-0 disables the pairs and halves the cost per step).
+0 disables the pairs and halves the cost per step). The presence used in this term is detached, so it cannot drive slots off.
 
 ## Running it
 
@@ -102,8 +121,11 @@ run has few curves and a predicted discrepancy close to the ground truth's.
 
 ## Limits and open questions
 
-* The loss weights (`--w_count`, `--w_smooth`, `--w_temporal`) are first guesses. If the output
-  collapses to nothing or one blob, lower `--w_count`; if curves wobble, raise `--w_smooth`.
+* The loss weights (`--w_curv`, `--w_smooth`, `--w_junction`, `--w_temporal`) are first guesses. If curves are jagged, raise `--w_curv`; if they cut
+  real corners, lower it or `--w_smooth`.
+* The decoder writes every control point from one 64-number slot vector, so thin spikes of a silhouette are hard to place. The
+  [2D silhouette plan](08-plan-2d-silhouette.md) replaces the silhouette slots with an outline taken from the warped mask.
+* The crease and material lines still come from the per-point head: its offset limit (`--max_off`) lets duplicates of one crease drift apart.
 * No CUDA-graph step in this script (pair batches and set losses are not captured); `--compile` is supported.
 * The silhouette depth comes from the surface around the boundary and is least reliable at grazing silhouettes; a depth error shifts the curve
   slightly when projected into other views.

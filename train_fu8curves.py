@@ -65,6 +65,7 @@ def extra_args(p):
     p.add_argument("--w_pres", type=float, default=0.5, help="presence BCE")
     p.add_argument("--w_count", type=float, default=0.0, help="extra cost per present curve; interior x1.5 (matching already removes duplicates)")
     p.add_argument("--w_smooth", type=float, default=0.1, help="jerk penalty")
+    p.add_argument("--w_curv", type=float, default=0.3, help="L1 second difference of the sampled curve in px: removes zig-zag, keeps real corners")
     p.add_argument("--w_junction", type=float, default=0.5, help="keep curve ends attached where the targets touch")
     p.add_argument("--w_depth", type=float, default=1.0)
     p.add_argument("--w_temporal", type=float, default=2.0, help="0 disables the neighbour pairs (halves the cost per step)")
@@ -324,7 +325,10 @@ def slot_loss(Y, logit, w, gd, cid, ty, cfg, other=None):
     jerk = d3.norm(dim=-1).mean(2) / (d1.norm(dim=-1).mean(2) + 1.0)
     pd = p.detach()
     smooth = (pd * jerk).sum() / pd.sum().clamp_min(1.0)
-    return dict(prec=prec, rec=rec, pres=pres, count=count, smooth=smooth, depth=depth, junc=junc), matched
+    # zig-zag killer: L1 (not squared) second difference in px. Noise on the control points costs at every sample, a real corner costs once.
+    d2 = (torch.roll(a, -1, 2) - 2 * a + torch.roll(a, 1, 2)) if ty == 0 else (a[:, :, 2:] - 2 * a[:, :, 1:-1] + a[:, :, :-2])
+    curv = (pd * d2.norm(dim=-1).mean(2)).sum() / pd.sum().clamp_min(1.0)
+    return dict(prec=prec, rec=rec, pres=pres, count=count, smooth=smooth, depth=depth, junc=junc, curv=curv), matched
 
 
 def pair_disc(Yt, pt, Yw, pw, g, cfg):
@@ -372,7 +376,7 @@ def forward_losses(model, b, cfg, geom, h_full, amp, dev_type, pairs):
     for L, mult in ((Ls, 1.0), (Li, 1.5)):
         tot = tot + cfg.w_slots * (cfg.w_prec * L["prec"] + cfg.w_rec * L["rec"] + cfg.w_pres * L["pres"] +
                                    cfg.w_count * mult * L["count"] + cfg.w_smooth * L["smooth"] + cfg.w_depth * L["depth"] +
-                                   cfg.w_junction * L["junc"])
+                                   cfg.w_junction * L["junc"] + cfg.w_curv * L["curv"])
     temp = torch.zeros((), device=Ys.device)
     if pairs and cfg.w_temporal > 0:
         B = Ys.shape[0] // 2
