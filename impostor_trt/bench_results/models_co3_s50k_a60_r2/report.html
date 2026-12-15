@@ -1,0 +1,31 @@
+<meta charset='utf-8'><style>body{background:#111;color:#eee;font-family:sans-serif}img{max-width:100%}</style><h1>models_co3_s50k_a60_r2</h1><p>One held-out and one trained asset only.</p><pre>Checkpoint: D:\project\models\co3_s50k_a60_r2.pt | co3_s50k_a60_r2.pt | Asset Signature | ema fp16 | K=3 | step 14000 | best val PSNR 14.19
+
+== 256 px ==
+PSNR, composited (dB, up): 12.8338 (sd 0.7453)
+PSNR, foreground (dB, up): 7.7351 (sd 4.1404)
+SSIM (up): 0.8247 (sd 0.0197)
+LPIPS alex (down): 0.3882 (sd 0.0487)
+RGB MAE (down): 0.0815 (sd 0.0110)
+Alpha IoU (up): 0.4043 (sd 0.0801)
+Alpha MAE (down): 0.1259 (sd 0.0324)
+Depth L1 (R, down): 0.2975 (sd 0.0930)
+Depth RMSE (R, down): 0.3444 (sd 0.0902)
+Normal error, mean (deg, down): 50.6839 (sd 12.1381)
+Normal error, median (deg, down): 49.4580 (sd 21.9588)
+Normals within 11.25 deg (%, up): 15.3529 (sd 19.4129)
+Normals within 30 deg (%, up): 31.4572 (sd 18.1310)
+Glow core (signed, 0 best): 0.3364 (sd 0.3463)
+Glow rim (signed, 0 best): 0.2202 (sd 0.3452)
+Glow halo (signed, 0 best): -0.0486 (sd 0.3473)
+Contrast gain (1 best): 0.9050 (sd 0.3487)
+Throughput (FPS): 975
+Frame time, wall (ms): mean 1.025 | p50 1.020 | p95 1.054 | p99 1.076
+Frame time, GPU (ms): mean 0.950 | p50 0.948 | p95 0.966 | p99 0.996
+Latency, one frame (ms): mean 1.094 | p50 1.088 | p95 1.206 | p99 1.288
+Stage: view (ms): 0.013
+Stage: network (ms): 1.673
+Stage: compose (ms): 0.010
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 750 MiB, 8151 MiB
+</pre><h2>asset1 at 256px (train)</h2><h4>best (view 2)</h4><img src='sheets/asset1_256_best.png'><h4>median (view 25)</h4><img src='sheets/asset1_256_median.png'><h4>worst (view 63)</h4><img src='sheets/asset1_256_worst.png'><p><a href='videos/asset1_256.mp4'>video across all views</a></p><h4>vs impostor_ckpt_last</h4><img src='compare/asset1_256_vs_impostor_ckpt_last.png'><p><a href='videos/asset1_256_vs_impostor_ckpt_last.mp4'>comparison video</a></p><h4>vs models_s_s70k_a60_r1</h4><img src='compare/asset1_256_vs_models_s_s70k_a60_r1.png'><p><a href='videos/asset1_256_vs_models_s_s70k_a60_r1.mp4'>comparison video</a></p><h2>asset17 at 256px (VAL)</h2><h4>best (view 68)</h4><img src='sheets/asset17_256_best.png'><h4>median (view 58)</h4><img src='sheets/asset17_256_median.png'><h4>worst (view 6)</h4><img src='sheets/asset17_256_worst.png'><p><a href='videos/asset17_256.mp4'>video across all views</a></p><h4>vs impostor_ckpt_last</h4><img src='compare/asset17_256_vs_impostor_ckpt_last.png'><p><a href='videos/asset17_256_vs_impostor_ckpt_last.mp4'>comparison video</a></p><h4>vs models_s_s70k_a60_r1</h4><img src='compare/asset17_256_vs_models_s_s70k_a60_r1.png'><p><a href='videos/asset17_256_vs_models_s_s70k_a60_r1.mp4'>comparison video</a></p>

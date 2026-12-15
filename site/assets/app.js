@@ -266,10 +266,15 @@
     }
     els.content.appendChild(body);
 
-    if (state.config.repo) {
+    if (state.config.repo && !entry.generated) {
       const meta = document.createElement('div');
       meta.className = 'page-meta';
       meta.innerHTML = `<a href="${esc(githubUrl('edit', entry.source || entry.path))}" target="_blank" rel="noopener">Edit this page on GitHub →</a>`;
+      els.content.appendChild(meta);
+    } else if (entry.generated) {
+      const meta = document.createElement('div');
+      meta.className = 'page-meta';
+      meta.textContent = 'This page is generated when the site is built, from the engine benchmark exports.';
       els.content.appendChild(meta);
     }
 

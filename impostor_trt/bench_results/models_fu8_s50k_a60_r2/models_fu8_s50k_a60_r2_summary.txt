@@ -1,14 +1,16 @@
 Checkpoint: D:\project\models\fu8_s50k_a60_r2.pt | fu8_s50k_a60_r2.pt | Fu8Curves (curves) | ema fp16 | K=3 | step 50000 | best val PSNR ?
 
 == 256 px ==
-Throughput (FPS): 2253
-Frame time, wall (ms): mean 0.444 | p50 0.440 | p95 0.473 | p99 0.526
-Frame time, GPU (ms): mean 0.374 | p50 0.370 | p95 0.384 | p99 0.442
-Latency, one frame (ms): mean 0.486 | p50 0.480 | p95 0.522 | p99 0.541
-Stage: clear (ms): 0.024
-Stage: splat (ms): 0.010
-Stage: close (ms): 0.022
-Stage: features (ms): 0.017
-Stage: network (ms): 0.507
-Stage: draw (ms): 0.152
-GPU memory, whole device (used, total): 639 MiB, 8151 MiB
+Throughput (FPS): 2249
+Frame time, wall (ms): mean 0.445 | p50 0.438 | p95 0.473 | p99 0.510
+Frame time, GPU (ms): mean 0.372 | p50 0.369 | p95 0.389 | p99 0.409
+Latency, one frame (ms): mean 0.485 | p50 0.482 | p95 0.509 | p99 0.524
+Stage: clear (ms): 0.022
+Stage: splat (ms): 0.011
+Stage: close (ms): 0.023
+Stage: features (ms): 0.018
+Stage: network (ms): 0.513
+Stage: draw (ms): 0.154
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 645 MiB, 8151 MiB

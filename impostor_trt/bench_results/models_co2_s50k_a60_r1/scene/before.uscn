@@ -1,0 +1,26 @@
+scene "before" {
+  format 1
+  environment {
+    ambient 1.0
+    fog density=0.008
+  }
+
+  entity "main_camera" uid=0x0001 {
+    Transform { position 0.0 0.0 1.7 }
+    Camera "perspective" fov=(deg)75.0 near=0.05 far=120.0
+  }
+
+  entity "player" uid=0x0002 {
+    Transform { position 0.0 -7.0 0.0; yaw (deg)90.0 }
+    Collider "capsule" radius=0.3 height=1.8
+    Children ref="main_camera"
+    Script "FirstPersonController" {
+      eye-height 1.7
+      walk-speed 3.2
+      sprint-speed 6.5
+      gravity 20.0
+      jump-speed 6.5
+      mouse-sensitivity 0.0024
+    }
+  }
+}

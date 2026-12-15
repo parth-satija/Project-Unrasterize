@@ -56,13 +56,30 @@ impl BenchUi {
 }
 
 impl GuiApp {
-    /// Queues the newest checkpoint of every model (one per run folder).
+    /// Queues the highest revision (`_r<N>`) of every properly named model (`<model>_s50k_a60_r2.pt`, see `bench_all::is_release_name`);
+    /// working checkpoints such as ckpt_last.pt or epoch000.pt and older revisions are never benchmarked here.
     fn start_batch(&mut self) {
         self.rescan();
-        let mut seen = std::collections::HashSet::new();
-        // `ckpts` is sorted newest first
-        self.bench.queue = self.ckpts.iter().filter(|p| seen.insert(p.parent().map(Path::to_path_buf))).cloned().collect();
+        // `ckpts` is sorted newest first, so on equal revisions the newest file wins
+        let mut best: std::collections::HashMap<String, (u64, PathBuf)> = Default::default();
+        for p in self.ckpts.iter() {
+            if let Some((family, rev)) = bench_all::revision_of(p) {
+                if best.get(&family).map_or(true, |(r, _)| rev > *r) {
+                    best.insert(family, (rev, p.clone()));
+                }
+            }
+        }
+        self.bench.queue = self
+            .ckpts
+            .iter()
+            .filter(|p| bench_all::revision_of(p).map_or(false, |(f, _)| best.get(&f).map_or(false, |(_, b)| b == *p)))
+            .cloned()
+            .collect();
         self.bench.skipped.clear();
+        if self.bench.queue.is_empty() {
+            self.bench.status = "No properly named checkpoints found (expected names like co1impostor_s50k_a60_r2.pt or fu8_s50k_a60_r2.pt in runs/ or models/).".into();
+            return;
+        }
         self.bench.batch = Some((Stage::Next, PathBuf::new()));
     }
 
@@ -344,7 +361,7 @@ impl GuiApp {
         });
         ui.horizontal(|ui| {
             if self.bench.batch.is_none() {
-                if ui.add_enabled(idle && self.job.is_none(), egui::Button::new(RichText::new("Full benchmark: all latest models").strong())).clicked() {
+                if ui.add_enabled(idle && self.job.is_none(), egui::Button::new(RichText::new("Full benchmark: all latest models").strong())).on_hover_text("Only properly named checkpoints (e.g. co1impostor_s50k_a60_r2.pt, fu8_s50k_a60_r2.pt), highest revision of each; ckpt_last, epoch000 and similar are skipped").clicked() {
                     self.start_batch();
                 }
                 ui.checkbox(&mut self.bench.redo, "Redo finished ones (overwrites their exports)");

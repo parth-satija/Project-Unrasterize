@@ -494,6 +494,13 @@ fn performance(s: &mut Session, fp: &FrameParams, frames: usize) -> Result<Vec<(
     for (name, ms) in s.pipe.profile_stages(fp, 100)? {
         out.push((format!("Stage: {name} (ms)"), format!("{ms:.3}")));
     }
+    if let Some(name) = unr_gpu::device_name() {
+        out.push(("GPU".to_string(), name));
+    }
+    let trt = crate::trt::version();
+    if trt > 0 {
+        out.push(("TensorRT".to_string(), format!("{}.{}.{}", trt / 10000, (trt / 100) % 100, trt % 100)));
+    }
     let smi = std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used,memory.total", "--format=csv,noheader"]).output();
     if let Ok(o) = smi {
         if let Some(line) = String::from_utf8_lossy(&o.stdout).lines().next() {
@@ -518,6 +525,38 @@ pub fn set_lpips(rows: &mut [Row], values: &[f64]) {
     for (r, v) in rows.iter_mut().zip(values) {
         r.m[LPIPS] = *v;
     }
+}
+
+/// A properly named checkpoint: `<model>_s<steps>k_a<n>_r<n>.pt` where `<model>` is `co<digit>[name]` (`co1`, `co1impostor`,
+/// `co2texgeo`, `co3signature`) or `fu<digits>` (`fu7`, `fu8`), e.g. `co1impostor_s50k_a60_r2.pt` or `fu8_s50k_a60_r2.pt`.
+/// Working checkpoints (`ckpt_last.pt`, `epoch000.pt`, `ckpt_best.pt`) and loose names (`s50k_a60_r2.pt`, `u_s50k_a60_r1.pt`) do not match.
+pub fn is_release_name(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = stem.split('_').collect();
+    let &[model, s, a, r] = parts.as_slice() else { return false };
+    let model_ok = if let Some(rest) = model.strip_prefix("co") {
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        n > 0 && rest[n..].bytes().all(|b| b.is_ascii_lowercase())
+    } else if let Some(rest) = model.strip_prefix("fu") {
+        digits(rest)
+    } else {
+        false
+    };
+    model_ok
+        && s.strip_prefix('s').and_then(|x| x.strip_suffix('k')).map_or(false, digits)
+        && a.strip_prefix('a').map_or(false, digits)
+        && r.strip_prefix('r').map_or(false, digits)
+}
+
+/// `(model family, revision)` of a properly named checkpoint: `co1_s50k_a60_r3.pt` is `("co1_s50k_a60", 3)`.
+pub fn revision_of(path: &Path) -> Option<(String, u64)> {
+    if !is_release_name(path) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (family, r) = stem.rsplit_once('_')?;
+    Some((family.to_string(), r.strip_prefix('r')?.parse().ok()?))
 }
 
 /// File name (without extension) for a checkpoint: `<run folder>_<file stem>`, because most runs call theirs `ckpt_best.pt`.

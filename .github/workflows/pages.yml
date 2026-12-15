@@ -8,6 +8,8 @@ on:
       - '**/*.md'
       - 'site/**'
       - 'scripts/build-site.mjs'
+      - 'scripts/benchmarks.mjs'
+      - 'impostor_trt/bench_results/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 

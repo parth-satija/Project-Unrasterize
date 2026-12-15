@@ -1,0 +1,162 @@
+<meta charset='utf-8'><style>body{background:#111;color:#eee;font-family:sans-serif}img{max-width:100%}</style><h1>models_co1_s50k_a60_r3</h1><p>One held-out and one trained asset only.</p><pre>Checkpoint: D:\project\models\co1_s50k_a60_r3.pt | co1_s50k_a60_r3.pt | Impostor U-Net | ema fp16 | K=3 | step 50000 | best val PSNR 27.01
+
+== 64 px ==
+PSNR, composited (dB, up): 26.2399 (sd 1.4231)
+PSNR, foreground (dB, up): 22.2814 (sd 1.4656)
+SSIM (up): 0.9543 (sd 0.0115)
+LPIPS alex (down): 0.0202 (sd 0.0099)
+RGB MAE (down): 0.0120 (sd 0.0024)
+Alpha IoU (up): 0.9348 (sd 0.0324)
+Alpha MAE (down): 0.0134 (sd 0.0045)
+Depth L1 (R, down): 0.0417 (sd 0.0221)
+Depth RMSE (R, down): 0.0956 (sd 0.0522)
+Normal error, mean (deg, down): 7.1030 (sd 2.3138)
+Normal error, median (deg, down): 1.6061 (sd 1.2572)
+Normals within 11.25 deg (%, up): 82.8355 (sd 6.8130)
+Normals within 30 deg (%, up): 93.8622 (sd 3.2246)
+Glow core (signed, 0 best): 0.0031 (sd 0.0076)
+Glow rim (signed, 0 best): 0.0275 (sd 0.0122)
+Glow halo (signed, 0 best): 0.2510 (sd 0.0755)
+Contrast gain (1 best): 1.1178 (sd 0.0940)
+Throughput (FPS): 4652
+Frame time, wall (ms): mean 0.215 | p50 0.215 | p95 0.242 | p99 0.306
+Frame time, GPU (ms): mean 0.152 | p50 0.150 | p95 0.171 | p99 0.193
+Latency, one frame (ms): mean 0.244 | p50 0.244 | p95 0.257 | p99 0.259
+Stage: clear (ms): 0.014
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.017
+Stage: warp (ms): 0.030
+Stage: network (ms): 0.356
+Stage: compose (ms): 0.006
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 604 MiB, 8151 MiB
+
+== 96 px ==
+PSNR, composited (dB, up): 28.5332 (sd 1.3434)
+PSNR, foreground (dB, up): 24.0344 (sd 1.5204)
+SSIM (up): 0.9715 (sd 0.0067)
+LPIPS alex (down): 0.0195 (sd 0.0068)
+RGB MAE (down): 0.0082 (sd 0.0014)
+Alpha IoU (up): 0.9542 (sd 0.0178)
+Alpha MAE (down): 0.0092 (sd 0.0025)
+Depth L1 (R, down): 0.0305 (sd 0.0153)
+Depth RMSE (R, down): 0.0802 (sd 0.0419)
+Normal error, mean (deg, down): 5.7993 (sd 1.8025)
+Normal error, median (deg, down): 1.0044 (sd 0.8414)
+Normals within 11.25 deg (%, up): 86.9962 (sd 4.8867)
+Normals within 30 deg (%, up): 95.0323 (sd 2.3673)
+Glow core (signed, 0 best): 0.0034 (sd 0.0050)
+Glow rim (signed, 0 best): 0.0192 (sd 0.0098)
+Glow halo (signed, 0 best): 0.2024 (sd 0.0794)
+Contrast gain (1 best): 1.0610 (sd 0.0593)
+Throughput (FPS): 4217
+Frame time, wall (ms): mean 0.237 | p50 0.236 | p95 0.266 | p99 0.328
+Frame time, GPU (ms): mean 0.168 | p50 0.165 | p95 0.172 | p99 0.256
+Latency, one frame (ms): mean 0.260 | p50 0.260 | p95 0.273 | p99 0.287
+Stage: clear (ms): 0.015
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.018
+Stage: warp (ms): 0.024
+Stage: network (ms): 0.341
+Stage: compose (ms): 0.006
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 588 MiB, 8151 MiB
+
+== 128 px ==
+PSNR, composited (dB, up): 30.0412 (sd 1.3497)
+PSNR, foreground (dB, up): 25.7456 (sd 1.6546)
+SSIM (up): 0.9780 (sd 0.0051)
+LPIPS alex (down): 0.0178 (sd 0.0058)
+RGB MAE (down): 0.0064 (sd 0.0010)
+Alpha IoU (up): 0.9621 (sd 0.0170)
+Alpha MAE (down): 0.0073 (sd 0.0023)
+Depth L1 (R, down): 0.0235 (sd 0.0116)
+Depth RMSE (R, down): 0.0684 (sd 0.0360)
+Normal error, mean (deg, down): 5.2587 (sd 1.5864)
+Normal error, median (deg, down): 0.9855 (sd 0.8762)
+Normals within 11.25 deg (%, up): 88.8366 (sd 4.2730)
+Normals within 30 deg (%, up): 95.1544 (sd 2.3868)
+Glow core (signed, 0 best): 0.0036 (sd 0.0044)
+Glow rim (signed, 0 best): 0.0153 (sd 0.0082)
+Glow halo (signed, 0 best): 0.2562 (sd 0.1035)
+Contrast gain (1 best): 1.0636 (sd 0.0574)
+Throughput (FPS): 3960
+Frame time, wall (ms): mean 0.253 | p50 0.249 | p95 0.296 | p99 0.363
+Frame time, GPU (ms): mean 0.176 | p50 0.170 | p95 0.218 | p99 0.281
+Latency, one frame (ms): mean 0.261 | p50 0.264 | p95 0.272 | p99 0.277
+Stage: clear (ms): 0.029
+Stage: splat (ms): 0.029
+Stage: close (ms): 0.036
+Stage: warp (ms): 0.039
+Stage: network (ms): 0.587
+Stage: compose (ms): 0.031
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 588 MiB, 8151 MiB
+
+== 192 px ==
+PSNR, composited (dB, up): 31.8176 (sd 1.3407)
+PSNR, foreground (dB, up): 26.9988 (sd 1.7652)
+SSIM (up): 0.9820 (sd 0.0042)
+LPIPS alex (down): 0.0194 (sd 0.0046)
+RGB MAE (down): 0.0051 (sd 0.0007)
+Alpha IoU (up): 0.9702 (sd 0.0132)
+Alpha MAE (down): 0.0054 (sd 0.0017)
+Depth L1 (R, down): 0.0172 (sd 0.0076)
+Depth RMSE (R, down): 0.0551 (sd 0.0292)
+Normal error, mean (deg, down): 4.6014 (sd 1.2801)
+Normal error, median (deg, down): 0.8283 (sd 0.7299)
+Normals within 11.25 deg (%, up): 90.5022 (sd 3.5026)
+Normals within 30 deg (%, up): 95.9023 (sd 1.9796)
+Glow core (signed, 0 best): 0.0043 (sd 0.0052)
+Glow rim (signed, 0 best): 0.0008 (sd 0.0109)
+Glow halo (signed, 0 best): 0.2124 (sd 0.0963)
+Contrast gain (1 best): 1.0077 (sd 0.0490)
+Throughput (FPS): 2415
+Frame time, wall (ms): mean 0.414 | p50 0.409 | p95 0.510 | p99 0.537
+Frame time, GPU (ms): mean 0.322 | p50 0.312 | p95 0.402 | p99 0.427
+Latency, one frame (ms): mean 0.391 | p50 0.390 | p95 0.411 | p99 0.434
+Stage: clear (ms): 0.020
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.018
+Stage: warp (ms): 0.031
+Stage: network (ms): 0.442
+Stage: compose (ms): 0.006
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 588 MiB, 8151 MiB
+
+== 256 px ==
+PSNR, composited (dB, up): 29.5936 (sd 0.8908)
+PSNR, foreground (dB, up): 24.0599 (sd 1.1954)
+SSIM (up): 0.9724 (sd 0.0049)
+LPIPS alex (down): 0.0232 (sd 0.0052)
+RGB MAE (down): 0.0063 (sd 0.0008)
+Alpha IoU (up): 0.9568 (sd 0.0118)
+Alpha MAE (down): 0.0075 (sd 0.0013)
+Depth L1 (R, down): 0.0183 (sd 0.0077)
+Depth RMSE (R, down): 0.0601 (sd 0.0315)
+Normal error, mean (deg, down): 5.7011 (sd 1.4679)
+Normal error, median (deg, down): 1.2302 (sd 1.1561)
+Normals within 11.25 deg (%, up): 88.6811 (sd 3.3286)
+Normals within 30 deg (%, up): 95.3127 (sd 2.0608)
+Glow core (signed, 0 best): 0.0050 (sd 0.0061)
+Glow rim (signed, 0 best): -0.0445 (sd 0.0171)
+Glow halo (signed, 0 best): 0.1106 (sd 0.0815)
+Contrast gain (1 best): 0.8460 (sd 0.0537)
+Throughput (FPS): 1789
+Frame time, wall (ms): mean 0.559 | p50 0.517 | p95 0.879 | p99 0.911
+Frame time, GPU (ms): mean 0.484 | p50 0.449 | p95 0.741 | p99 0.770
+Latency, one frame (ms): mean 0.561 | p50 0.560 | p95 0.583 | p99 0.627
+Stage: clear (ms): 0.019
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.077
+Stage: warp (ms): 0.039
+Stage: network (ms): 1.014
+Stage: compose (ms): 0.007
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 588 MiB, 8151 MiB
+</pre><h2>Scene mode</h2><p>Most objects drawn with p95 under 16.7 ms while every sprite is re-rendered: near: 19, mid: 24, far: 24, all: 12</p><table border=1 cellpadding=4><tr><td>frame</td><td>band</td><td>requested</td><td>placed</td><td>drawn</td><td>moving_mean_ms</td><td>moving_p95_ms</td><td>static_mean_ms</td><td>limit_ms</td></tr><tr><td>0</td><td>near</td><td>3</td><td>3</td><td>3</td><td>3.017</td><td>3.974</td><td>0.709</td><td>16.7</td></tr><tr><td>1</td><td>near</td><td>6</td><td>6</td><td>6</td><td>4.878</td><td>6.336</td><td>0.772</td><td>16.7</td></tr><tr><td>2</td><td>near</td><td>12</td><td>12</td><td>12</td><td>8.369</td><td>11.241</td><td>0.670</td><td>16.7</td></tr><tr><td>3</td><td>near</td><td>24</td><td>19</td><td>19</td><td>12.614</td><td>13.642</td><td>0.726</td><td>16.7</td></tr><tr><td>4</td><td>near</td><td>48</td><td>20</td><td>20</td><td>13.767</td><td>18.816</td><td>0.731</td><td>16.7</td></tr><tr><td>5</td><td>mid</td><td>3</td><td>3</td><td>3</td><td>1.982</td><td>2.184</td><td>0.639</td><td>16.7</td></tr><tr><td>6</td><td>mid</td><td>6</td><td>6</td><td>6</td><td>3.340</td><td>3.646</td><td>0.647</td><td>16.7</td></tr><tr><td>7</td><td>mid</td><td>12</td><td>12</td><td>12</td><td>5.931</td><td>6.926</td><td>0.689</td><td>16.7</td></tr><tr><td>8</td><td>mid</td><td>24</td><td>24</td><td>24</td><td>11.342</td><td>12.291</td><td>0.788</td><td>16.7</td></tr><tr><td>9</td><td>mid</td><td>48</td><td>48</td><td>48</td><td>22.642</td><td>26.104</td><td>1.129</td><td>16.7</td></tr><tr><td>10</td><td>mid</td><td>96</td><td>96</td><td>96</td><td>47.471</td><td>56.494</td><td>1.388</td><td>16.7</td></tr><tr><td>11</td><td>far</td><td>3</td><td>3</td><td>3</td><td>1.802</td><td>2.110</td><td>0.671</td><td>16.7</td></tr><tr><td>12</td><td>far</td><td>6</td><td>6</td><td>6</td><td>3.034</td><td>3.405</td><td>0.673</td><td>16.7</td></tr><tr><td>13</td><td>far</td><td>12</td><td>12</td><td>12</td><td>5.537</td><td>5.972</td><td>0.674</td><td>16.7</td></tr><tr><td>14</td><td>far</td><td>24</td><td>24</td><td>24</td><td>11.809</td><td>12.534</td><td>0.755</td><td>16.7</td></tr><tr><td>15</td><td>far</td><td>48</td><td>48</td><td>48</td><td>26.742</td><td>48.165</td><td>0.999</td><td>16.7</td></tr><tr><td>16</td><td>all</td><td>3</td><td>3</td><td>3</td><td>2.148</td><td>2.497</td><td>0.639</td><td>16.7</td></tr><tr><td>17</td><td>all</td><td>6</td><td>6</td><td>6</td><td>3.503</td><td>3.997</td><td>0.734</td><td>16.7</td></tr><tr><td>18</td><td>all</td><td>12</td><td>12</td><td>12</td><td>6.849</td><td>7.516</td><td>0.686</td><td>16.7</td></tr><tr><td>19</td><td>all</td><td>24</td><td>24</td><td>24</td><td>13.546</td><td>18.267</td><td>0.757</td><td>16.7</td></tr><tr><td>20</td><td>all</td><td>48</td><td>47</td><td>47</td><td>26.738</td><td>32.058</td><td>1.045</td><td>16.7</td></tr><tr><td>21</td><td>all</td><td>96</td><td>84</td><td>84</td><td>46.220</td><td>56.088</td><td>1.381</td><td>16.7</td></tr></table><p><a href='videos/scene_load.mp4'>scene load video</a></p><h2>asset1 at 256px (train)</h2><h4>best (view 104)</h4><img src='sheets/asset1_256_best.png'><h4>median (view 75)</h4><img src='sheets/asset1_256_median.png'><h4>worst (view 28)</h4><img src='sheets/asset1_256_worst.png'><p><a href='videos/asset1_256.mp4'>video across all views</a></p><h4>vs impostor_ckpt_last</h4><img src='compare/asset1_256_vs_impostor_ckpt_last.png'><p><a href='videos/asset1_256_vs_impostor_ckpt_last.mp4'>comparison video</a></p><h4>vs models_s_s70k_a60_r1</h4><img src='compare/asset1_256_vs_models_s_s70k_a60_r1.png'><p><a href='videos/asset1_256_vs_models_s_s70k_a60_r1.mp4'>comparison video</a></p><h2>asset17 at 256px (VAL)</h2><h4>best (view 3)</h4><img src='sheets/asset17_256_best.png'><h4>median (view 63)</h4><img src='sheets/asset17_256_median.png'><h4>worst (view 72)</h4><img src='sheets/asset17_256_worst.png'><p><a href='videos/asset17_256.mp4'>video across all views</a></p><h4>vs impostor_ckpt_last</h4><img src='compare/asset17_256_vs_impostor_ckpt_last.png'><p><a href='videos/asset17_256_vs_impostor_ckpt_last.mp4'>comparison video</a></p><h4>vs models_s_s70k_a60_r1</h4><img src='compare/asset17_256_vs_models_s_s70k_a60_r1.png'><p><a href='videos/asset17_256_vs_models_s_s70k_a60_r1.mp4'>comparison video</a></p>

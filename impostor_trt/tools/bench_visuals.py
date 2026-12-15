@@ -156,6 +156,9 @@ def main():
     report = out / "report.html"
     report.write_text("<meta charset='utf-8'><style>body{background:#111;color:#eee;font-family:sans-serif}img{max-width:100%}</style>"
                       f"<h1>{html.escape(out.name)}</h1><p>One held-out and one trained asset only.</p>{note}{summaries}{scene_html}{''.join(body)}", encoding="utf-8")
+    # timestamp for the docs site (scripts/benchmarks.mjs picks the newest run from it)
+    from datetime import datetime, timezone
+    (out / "run.json").write_text(json.dumps({"finished": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}), encoding="utf-8")
     if hasattr(os, "startfile"):
         os.startfile(report)
     print(json.dumps({"ok": True}))

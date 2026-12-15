@@ -1,0 +1,161 @@
+Checkpoint: D:\project\models\co2_s50k_a60_r1.pt | co2_s50k_a60_r1.pt | Texture + Geometry | ema fp16 | K=3 | step 50000 | best val PSNR 25.56
+
+== 64 px ==
+PSNR, composited (dB, up): 28.9933 (sd 1.9353)
+PSNR, foreground (dB, up): 24.8965 (sd 1.8305)
+SSIM (up): 0.9723 (sd 0.0091)
+LPIPS alex (down): 0.0139 (sd 0.0103)
+RGB MAE (down): 0.0086 (sd 0.0019)
+Alpha IoU (up): 0.9490 (sd 0.0299)
+Alpha MAE (down): 0.0097 (sd 0.0039)
+Depth L1 (R, down): 0.0170 (sd 0.0140)
+Depth RMSE (R, down): 0.0524 (sd 0.0380)
+Normal error, mean (deg, down): 6.0506 (sd 2.0863)
+Normal error, median (deg, down): 1.9499 (sd 1.2239)
+Normals within 11.25 deg (%, up): 83.9559 (sd 7.4663)
+Normals within 30 deg (%, up): 95.5318 (sd 2.8394)
+Glow core (signed, 0 best): 0.0029 (sd 0.0099)
+Glow rim (signed, 0 best): 0.0081 (sd 0.0096)
+Glow halo (signed, 0 best): 0.2775 (sd 0.0879)
+Contrast gain (1 best): 1.0263 (sd 0.0611)
+Throughput (FPS): 1422
+Frame time, wall (ms): mean 0.703 | p50 0.693 | p95 0.758 | p99 0.886
+Frame time, GPU (ms): mean 0.643 | p50 0.640 | p95 0.659 | p99 0.709
+Latency, one frame (ms): mean 0.727 | p50 0.730 | p95 0.743 | p99 0.749
+Stage: clear (ms): 0.018
+Stage: splat (ms): 0.021
+Stage: close (ms): 0.022
+Stage: warp (ms): 0.027
+Stage: network (ms): 1.214
+Stage: compose (ms): 0.013
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 708 MiB, 8151 MiB
+
+== 96 px ==
+PSNR, composited (dB, up): 31.0995 (sd 1.7117)
+PSNR, foreground (dB, up): 26.0648 (sd 2.0081)
+SSIM (up): 0.9814 (sd 0.0055)
+LPIPS alex (down): 0.0128 (sd 0.0049)
+RGB MAE (down): 0.0062 (sd 0.0012)
+Alpha IoU (up): 0.9683 (sd 0.0159)
+Alpha MAE (down): 0.0065 (sd 0.0022)
+Depth L1 (R, down): 0.0127 (sd 0.0097)
+Depth RMSE (R, down): 0.0444 (sd 0.0315)
+Normal error, mean (deg, down): 4.9636 (sd 1.6189)
+Normal error, median (deg, down): 1.1660 (sd 0.7508)
+Normals within 11.25 deg (%, up): 87.7554 (sd 5.3786)
+Normals within 30 deg (%, up): 96.2581 (sd 2.0900)
+Glow core (signed, 0 best): 0.0045 (sd 0.0089)
+Glow rim (signed, 0 best): 0.0052 (sd 0.0092)
+Glow halo (signed, 0 best): 0.2356 (sd 0.0876)
+Contrast gain (1 best): 1.0027 (sd 0.0423)
+Throughput (FPS): 1163
+Frame time, wall (ms): mean 0.860 | p50 0.854 | p95 0.892 | p99 1.012
+Frame time, GPU (ms): mean 0.796 | p50 0.794 | p95 0.811 | p99 0.848
+Latency, one frame (ms): mean 0.886 | p50 0.887 | p95 0.901 | p99 0.941
+Stage: clear (ms): 0.014
+Stage: splat (ms): 0.018
+Stage: close (ms): 0.016
+Stage: warp (ms): 0.020
+Stage: network (ms): 1.288
+Stage: compose (ms): 0.005
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 708 MiB, 8151 MiB
+
+== 128 px ==
+PSNR, composited (dB, up): 32.1845 (sd 1.6820)
+PSNR, foreground (dB, up): 27.0929 (sd 2.2612)
+SSIM (up): 0.9843 (sd 0.0048)
+LPIPS alex (down): 0.0119 (sd 0.0045)
+RGB MAE (down): 0.0052 (sd 0.0010)
+Alpha IoU (up): 0.9579 (sd 0.0199)
+Alpha MAE (down): 0.0075 (sd 0.0025)
+Depth L1 (R, down): 0.0106 (sd 0.0074)
+Depth RMSE (R, down): 0.0394 (sd 0.0279)
+Normal error, mean (deg, down): 4.6712 (sd 1.4128)
+Normal error, median (deg, down): 1.0916 (sd 0.7981)
+Normals within 11.25 deg (%, up): 89.1913 (sd 4.5651)
+Normals within 30 deg (%, up): 96.1393 (sd 2.1119)
+Glow core (signed, 0 best): 0.0052 (sd 0.0092)
+Glow rim (signed, 0 best): 0.0083 (sd 0.0105)
+Glow halo (signed, 0 best): 0.2959 (sd 0.1031)
+Contrast gain (1 best): 1.0350 (sd 0.0670)
+Throughput (FPS): 1079
+Frame time, wall (ms): mean 0.927 | p50 0.918 | p95 0.963 | p99 1.043
+Frame time, GPU (ms): mean 0.868 | p50 0.861 | p95 0.897 | p99 0.961
+Latency, one frame (ms): mean 0.959 | p50 0.957 | p95 0.981 | p99 1.032
+Stage: clear (ms): 0.016
+Stage: splat (ms): 0.015
+Stage: close (ms): 0.016
+Stage: warp (ms): 0.027
+Stage: network (ms): 1.360
+Stage: compose (ms): 0.006
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 708 MiB, 8151 MiB
+
+== 192 px ==
+PSNR, composited (dB, up): 31.4440 (sd 1.4857)
+PSNR, foreground (dB, up): 26.2910 (sd 2.2292)
+SSIM (up): 0.9820 (sd 0.0049)
+LPIPS alex (down): 0.0145 (sd 0.0038)
+RGB MAE (down): 0.0055 (sd 0.0010)
+Alpha IoU (up): 0.9695 (sd 0.0134)
+Alpha MAE (down): 0.0057 (sd 0.0016)
+Depth L1 (R, down): 0.0085 (sd 0.0052)
+Depth RMSE (R, down): 0.0344 (sd 0.0236)
+Normal error, mean (deg, down): 4.1304 (sd 1.1386)
+Normal error, median (deg, down): 0.8642 (sd 0.6870)
+Normals within 11.25 deg (%, up): 90.7119 (sd 3.6926)
+Normals within 30 deg (%, up): 96.6722 (sd 1.7417)
+Glow core (signed, 0 best): 0.0064 (sd 0.0096)
+Glow rim (signed, 0 best): 0.0262 (sd 0.0142)
+Glow halo (signed, 0 best): 0.2745 (sd 0.0963)
+Contrast gain (1 best): 1.0966 (sd 0.0993)
+Throughput (FPS): 575
+Frame time, wall (ms): mean 1.739 | p50 1.735 | p95 1.766 | p99 1.832
+Frame time, GPU (ms): mean 1.674 | p50 1.670 | p95 1.689 | p99 1.731
+Latency, one frame (ms): mean 1.766 | p50 1.756 | p95 1.787 | p99 2.180
+Stage: clear (ms): 0.021
+Stage: splat (ms): 0.013
+Stage: close (ms): 0.019
+Stage: warp (ms): 0.033
+Stage: network (ms): 2.127
+Stage: compose (ms): 0.007
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 708 MiB, 8151 MiB
+
+== 256 px ==
+PSNR, composited (dB, up): 31.6022 (sd 1.4920)
+PSNR, foreground (dB, up): 26.0236 (sd 2.0365)
+SSIM (up): 0.9810 (sd 0.0047)
+LPIPS alex (down): 0.0152 (sd 0.0039)
+RGB MAE (down): 0.0053 (sd 0.0009)
+Alpha IoU (up): 0.9686 (sd 0.0084)
+Alpha MAE (down): 0.0058 (sd 0.0011)
+Depth L1 (R, down): 0.0098 (sd 0.0057)
+Depth RMSE (R, down): 0.0394 (sd 0.0264)
+Normal error, mean (deg, down): 5.3493 (sd 1.3284)
+Normal error, median (deg, down): 1.3136 (sd 1.1157)
+Normals within 11.25 deg (%, up): 88.4469 (sd 3.4949)
+Normals within 30 deg (%, up): 95.7932 (sd 1.9839)
+Glow core (signed, 0 best): 0.0047 (sd 0.0079)
+Glow rim (signed, 0 best): 0.0281 (sd 0.0151)
+Glow halo (signed, 0 best): 0.1556 (sd 0.0918)
+Contrast gain (1 best): 1.0617 (sd 0.0646)
+Throughput (FPS): 368
+Frame time, wall (ms): mean 2.719 | p50 2.706 | p95 2.851 | p99 2.948
+Frame time, GPU (ms): mean 2.638 | p50 2.628 | p95 2.732 | p99 2.866
+Latency, one frame (ms): mean 2.942 | p50 2.966 | p95 3.022 | p99 3.029
+Stage: clear (ms): 0.019
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.031
+Stage: warp (ms): 0.045
+Stage: network (ms): 2.992
+Stage: compose (ms): 0.008
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 708 MiB, 8151 MiB

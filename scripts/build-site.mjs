@@ -10,12 +10,14 @@
  *   3. copies README.md        -> _site/README.md
  *   4. copies local media referenced by README.md / docs (e.g. plots/foo.png)
  *   5. scans docs/ and writes _site/docs-manifest.json (folders become categories)
+ *   6. generates the Benchmarks result pages from impostor_trt/bench_results (scripts/benchmarks.mjs)
  *
  * No dependencies, Node 18+.
  */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { addBenchmarks } from './benchmarks.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SITE_DIR = path.join(ROOT, 'site');
@@ -247,6 +249,7 @@ async function main() {
     nav = root.items;
   }
   await addExternalDocs(nav);
+  await addBenchmarks({ root: ROOT, outDir: OUT_DIR, nav, mdFiles });
 
   // README
   let readme = null;
