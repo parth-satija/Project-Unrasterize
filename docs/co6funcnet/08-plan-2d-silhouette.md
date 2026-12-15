@@ -5,8 +5,8 @@ description: Why the silhouette slots of Fu8Curves fall short, and the plan to d
 
 # Plan: a 2D silhouette from the warped mask
 
-Status: **planned; step 1 has a reference script (`ref_silhouette_msq.py`) that has been run only on a synthetic mask, not on your data.**
-Nothing else in this page is implemented or measured yet. It records the problem, the decision and the order of work, so that
+Status: **planned; step 1 is measured on 48 held-out views (best F1@2 = 0.449, see [Step 1 measured](#step-1-measured)). The training targets are decided (exact coverage from `hr.gzc`) and their loader exists (`hr_mask_store.py`, tested on synthetic data only). The training script is specified below but not written.**
+Nothing else in this page is implemented. It records the problem, the decision and the order of work, so that
 each step can be checked against a number before the next one starts.
 
 ## What was observed
@@ -64,8 +64,9 @@ Why this form:
 ### Step 2: a small 2D correction network (only if step 1 falls short)
 
 Step 1 inherits the errors of the warp: holes from disocclusion, depth errors at grazing angles and the splat's quantisation. If they matter,
-add a small convolutional network that reads the warped mask (and the splatted depth and normal channels already available) and outputs a
-**corrected mask logit**. Marching squares then runs on the sigmoid of that logit.
+add a small convolutional network that reads the warped mask (and the splatted depth; the pipeline has no normal channel for the target view) and outputs a
+**corrected mask logit**. Marching squares then runs on the sigmoid of that logit. The full specification is in
+[the training script section](#training-script-specification).
 
 * Targets: the 1024 px mask from `hr.gzc` (`depth > 0`), resampled to the working resolution. No curve matching is involved.
 * Loss: binary cross-entropy plus a boundary term (distance of the 0.5 contour to the target contour). Both are plain image losses with
@@ -87,6 +88,33 @@ add a small convolutional network that reads the warped mask (and the splatted d
 | `impostor_trt` kernels | a marching-squares kernel over the warped (or corrected) mask; a line buffer or direct drawing |
 | `pipeline/fu7.rs` | uses the new silhouette path when the engine has no silhouette slots |
 
+## Step 1 measured
+
+`ref_silhouette_msq.py`, 48 validation views of the `assets3` held-out assets, working resolution 256 px (1 px = 4 px of the 1024 render),
+distances in px of the 1024 render, scored against `curves2.npz` type 0. The warped depth fills 0.239 of the frame on average.
+
+| Setting | P@2 | R@2 | F1@2 | median miss | p90 miss |
+|---|---|---|---|---|---|
+| raw mask contour (sigma 0, erode 0) | 0.000 | 0.001 | 0.001 | 10.9 px | 14.4 px |
+| erode 1 | 0.004 | 0.010 | 0.005 | 6.2 px | 9.5 px |
+| erode 2 | 0.258 | 0.564 | 0.354 | 1.75 px | 5.2 px |
+| erode 3 | 0.085 | 0.201 | 0.120 | 3.6 px | 7.6 px |
+| sigma 1, erode 2, level 0.5 | 0.274 | 0.559 | 0.368 | 1.78 px | 5.7 px |
+| **sigma 1, erode 2, level 0.6 (best so far)** | 0.337 | 0.671 | **0.449** | 1.38 px | 5.5 px |
+| sigma 1, erode 2, level 0.7 | 0.305 | 0.621 | 0.409 | 1.54 px | 5.9 px |
+| sigma 1, erode 2, level 0.8 | 0.165 | 0.358 | 0.226 | 2.6 px | 6.7 px |
+
+What this shows:
+
+* **No coordinate error.** The mean vector from the contour to the targets is about (0, 0) in every row.
+* **The warped mask is inflated by about 2.4 working pixels** (roughly 10 px at 1024): the splat footprint and the hole closing grow it. Each
+  whole pixel of erosion moves the contour about 4.4 px at 1024, and 2 px of erosion plus a level of 0.6 gets closest.
+* **Specks are not the problem:** `--min_area` 8 and 20 changed nothing.
+* **The remaining error is not uniform.** About two thirds of the contour points are still more than 2 px from the target and p90 is 5.5 px.
+  Part of that is the resolution (a 2 px tolerance at 1024 is half a working pixel) and the targets are smoothed (sigma 4, tolerance 3 px at
+  1024); the rest has not been separated.
+* The silhouette slots' `val_f1_2_contour` on the same views was **not** measured here, so this is not yet a comparison with them.
+
 ## How each step is judged
 
 All against the same held-out assets as before, F1 at 2 px for the silhouette class, with the same targets (`curves2.npz`, type 0):
@@ -106,9 +134,76 @@ All against the same held-out assets as before, F1 at 2 px for the silhouette cl
   1024 px targets before deciding whether the mask needs a higher-resolution path.
 * **Drawing order and priority.** The silhouette is drawn at the highest priority (white); check that overlapping crease strokes do not hide it.
 
+## Training script specification
+
+Only needed if the step 1 outline is not enough (it reaches F1@2 = 0.449 so far). A new script, `train_silmask.py`, that trains the mask
+correction network. The script is not written; the target loader is (see **Target** below).
+
+**Reuse.** The data stores, the splat and the validation split come from `train_fu8curves.py` / `train_fu7functest.py` (`CurveStoreN`,
+`build_assets`, `Geom`, `Geom.splat`, `close_holes`), and the contour extraction and scoring from `ref_silhouette_msq.py`
+(`marching_squares`, `gaussian_blur`, `warped_mask`, `score`), and the ground-truth coverage from `hr_mask_store.py` (`HrMaskStore`). Use the
+same held-out assets as the other models.
+
+**Input** (per target view, working resolution 256, built without gradients):
+
+| Channel | Source |
+|---|---|
+| warped mask | `isfinite(D) & D > 0` of the `amin` over the K = 3 splatted source depths, as in `build_inputs` |
+| warped depth | the same `D`, scaled, 0 in holes |
+| per-source masks (3) and their count | the three splats before the `amin` |
+| baseline field | the step 1 setting (mask eroded by 2 px, Gaussian sigma 1), shown to the network |
+
+**Output.** One logit map. The final logit is `logit(baseline) + net(x)` with the last layer zero-initialised, so training starts from the
+step 1 result (F1@2 = 0.449) and can only improve on it. Marching squares runs on `sigmoid(logit)` at level 0.5.
+
+**Network (suggested, not tuned).** A small U-Net with three resolution levels (about 32 / 64 / 96 channels), full-resolution skip
+connections so thin features survive, GroupNorm and SiLU as in the other models. Budget: no more than about 0.1 ms extra per frame at
+256 px. Export as one ONNX graph, input `[1, C, 256, 256]`, output `[1, 1, 256, 256]` logits, with the contour step staying in the engine.
+
+**Target (decided: exact coverage from `hr.gzc`).** Each training view's ground truth is the 1024 px render mask (`depth > 0`, read from
+`hr.gzc`) area-downsampled to the working resolution: the share of each working pixel that the object covers, a soft map in [0, 1]. Its 0.5
+contour follows the true outline to a fraction of a working pixel; a binary mask at 256 px could only place it to whole pixels (about 4 px at
+1024), which is the same size as the error being corrected. The two alternatives (the target depth `> 0` at 256 px; filling the `curves2.npz`
+loops) were not chosen.
+
+`hr_mask_store.py` provides it:
+
+| Item | Detail |
+|---|---|
+| Class | `HrMaskStore(plans, cfg, device, cache_dir=None, workers=4)`; `store.get(ids)` returns float32 `[B, H, H]` in [0, 1] |
+| Indexing | the same as `CurveStore`: with stride 1 (required by `CurveStoreN`) the sample index is the global view index of `plans`, so the ids passed to `gather` index it directly |
+| Reading | per kept view `asset.ids[plan.kept[j]]`, through `regate_curves._hr_depth_reader` (zstd planes decoded to `depth / R`, 0 = background), on CPU with a thread pool |
+| Down-sampling | `coverage(dep, H)`: mean of the `r x r` block of hi-res pixels (`r = 1024 / H`) belonging to the object, stored as uint8; working pixel `i` covers hi-res pixels `[r*i, r*i + r)`, the same pixel-centre convention as the camera (`cx = res / 2`) |
+| Cache | `<curve_cache>/<asset>.hrmask<H>.npz` with a tag of the `hr.gzc` size and mtime, the resolution and the view ids; a stale tag is rebuilt |
+| Memory | `views x H x H` bytes: about 64 KiB per view at 256 px, so a few hundred MiB for a few thousand views, resident on the GPU |
+| Errors | a missing `hr.gzc` or a missing view id raises; `curves2.npz` needs `hr.gzc` already, so assets that pass the curves gate have it |
+
+Tested on synthetic data only: a disc of radius 300.3 px at 1024 comes back with a 0.5 contour at radius 300.0 px, the cache is reused, and
+only the kept views are decoded. The real check against your data is:
+
+```
+python hr_mask_store.py --data_root assets3 --data_mode png --calib_dir <calib_cache> --check 8 --save_png plots/hrmask
+```
+
+It prints how well `coverage > 0.5` agrees with the target depth `> 0` at 256 px. A clean result is agreement above 99% and IoU above 0.98;
+a mirrored, shifted or wrongly indexed picture shows up as a much lower IoU. It also saves three-panel pictures (coverage, low-resolution mask,
+difference). Run it before writing the script.
+
+**Loss.** Binary cross-entropy with the soft coverage as the target (it is minimised when the predicted probability equals the coverage, so
+the 0.5 contour lands where the coverage crosses 0.5), plus a boundary term: sample the predicted field at the target silhouette
+points (`gt_xy`, type 0) by bilinear interpolation and penalise `|f(p) - 0.5| / max(|grad f(p)|, eps)`, a first-order estimate of the distance
+from the 0.5 contour to the target, in working pixels, with a Huber cap. Starting weights are guesses: 1.0 and 0.5.
+
+**Validation and selection.** Every N steps, run marching squares on the predicted field of the held-out views and score exactly as
+`ref_silhouette_msq.py` does: P / R / F1 at 1 and 2 px, median and p90 of the recall distance, plus the thin-feature recall reported
+separately. Always print the step 1 row next to it. Select the checkpoint on F1@2.
+
+**What this does not settle.** Whether the slot model's `val_f1_2_contour` is higher than 0.449 (not measured), the exact network size, and
+the runtime contract for the contour kernel.
+
 ## Order of work
 
-1. **Python reference (written, not yet run on real data).** `ref_silhouette_msq.py` warps the source depths exactly like `build_inputs`,
+1. **Python reference (written and run on 48 held-out views, see [Step 1 measured](#step-1-measured)).** `ref_silhouette_msq.py` warps the source depths exactly like `build_inputs`,
    blurs the mask, extracts the 0.5 contour with marching squares and scores it against `curves2.npz` type 0 in the same pixel units as
    `val_f1_2_contour`. It prints precision, recall and F1 at 1 and 2 px for each blur sigma, so the sigma can be chosen from numbers:
 

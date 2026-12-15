@@ -97,16 +97,35 @@ def densify(seg):
 
 
 def score(pred, gt):
-    """pred [P, 2], gt [G, 2] in px of the 1024 render -> distances (precision side, recall side)."""
+    """pred [P, 2], gt [G, 2] in px of the 1024 render -> distances (precision side, recall side) and the mean vector from each
+    predicted point to its nearest target point (a constant shift shows up here, a uniform growth or shrink averages out to ~0)."""
     if len(pred) == 0 or len(gt) == 0:
-        return np.full(len(pred), 64.0), np.full(len(gt), 64.0)
+        return np.full(len(pred), 64.0), np.full(len(gt), 64.0), np.zeros((0, 2))
     D = torch.cdist(torch.as_tensor(pred, dtype=torch.float32), torch.as_tensor(gt, dtype=torch.float32))
-    return D.min(1).values.clamp(max=64).numpy(), D.min(0).values.clamp(max=64).numpy()
+    near = D.argmin(1).numpy()
+    return D.min(1).values.clamp(max=64).numpy(), D.min(0).values.clamp(max=64).numpy(), gt[near] - pred
+
+
+def clean_mask(m, min_area):
+    """Drop foreground specks and fill background holes smaller than min_area pixels (the real loops of the targets are >= 60 px at 1024)."""
+    if min_area <= 0:
+        return m
+    from scipy import ndimage as ndi
+    for val in (True, False):
+        lab, n = ndi.label(m > 0.5 if val else m <= 0.5)
+        if n:
+            area = np.bincount(lab.ravel())
+            small = np.isin(lab, np.nonzero(area < min_area)[0]) & (lab > 0)
+            m = np.where(small, 0.0 if val else 1.0, m)
+    return m
 
 
 def extra(p):
     f8.extra_args(p)
     p.add_argument("--blur_sigma", type=float, nargs="+", default=[0.0, 1.0], help="Gaussian sigma(s) in working-resolution pixels to try")
+    p.add_argument("--erode", type=int, nargs="+", default=[0], help="erode the warped mask by N working-resolution pixels before the contour (the splat and hole closing can grow it)")
+    p.add_argument("--level", type=float, nargs="+", default=[0.5], help="iso level of the blurred mask; above 0.5 shrinks the outline by a sub-pixel amount (needs blur_sigma > 0)")
+    p.add_argument("--min_area", type=int, nargs="+", default=[0], help="remove mask specks / fill holes below this many working-resolution pixels")
     p.add_argument("--max_views", type=int, default=200, help="validation views to score")
     p.add_argument("--save_png", type=str, default="", help="prefix: write a few overlays (target white, contour red) with matplotlib")
 
@@ -132,54 +151,72 @@ def main():
     print(f"[data] validation assets {[a.name for a in val_a]}, {store.n_samples} views, scoring up to {cfg.max_views}")
 
     ids_all = torch.arange(0, store.n_samples, max(1, cfg.val_stride), device=dev)[:cfg.max_views]
-    res = {s: dict(P=[], R=[], n=0) for s in cfg.blur_sigma}
+    combos = [(s, e, lv, ma) for s in cfg.blur_sigma for e in cfg.erode for lv in cfg.level for ma in cfg.min_area]
+    res = {c: dict(P=[], R=[], V=[], n=0) for c in combos}
     shown = 0
     for i in range(0, len(ids_all), max(1, cfg.batch_size // 2)):
         b = store.gather(ids_all[i:i + max(1, cfg.batch_size // 2)], 3)
         w = fu.build_inputs(b, cfg, geom, h_full)
-        mask = warped_mask(b, cfg, geom)
-        for s in cfg.blur_sigma:
-            field = gaussian_blur(mask.unsqueeze(1), s)[:, 0].cpu().numpy().astype(np.float64)
-            for k in range(field.shape[0]):
-                seg = marching_squares(field[k])
-                pts = densify(seg)
-                h = float(b["tgt_h"][k])
-                x, y = px_to_xy(pts[:, 0], pts[:, 1], geom, h) if len(pts) else (pts[:, 0], pts[:, 1])
-                sc = float(w["sc"][k].reshape(-1)[0])
-                pred = np.stack([np.asarray(x), np.asarray(y)], 1) * sc
-                gm = (w["gt_valid"][k] & (w["gt_typ"][k] == 0)).cpu().numpy()
-                gt = (w["gt_xy"][k].cpu().numpy()[gm]) * sc
-                if len(gt) == 0:
-                    continue
-                dp, dr = score(pred, gt)
-                res[s]["P"].append(dp)
-                res[s]["R"].append(dr)
-                res[s]["n"] += 1
-                if cfg.save_png and s == cfg.blur_sigma[-1] and shown < 6:
-                    try:
-                        import matplotlib
-                        matplotlib.use("Agg")
-                        import matplotlib.pyplot as plt
-                        fig, ax = plt.subplots(figsize=(6, 6), facecolor="#101419")
-                        ax.set_facecolor("#101419"); ax.set_aspect("equal"); ax.invert_yaxis(); ax.axis("off")
-                        ax.scatter(gt[:, 0], gt[:, 1], s=1, c="white", label="target (curves2 type 0)")
-                        ax.scatter(pred[:, 0], pred[:, 1], s=1, c="#ff5555", label="mask contour")
-                        Path(cfg.save_png).parent.mkdir(parents=True, exist_ok=True)
-                        fig.savefig(f"{cfg.save_png}_{shown:02d}.png", dpi=150, facecolor=fig.get_facecolor())
-                        plt.close(fig)
-                        shown += 1
-                    except ImportError:
-                        cfg.save_png = ""
-    print("\nsigma   views   P@1    R@1    F1@1   P@2    R@2    F1@2   median(R)  p90(R)")
-    for s, r in res.items():
+        mask0 = warped_mask(b, cfg, geom)
+        if i == 0:
+            print(f"[diag] warped depth fills {float(mask0.mean()):.3f} of the frame; frame {mask0.shape[-1]} px, geom.cx {float(geom.cx):.2f} cy {float(geom.cy):.2f} f {float(geom.f):.2f}")
+        for e in cfg.erode:
+            mask = mask0 if e <= 0 else -F.max_pool2d(-mask0.unsqueeze(1), 2 * e + 1, 1, e)[:, 0]
+            for ma in cfg.min_area:
+                mk = np.stack([clean_mask(m, ma) for m in mask.cpu().numpy().astype(np.float64)])
+                mk = torch.as_tensor(mk, dtype=torch.float32, device=mask.device)
+                for s in cfg.blur_sigma:
+                  field_all = gaussian_blur(mk.unsqueeze(1), s)[:, 0].cpu().numpy().astype(np.float64)
+                  for lv in cfg.level:
+                    field = field_all
+                    for k in range(field.shape[0]):
+                        seg = marching_squares(field[k], lv)
+                        pts = densify(seg)
+                        h = float(b["tgt_h"][k])
+                        x, y = px_to_xy(pts[:, 0], pts[:, 1], geom, h) if len(pts) else (pts[:, 0], pts[:, 1])
+                        sc = float(w["sc"][k].reshape(-1)[0])
+                        pred = np.stack([np.asarray(x), np.asarray(y)], 1) * sc
+                        gm = (w["gt_valid"][k] & (w["gt_typ"][k] == 0)).cpu().numpy()
+                        gt = (w["gt_xy"][k].cpu().numpy()[gm]) * sc
+                        if len(gt) == 0:
+                            continue
+                        dp, dr, vec = score(pred, gt)
+                        r_ = res[(s, e, lv, ma)]
+                        r_["P"].append(dp); r_["R"].append(dr); r_["V"].append(vec); r_["n"] += 1
+                        if cfg.save_png and (s, e, lv, ma) == combos[-1] and shown < 6:
+                            try:
+                                import matplotlib
+                                matplotlib.use("Agg")
+                                import matplotlib.pyplot as plt
+                                fig, ax = plt.subplots(figsize=(6, 6), facecolor="#101419")
+                                ax.set_facecolor("#101419"); ax.set_aspect("equal"); ax.invert_yaxis(); ax.axis("off")
+                                ax.scatter(gt[:, 0], gt[:, 1], s=1, c="white", label="target (curves2 type 0)")
+                                ax.scatter(pred[:, 0], pred[:, 1], s=1, c="#ff5555", label="mask contour")
+                                Path(cfg.save_png).parent.mkdir(parents=True, exist_ok=True)
+                                fig.savefig(f"{cfg.save_png}_{shown:02d}.png", dpi=150, facecolor=fig.get_facecolor())
+                                plt.close(fig)
+                                shown += 1
+                            except ImportError:
+                                cfg.save_png = ""
+    print("\nsigma  erode  level  min_area  views   P@1    R@1    F1@1   P@2    R@2    F1@2   median(R)  p90(R)  mean shift to target (px: x, y)")
+    for (s, e, lv, ma), r in res.items():
         if not r["P"]:
-            print(f"{s:<7} no scored views")
+            print(f"{s:<6} {e:<6} {lv:<6} {ma:<9} no scored views")
             continue
-        P, R = np.concatenate(r["P"]), np.concatenate(r["R"])
+        P, R, V = np.concatenate(r["P"]), np.concatenate(r["R"]), np.concatenate(r["V"])
         f = lambda px: (lambda p, q: (p, q, 2 * p * q / max(p + q, 1e-9)))(float((P <= px).mean()), float((R <= px).mean()))
         p1, r1, f1 = f(1.0)
         p2, r2, f2 = f(2.0)
-        print(f"{s:<7} {r['n']:<7} {p1:.3f}  {r1:.3f}  {f1:.3f}  {p2:.3f}  {r2:.3f}  {f2:.3f}  {np.median(R):<9.2f}  {np.quantile(R, 0.9):.2f}")
+        print(f"{s:<6} {e:<6} {lv:<6} {ma:<9} {r['n']:<7} {p1:.3f}  {r1:.3f}  {f1:.3f}  {p2:.3f}  {r2:.3f}  {f2:.3f}  {np.median(R):<9.2f}  {np.quantile(R, 0.9):<6.2f}  ({V[:, 0].mean():+.1f}, {V[:, 1].mean():+.1f})")
+    print("\nshare of contour points (precision side) and target points (recall side) within d px of the other set, 1024 px units; 1 working pixel = "
+          f"{1024 / cfg.resolution:.0f} px")
+    print("sigma  erode  level  min_area   side   <=1     <=2     <=3     <=4     <=6     <=8     <=12")
+    for (s, e, lv, ma), r in res.items():
+        if not r["P"]:
+            continue
+        for name, key in (("P", "P"), ("R", "R")):
+            X = np.concatenate(r[key])
+            print(f"{s:<6} {e:<6} {lv:<6} {ma:<9}  {name}      " + "  ".join(f"{float((X <= d).mean()):.3f}" for d in (1, 2, 3, 4, 6, 8, 12)))
     print("\nCompare F1@2 with val_f1_2_contour in the Fu8Curves log (slot silhouette).")
 
 
