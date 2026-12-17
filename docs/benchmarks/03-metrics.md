@@ -1,6 +1,6 @@
 ---
 title: Metric reference
-description: Definition, direction and unit of all 17 quality metrics, the timing figures and the scene stress test columns.
+description: Definition, direction and unit of the image and outline quality metrics, the timing figures and the scene stress test columns.
 ---
 
 # Metric reference
@@ -57,6 +57,18 @@ These look for the soft light a model tends to smear around an object's edge. Th
 | Glow, halo | 0 | Over background pixels with a foreground pixel within 5 pixels: predicted luminance at the background pixel minus ground-truth luminance at the nearest foreground pixel |
 | Contrast gain | 1 | Standard deviation of predicted luminance over the foreground divided by that of the ground truth: below 1 is flatter than the truth, above 1 is more contrasty |
 
+## Outline models
+
+For Fu7, Fu8 and Fu9. Distances are in pixels of a 256 px canvas. "Predicted" means the pixels of the model's drawn lines and "original" those of the original outline (see [methodology](02-methodology.md#outline-models)). A view with no original line is left empty; a view where the model draws nothing scores 0 on F1 and recall, and has no precision or distance.
+
+| Metric | Better | Definition |
+|---|---|---|
+| Line precision, 2 px | higher | Share of predicted pixels within 2 px of an original pixel |
+| Line recall, 2 px | higher | Share of original pixels within 2 px of a predicted pixel |
+| Line F1, 1 px and 2 px | higher | Harmonic mean of precision and recall at that tolerance |
+| Chamfer distance (px) | lower | Average of the two mean nearest-pixel distances (predicted to original, original to predicted) |
+| Hausdorff 95% (px) | lower | The larger of the two 95th percentile nearest-pixel distances |
+
 ## Performance figures
 
 | Figure | Meaning |
@@ -81,7 +93,7 @@ Per-stage GPU time in milliseconds, from a separate 100-frame profiling pass. Fo
 | network | The TensorRT engine |
 | compose | Panel layout and upscale into the output image |
 
-Curve models report `features` and `draw` where image models report `warp` and `compose`.
+Outline models report `features` and `draw` where image models report `warp` and `compose`.
 
 ## Scene stress test columns
 

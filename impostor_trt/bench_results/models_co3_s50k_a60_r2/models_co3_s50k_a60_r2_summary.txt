@@ -18,13 +18,13 @@ Glow core (signed, 0 best): 0.3364 (sd 0.3463)
 Glow rim (signed, 0 best): 0.2202 (sd 0.3452)
 Glow halo (signed, 0 best): -0.0486 (sd 0.3473)
 Contrast gain (1 best): 0.9050 (sd 0.3487)
-Throughput (FPS): 975
-Frame time, wall (ms): mean 1.025 | p50 1.020 | p95 1.054 | p99 1.076
-Frame time, GPU (ms): mean 0.950 | p50 0.948 | p95 0.966 | p99 0.996
-Latency, one frame (ms): mean 1.094 | p50 1.088 | p95 1.206 | p99 1.288
-Stage: view (ms): 0.013
-Stage: network (ms): 1.673
-Stage: compose (ms): 0.010
+Throughput (FPS): 1019
+Frame time, wall (ms): mean 0.982 | p50 0.975 | p95 1.024 | p99 1.113
+Frame time, GPU (ms): mean 0.902 | p50 0.897 | p95 0.928 | p99 1.020
+Latency, one frame (ms): mean 1.012 | p50 1.005 | p95 1.056 | p99 1.081
+Stage: view (ms): 0.021
+Stage: network (ms): 1.898
+Stage: compose (ms): 0.011
 GPU: NVIDIA GeForce RTX 5070 Laptop GPU
 TensorRT: 10.16.1
-GPU memory, whole device (used, total): 750 MiB, 8151 MiB
+GPU memory, whole device (used, total): 730 MiB, 8151 MiB

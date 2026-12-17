@@ -411,6 +411,11 @@ def main():
     arch = archs.detect_arch(sd)
     if arch is None:
         raise SystemExit(f"export_onnx: {ck_path.name} is not an ImpostorNet, TextureGeometryNet, signature Compositor or Fu7Net checkpoint")
+    if arch == "fu9":
+        # Fu9 silmask: an image network for the silhouette only; its own exporter (ONNX + meta)
+        import export_fu9
+        calib0 = Path(a.calib_dir) if a.calib_dir else next((c for c in (ck_path.parent / "calib_cache", PROJECT / "runs" / "impostor" / "calib_cache") if c.exists()), None)
+        return export_fu9.run(a, ck_path, ck, sd, cfg, split_labels(calib0, cfg) if calib0 else {}, calib0)
     if arch == "fu8":
         # Fu8Curves = Fu7Functest's points + a set decoder that emits B-spline curve slots: its own exporter (ONNX + meta + the same baked points)
         import export_fu8

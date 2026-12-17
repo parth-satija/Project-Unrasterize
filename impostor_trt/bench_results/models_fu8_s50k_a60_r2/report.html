@@ -1,17 +1,23 @@
 <meta charset='utf-8'><style>body{background:#111;color:#eee;font-family:sans-serif}img{max-width:100%}</style><h1>models_fu8_s50k_a60_r2</h1><p>One held-out and one trained asset only.</p><pre>Checkpoint: D:\project\models\fu8_s50k_a60_r2.pt | fu8_s50k_a60_r2.pt | Fu8Curves (curves) | ema fp16 | K=3 | step 50000 | best val PSNR ?
 
 == 256 px ==
-Throughput (FPS): 2249
-Frame time, wall (ms): mean 0.445 | p50 0.438 | p95 0.473 | p99 0.510
-Frame time, GPU (ms): mean 0.372 | p50 0.369 | p95 0.389 | p99 0.409
-Latency, one frame (ms): mean 0.485 | p50 0.482 | p95 0.509 | p99 0.524
-Stage: clear (ms): 0.022
-Stage: splat (ms): 0.011
-Stage: close (ms): 0.023
-Stage: features (ms): 0.018
-Stage: network (ms): 0.513
-Stage: draw (ms): 0.154
+Line F1 within 1 px (up): 0.7047 (sd 0.1282)
+Line F1 within 2 px (up): 0.7961 (sd 0.1003)
+Line precision, 2 px (up): 0.7670 (sd 0.0786)
+Line recall, 2 px (up): 0.8369 (sd 0.1494)
+Line chamfer distance (px, down): 1.3862 (sd 0.5133)
+Line Hausdorff 95% (px, down): 9.9878 (sd 3.2640)
+Throughput (FPS): 2208
+Frame time, wall (ms): mean 0.453 | p50 0.448 | p95 0.461 | p99 0.519
+Frame time, GPU (ms): mean 0.377 | p50 0.374 | p95 0.382 | p99 0.405
+Latency, one frame (ms): mean 0.481 | p50 0.478 | p95 0.499 | p99 0.517
+Stage: clear (ms): 0.023
+Stage: splat (ms): 0.012
+Stage: close (ms): 0.094
+Stage: features (ms): 0.016
+Stage: network (ms): 0.708
+Stage: draw (ms): 0.160
 GPU: NVIDIA GeForce RTX 5070 Laptop GPU
 TensorRT: 10.16.1
-GPU memory, whole device (used, total): 645 MiB, 8151 MiB
-</pre>
+GPU memory, whole device (used, total): 628 MiB, 8151 MiB
+</pre><h2>asset1 at 256px (train)</h2><h4>best (view 28)</h4><img src='sheets/asset1_256_best.png'><h4>median (view 57)</h4><img src='sheets/asset1_256_median.png'><h4>worst (view 2)</h4><img src='sheets/asset1_256_worst.png'><p><a href='videos/asset1_256.mp4'>video across all views</a></p><h2>asset21 at 256px (VAL)</h2><h4>best (view 72)</h4><img src='sheets/asset21_256_best.png'><h4>median (view 101)</h4><img src='sheets/asset21_256_median.png'><h4>worst (view 1)</h4><img src='sheets/asset21_256_worst.png'><p><a href='videos/asset21_256.mp4'>video across all views</a></p>

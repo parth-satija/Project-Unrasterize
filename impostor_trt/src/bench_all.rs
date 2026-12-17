@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// (key, label). "up" / "down" in the label says which direction is better.
-pub const QUALITY: [(&str, &str); 17] = [
+pub const QUALITY: [(&str, &str); 23] = [
     ("psnr", "PSNR, composited (dB, up)"),
     ("psnr_fg", "PSNR, foreground (dB, up)"),
     ("ssim", "SSIM (up)"),
@@ -30,7 +30,17 @@ pub const QUALITY: [(&str, &str); 17] = [
     ("glow_rim", "Glow rim (signed, 0 best)"),
     ("glow_halo", "Glow halo (signed, 0 best)"),
     ("glow_gain", "Contrast gain (1 best)"),
+    // curve / outline models (Fu7, Fu8, Fu9): drawn lines against the drawn original, distances in px of a 256 px canvas
+    ("line_f1_1", "Line F1 within 1 px (up)"),
+    ("line_f1_2", "Line F1 within 2 px (up)"),
+    ("line_prec_2", "Line precision, 2 px (up)"),
+    ("line_rec_2", "Line recall, 2 px (up)"),
+    ("line_chamfer", "Line chamfer distance (px, down)"),
+    ("line_hd95", "Line Hausdorff 95% (px, down)"),
 ];
+/// canvas size the curve models are rendered at for metrics and images
+const CURVE_TILE: usize = 384;
+const CURVE_Q: usize = 17;
 const NQ: usize = QUALITY.len();
 const LPIPS: usize = 3;
 
@@ -132,7 +142,7 @@ impl Run {
         let queue: VecDeque<Item> = res_list.iter().flat_map(|&res| assets.iter().map(move |&asset| Item { res, asset })).collect();
         let saved = Saved { asset: s.asset_idx, res: s.pipe.res, crop: s.crop, loosen: s.loosen };
         let total = queue.len();
-        let quality = !s.meta.is_fu7();
+        let quality = true;
         let visuals = opts.visuals.clone();
         Ok(Self { visuals, opts, queue, views: VecDeque::new(), cur: None, saved, perf_done: Vec::new(), done: 0, total, rows: Vec::new(), perf: Vec::new(), lpips_data: Vec::new(), quality, started: Instant::now() })
     }
@@ -168,7 +178,13 @@ impl Run {
         match self.views.pop_front().filter(|_| self.quality) {
             Some(t) => {
                 let fp = s.eval_view(t)?;
-                let m = self.measure(s, t, &fp)?;
+                let m = if s.meta.is_fu7() {
+                    let m = self.measure_curves(s, t, &fp);
+                    s.relayout()?; // give the viewer its panel layout back, also after an error
+                    m?
+                } else {
+                    self.measure(s, t, &fp)?
+                };
                 self.rows.push(Row { res, asset: s.host.name.clone(), view: s.host.ids[t] as i64, m });
                 Ok(false)
             }
@@ -192,6 +208,41 @@ impl Run {
 
     pub fn take_lpips(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.lpips_data)
+    }
+
+    /// Fu7 / Fu8 / Fu9: render the viewer's own canvases (model, original, compare, error) and compare the lines.
+    fn measure_curves(&mut self, s: &mut Session, t: usize, fp: &FrameParams) -> Result<[f64; NQ]> {
+        let n = CURVE_TILE;
+        s.pipe.set_display(DispCfg { cols: 1, rows: 1, tile: n as u32, smooth: false })?;
+        let count = if self.opts.visuals.is_some() { 4 } else { 2 };
+        let mut imgs: Vec<Vec<u32>> = Vec::with_capacity(count);
+        for src in 0..count {
+            let mut p = *fp;
+            p.src = src as i32;
+            p.chan = 0;
+            s.pipe.submit(&p, 0)?;
+            imgs.push(s.pipe.wait(0)?.pixels.to_vec());
+        }
+        let lines = |img: &[u32]| -> Vec<bool> {
+            img.iter().map(|&c| [(16i32, 16), (8, 20), (0, 24)].iter().map(|&(sh, bg)| (((c >> sh) & 255) as i32 - bg).abs()).sum::<i32>() > 90).collect()
+        };
+        let (pred, gt) = (lines(&imgs[0]), lines(&imgs[1]));
+        let m = line_metrics(&pred, &gt, n);
+
+        if let Some(dir) = &self.opts.visuals {
+            let split = s.meta.split.get(&s.host.name).map_or("TRAIN", |x| x.as_str());
+            let f1 = if m[CURVE_Q + 1].is_finite() { m[CURVE_Q + 1] } else { 0.0 };
+            let head = serde_json::json!({"asset": s.host.name, "view": s.host.ids[t] as i64, "res": s.pipe.res, "split": split, "kind": "curves", "size": n, "f1": f1}).to_string();
+            let mut rec = (head.len() as u32).to_le_bytes().to_vec();
+            rec.extend_from_slice(head.as_bytes());
+            for img in &imgs {
+                for &c in img {
+                    rec.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+                }
+            }
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join("raw.bin"))?.write_all(&rec)?;
+        }
+        Ok(m)
     }
 
     fn measure(&mut self, s: &mut Session, t: usize, fp: &FrameParams) -> Result<[f64; NQ]> {
@@ -302,6 +353,76 @@ impl Run {
         }
         Ok(m)
     }
+}
+
+/// Squared Euclidean distance of every pixel to the nearest set pixel (Felzenszwalb, rows then columns).
+fn edt(mask: &[bool], n: usize) -> Vec<f64> {
+    let mut d: Vec<f64> = mask.iter().map(|&m| if m { 0.0 } else { 1e12 }).collect();
+    let (mut f, mut v, mut z) = (vec![0.0f64; n], vec![0usize; n], vec![0.0f64; n + 1]);
+    for pass in 0..2 {
+        for line in 0..n {
+            let at = |i: usize| if pass == 0 { line * n + i } else { i * n + line };
+            for i in 0..n {
+                f[i] = d[at(i)];
+            }
+            let mut k = 0;
+            v[0] = 0;
+            z[0] = f64::NEG_INFINITY;
+            z[1] = f64::INFINITY;
+            for q in 1..n {
+                let cross = |p: usize| ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * q as f64 - 2.0 * p as f64);
+                let mut x = cross(v[k]);
+                while x <= z[k] {
+                    k -= 1;
+                    x = cross(v[k]);
+                }
+                k += 1;
+                v[k] = q;
+                z[k] = x;
+                z[k + 1] = f64::INFINITY;
+            }
+            k = 0;
+            for q in 0..n {
+                while z[k + 1] < q as f64 {
+                    k += 1;
+                }
+                let dx = q as f64 - v[k] as f64;
+                d[at(q)] = dx * dx + f[v[k]];
+            }
+        }
+    }
+    d
+}
+
+/// The curve-model entries of the metric row; every other entry stays NaN.
+fn line_metrics(pred: &[bool], gt: &[bool], n: usize) -> [f64; NQ] {
+    let mut m = [f64::NAN; NQ];
+    let (np, ng) = (pred.iter().filter(|x| **x).count(), gt.iter().filter(|x| **x).count());
+    if ng == 0 {
+        return m; // nothing to compare against
+    }
+    if np == 0 {
+        (m[CURVE_Q], m[CURVE_Q + 1], m[CURVE_Q + 3]) = (0.0, 0.0, 0.0);
+        return m;
+    }
+    let unit = n as f64 / 256.0;
+    let near = |from: &[bool], to: Vec<f64>| -> Vec<f64> {
+        let mut v: Vec<f64> = from.iter().zip(to).filter(|(f, _)| **f).map(|(_, d)| d.sqrt() / unit).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let (p, g) = (near(pred, edt(gt, n)), near(gt, edt(pred, n)));
+    let within = |v: &[f64], tol: f64| v.iter().filter(|d| **d <= tol).count() as f64 / v.len() as f64;
+    let f1 = |a: f64, b: f64| if a + b > 0.0 { 2.0 * a * b / (a + b) } else { 0.0 };
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let q95 = |v: &[f64]| v[((v.len() - 1) as f64 * 0.95).round() as usize];
+    m[CURVE_Q] = f1(within(&p, 1.0), within(&g, 1.0));
+    m[CURVE_Q + 1] = f1(within(&p, 2.0), within(&g, 2.0));
+    m[CURVE_Q + 2] = within(&p, 2.0);
+    m[CURVE_Q + 3] = within(&g, 2.0);
+    m[CURVE_Q + 4] = 0.5 * (mean(&p) + mean(&g));
+    m[CURVE_Q + 5] = q95(&p).max(q95(&g));
+    m
 }
 
 struct Gt {

@@ -1289,4 +1289,143 @@ __global__ void k_fu8_curve_draw(const float* P, const u16* pres, const u16* ys,
     fu8_seg(disp, T, ax, ay, bx, by, link, ty == 0 ? lw : 0.75f * lw, fu7_rgb(ty), fu7_prio(ty));
 }
 
+// ------------------------------------------------------------------------------------------------------------
+// FU9 SILMASK (train_silmask.py; see pipeline/fu9.rs). Port of build_x: z holds the K hole-closed source layers.
+// ------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ bool fu9_hit(u32 v) { return v != INF_BITS && __uint_as_float(v) > 0.f && __uint_as_float(v) < 1e6f; }
+
+// channels 0..5 of x [7][HW] and the eroded mask (min over the in-bounds neighbourhood, like -max_pool2d(-mask))
+__global__ void k_fu9_input(const u32* z, u16* x, float* ero, int K, int W, int erode) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    int HW = W * W;
+    if (p >= HW) return;
+    float best = 3.4e38f, count = 0.f;
+    for (int k = 0; k < K; k++) {
+        u32 v = z[(size_t)k * HW + p];
+        bool h = fu9_hit(v);
+        x[(size_t)(2 + k) * HW + p] = f2h(h ? 1.f : 0.f);
+        if (h) { best = fminf(best, __uint_as_float(v)); count += 1.f; }
+    }
+    bool valid = count > 0.f;
+    x[p] = f2h(valid ? 1.f : 0.f);
+    x[(size_t)HW + p] = f2h(valid ? best - 2.5f : 0.f);
+    x[(size_t)5 * HW + p] = f2h(count / (float)K);
+    int px = p % W, py = p / W;
+    float e = 1.f;
+    for (int y = max(py - erode, 0); y <= min(py + erode, W - 1) && e > 0.f; y++) {
+        for (int xx = max(px - erode, 0); xx <= min(px + erode, W - 1); xx++) {
+            bool any = false;
+            for (int k = 0; k < K; k++) any = any || fu9_hit(z[(size_t)k * HW + y * W + xx]);
+            if (!any) { e = 0.f; break; }
+        }
+    }
+    ero[p] = e;
+}
+
+// channel 6: Gaussian blur with replicate padding (the 2D form of ref_silhouette_msq.gaussian_blur)
+__global__ void k_fu9_blur(const float* ero, u16* x, int W, float sigma) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    int HW = W * W;
+    if (p >= HW) return;
+    float v = ero[p];
+    if (sigma > 0.f) {
+        int r = max(1, (int)ceilf(3.f * sigma));
+        int px = p % W, py = p / W;
+        float sum = 0.f, wsum = 0.f;
+        for (int dy = -r; dy <= r; dy++) {
+            int yy = min(max(py + dy, 0), W - 1);
+            for (int dx = -r; dx <= r; dx++) {
+                int xx = min(max(px + dx, 0), W - 1);
+                float w = expf(-0.5f * (float)(dx * dx + dy * dy) / (sigma * sigma));
+                sum += w * ero[yy * W + xx];
+                wsum += w;
+            }
+        }
+        v = sum / wsum;
+    }
+    x[(size_t)6 * HW + p] = f2h(v);
+}
+
+// The field whose zero level is an outline, at pixel-centre position (sx, sy). kind: 0 = logits, 1 = baseline (channel - level),
+// 2 = original mask of a dataset view (depth > 0)
+__device__ float fu9_field(const u16* src, int kind, float level, int W, float sx, float sy) {
+    sx = clampf(sx, 0.f, (float)(W - 1));
+    sy = clampf(sy, 0.f, (float)(W - 1));
+    int x0 = min((int)floorf(sx), W - 2), y0 = min((int)floorf(sy), W - 2);
+    float ax = sx - (float)x0, ay = sy - (float)y0;
+    float v[4];
+    for (int i = 0; i < 4; i++) {
+        float h = h2f(src[(y0 + (i >> 1)) * W + x0 + (i & 1)]);
+        v[i] = kind == 2 ? (h > 0.f ? 0.5f : -0.5f) : h - level;
+    }
+    float top = v[0] + (v[1] - v[0]) * ax, bot = v[2] + (v[3] - v[2]) * ax;
+    return top + (bot - top) * ay;
+}
+
+// anti-aliased coverage of the zero contour with half width r (display pixels); step = source pixels per display pixel
+__device__ float fu9_line(const u16* src, int kind, float level, int W, float sx, float sy, float step, float r) {
+    float v = fu9_field(src, kind, level, W, sx, sy);
+    float gx = fu9_field(src, kind, level, W, sx + 0.5f, sy) - fu9_field(src, kind, level, W, sx - 0.5f, sy);
+    float gy = fu9_field(src, kind, level, W, sx, sy + 0.5f) - fu9_field(src, kind, level, W, sx, sy - 0.5f);
+    float g = sqrtf(gx * gx + gy * gy) * step;
+    if (!(g > 1e-6f)) return 0.f;
+    return clampf(r + 0.5f - fabsf(v) / g, 0.f, 1.f);
+}
+
+// does the outline pass within `rad` source pixels of (sx, sy)?
+__device__ bool fu9_near(const u16* src, int kind, int W, float sx, float sy, float rad) {
+    bool in = false, out = false;
+    for (int i = 0; i < 9; i++) {
+        float v = fu9_field(src, kind, 0.f, W, sx + (float)(i % 3 - 1) * rad, sy + (float)(i / 3 - 1) * rad);
+        in = in || v >= 0.f;
+        out = out || v < 0.f;
+    }
+    return in && out;
+}
+
+__device__ __forceinline__ u32 fu9_blend(u32 a, u32 b, float t) {
+    u32 o = 0;
+    for (int s = 0; s <= 16; s += 8) {
+        float ca = (float)((a >> s) & 255u), cb = (float)((b >> s) & 255u);
+        o |= (u32)(ca + (cb - ca) * t + 0.5f) << s;
+    }
+    return o;
+}
+
+// one thread per display pixel. P_SRC: 0 model | 1 original | 2 compare (original green under model) | 3 error (model red where no
+// original outline is near, else dim green; missed original blue). P_CHAN: 2 = step 1 baseline only, 3 = baseline (magenta) under model.
+// The canvas shows the central P_REL part of the full frame.
+__global__ void k_fu9_draw(const float* P, const u16* x, const u16* logits, const u16* depth16, u32* disp, int W, int T, float level,
+                           float lw) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * T) return;
+    int src = (int)P[P_SRC], mode = (int)P[P_CHAN];
+    float rel = P[P_REL];
+    float sx = (((float)(i % T) + 0.5f) / (float)T * 2.f - 1.f) * rel;
+    float sy = (((float)(i / T) + 0.5f) / (float)T * 2.f - 1.f) * rel;
+    sx = (sx + 1.f) * 0.5f * (float)W - 0.5f;
+    sy = (sy + 1.f) * 0.5f * (float)W - 0.5f;
+    float step = rel * (float)W / (float)T;
+    const u16* gt = depth16 + (size_t)max((int)P[P_VIEW_T], 0) * W * W;
+    const u16* base = x + (size_t)6 * W * W;
+    const u16* model = mode == 2 ? base : logits;
+    int kind = mode == 2 ? 1 : 0;
+    float lv = mode == 2 ? level : 0.f;
+    u32 c = 0x101418u;
+    if (src == 1) {
+        c = fu9_blend(c, 0xF2F4F8u, fu9_line(gt, 2, 0.f, W, sx, sy, step, lw));
+    } else if (src == 3) {
+        float tol = 0.008f * (float)T * step;       // ~0.8% of the canvas, in source pixels
+        float m = fu9_line(logits, 0, 0.f, W, sx, sy, step, lw);
+        float g = fu9_line(gt, 2, 0.f, W, sx, sy, step, lw);
+        if (g > 0.f && !fu9_near(logits, 0, W, sx, sy, tol)) c = fu9_blend(c, 0x3B82F6u, g);
+        if (m > 0.f) c = fu9_blend(c, fu9_near(gt, 2, W, sx, sy, tol) ? 0x2E7D5Bu : 0xFF3B30u, m);
+    } else {
+        if (src == 2) c = fu9_blend(c, 0x3DDC84u, fu9_line(gt, 2, 0.f, W, sx, sy, step, lw));
+        if (mode == 3) c = fu9_blend(c, 0xB0407Cu, fu9_line(base, 1, level, W, sx, sy, step, lw));
+        c = fu9_blend(c, 0xF2F4F8u, fu9_line(model, kind, lv, W, sx, sy, step, src == 2 ? 0.7f * lw : lw));
+    }
+    disp[i] = c;
+}
+
 }  // extern "C"

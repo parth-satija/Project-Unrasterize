@@ -189,7 +189,7 @@ impl CkptInfo {
     }
     /// Fu7Functest / Fu8Curves: curve points in, kept curves out (drawn as an outline / silhouette); fixed resolution, K = 3, no scene mode
     pub fn is_fu7(&self) -> bool {
-        self.arch == "fu7" || self.arch == "fu8"
+        self.arch == "fu7" || self.arch == "fu8" || self.arch == "fu9" // fu9 (silmask) behaves like them in the GUI
     }
     pub fn arch_name(&self) -> &str {
         match self.arch.as_str() {
@@ -197,6 +197,7 @@ impl CkptInfo {
             "signature" => "Asset Signature",
             "fu7" => "Fu7Functest (curves)",
             "fu8" => "Fu8Curves (curves)",
+            "fu9" => "Fu9 Silmask (outline)",
             _ => "Impostor U-Net",
         }
     }

@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub mod fu7;
+pub mod fu9;
 pub mod scene_gpu;
 pub mod sr_backend;
 
@@ -84,6 +85,9 @@ pub struct Meta {
     /// (Fu8Curves adds the curve-slot sizes `n_sil`, `n_int`, `samples`; both models share this section)
     #[serde(default)]
     pub fu7: Option<fu7::Fu7Meta>,
+    /// Fu9 silmask (arch "fu9"): the step 1 baseline settings the input channels are built with
+    #[serde(default)]
+    pub fu9: Option<fu9::Fu9Meta>,
 }
 
 fn default_arch() -> String {
@@ -100,6 +104,7 @@ impl Meta {
             "signature" => "Asset Signature",
             "fu7" => "Fu7Functest (curves)",
             "fu8" => "Fu8Curves (curves)",
+            "fu9" => "Fu9 Silmask (outline)",
             _ => "Impostor U-Net",
         }
     }
@@ -111,7 +116,12 @@ impl Meta {
     /// returns a keep/drop gate and an offset per point (Fu8Curves also curve slots); the viewer draws the kept curves as an outline / silhouette.
     /// No colours, no normals. Both share the point files, the feature kernel, the display modes and the session / GUI behaviour.
     pub fn is_fu7(&self) -> bool {
-        self.arch == "fu7" || self.arch == "fu8"
+        self.arch == "fu7" || self.arch == "fu8" || self.is_fu9()
+    }
+    /// Fu9 silmask: an image network that only outputs the silhouette. It counts as `is_fu7()` ("draws outlines, no colours") for the
+    /// viewer, session and GUI, but has no point files; the pipeline runs it through `fu9::Fu9Gpu`.
+    pub fn is_fu9(&self) -> bool {
+        self.arch == "fu9"
     }
     /// Fu8Curves: Fu7Functest's outputs plus B-spline curve slots for the contours (closed loops) and the interior curves
     pub fn is_fu8(&self) -> bool {
@@ -325,6 +335,8 @@ pub struct Pipeline {
     sigs: HashMap<String, Vec<u16>>,
     /// Fu7Functest: curve-point buffers, feature / draw kernels (None for every other model)
     fu7: Option<fu7::Fu7Gpu>,
+    /// Fu9 silmask: input / logit buffers and kernels (None for every other model)
+    fu9: Option<fu9::Fu9Gpu>,
     engines: HashMap<usize, EngineSlot>,
     hole_iters: usize,
     finalized: bool,
@@ -429,7 +441,16 @@ impl Pipeline {
         let f_d0half = f("k_d0_to_half")?;
         let f_viewvec = f("k_view_vec")?;
         let scene = scene_gpu::SceneGpu::new(&stream, &module)?;
-        let fu7 = if meta.is_fu7() {
+        let fu9 = if meta.is_fu9() {
+            let fm = meta.fu9.as_ref().ok_or_else(|| anyhow!("the meta file says arch 'fu9' but has no `fu9` section; re-export the checkpoint with tools/export_fu9.py"))?;
+            if meta.dynamic || engines.iter().any(|(r, _)| *r != src_res) {
+                bail!("Fu9 silmask runs at the source resolution {src_res}px only");
+            }
+            Some(fu9::Fu9Gpu::new(&stream, &module, fm, k, src_res)?)
+        } else {
+            None
+        };
+        let fu7 = if meta.is_fu7() && !meta.is_fu9() {
             let fm = meta.fu7.as_ref().ok_or_else(|| anyhow!("the meta file says arch '{}' but has no `fu7` section; re-export the checkpoint with tools/export_fu7.py / export_fu8.py", meta.arch))?;
             if meta.dynamic {
                 bail!("Fu7Functest / Fu8Curves have no dynamic-resolution engine");
@@ -492,7 +513,7 @@ impl Pipeline {
             focal_s: ((src_res as f64 / 2.0) / h_full) as f32,
             h_full: h_full as f32,
             bg: [meta.bg[0] as f32, meta.bg[1] as f32, meta.bg[2] as f32],
-            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs, fu7,
+            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs, fu7, fu9,
             engines: engines.iter().map(|(r, p)| (*r, EngineSlot { path: p.clone(), eng: None })).collect(),
             hole_iters: 2, finalized: false,
             dyn_range: if meta.dynamic && meta.res_max > 0 { Some((meta.res_min.max(16), meta.res_max)) } else { None },
@@ -540,9 +561,9 @@ impl Pipeline {
         }
         !self.sig_mode || self.sigs.contains_key(name)
     }
-    /// Fu7Functest: the viewer draws curves, not pixels
+    /// Fu7Functest / Fu8Curves / Fu9: the viewer draws curves, not pixels
     pub fn is_fu7(&self) -> bool {
-        self.fu7.is_some()
+        self.fu7.is_some() || self.fu9.is_some()
     }
     /// Model 3 (signature): decode-only engine, no warp stages
     pub fn is_signature(&self) -> bool {
@@ -577,6 +598,16 @@ impl Pipeline {
             f.check_and_bind(&engine, &slot.path)?;
             if fresh {
                 println!("[engine] loaded {} (Fu7Functest, {} points per frame)", slot.path.display(), f.n_points());
+            }
+            if let Some(s) = self.engines.get_mut(&res) {
+                s.eng = Some(engine);
+            }
+            return Ok(());
+        }
+        if let Some(f) = &self.fu9 {
+            f.check_and_bind(&engine, &slot.path)?;
+            if fresh {
+                println!("[engine] loaded {} (Fu9 silmask, {res}px)", slot.path.display());
             }
             if let Some(s) = self.engines.get_mut(&res) {
                 s.eng = Some(engine);
@@ -727,6 +758,21 @@ impl Pipeline {
             unsafe { b.launch(cfg1d(hw_s, k))? };
         }
         mark("splat")?;
+        if let Some(f9) = &self.fu9 {
+            // Fu9: the network needs every source mask, so each layer is hole-closed on its own (no fused min pass)
+            let (mut cur, mut other) = (p.zbuf, p.zbuf2);
+            for _ in 0..self.hole_iters.max(2) {
+                let mut b = st.launch_builder(&self.f_close);
+                b.arg(&cur).arg(&other).arg(&kk).arg(&wt).arg(&wt);
+                unsafe { b.launch(cfg1d(hw_t, k))? };
+                std::mem::swap(&mut cur, &mut other);
+            }
+            mark("close")?;
+            f9.inputs(st, cur, k)?;
+            mark("features")?;
+            self.engine()?.enqueue(self.cu() as *mut c_void)?;
+            return mark("network");
+        }
         // hole closing: (iters - 1) ping-pong passes, then the last pass fused with the min over the K views
         let mut cur = p.zbuf;
         let mut other = p.zbuf2;
@@ -774,6 +820,10 @@ impl Pipeline {
     }
 
     fn run_compose(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+        if let Some(f9) = &self.fu9 {
+            f9.draw(&self.stream, self.p.params, self.p.depth16, self.p.disp, self.disp_cfg.size().0 as usize)?;
+            return mark("draw");
+        }
         if let Some(fu) = &self.fu7 {
             // the curves on a dark canvas: one square tile (the session forces a 1 x 1 layout for this model)
             fu.draw(&self.stream, self.p.params, self.p.disp, self.disp_cfg.size().0 as usize, self.h_full)?;

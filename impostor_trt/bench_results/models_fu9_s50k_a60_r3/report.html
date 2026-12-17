@@ -1,0 +1,23 @@
+<meta charset='utf-8'><style>body{background:#111;color:#eee;font-family:sans-serif}img{max-width:100%}</style><h1>models_fu9_s50k_a60_r3</h1><p>One held-out and one trained asset only.</p><pre>Checkpoint: D:\project\models\fu9_s50k_a60_r3.pt | fu9_s50k_a60_r3.pt | Fu9 Silmask (outline) | ema fp16 | K=3 | step 50000 | best val PSNR ?
+
+== 256 px ==
+Line F1 within 1 px (up): 0.9541 (sd 0.0206)
+Line F1 within 2 px (up): 0.9852 (sd 0.0160)
+Line precision, 2 px (up): 0.9977 (sd 0.0077)
+Line recall, 2 px (up): 0.9734 (sd 0.0305)
+Line chamfer distance (px, down): 0.3198 (sd 0.1468)
+Line Hausdorff 95% (px, down): 2.3790 (sd 2.6873)
+Throughput (FPS): 3295
+Frame time, wall (ms): mean 0.303 | p50 0.301 | p95 0.315 | p99 0.400
+Frame time, GPU (ms): mean 0.170 | p50 0.168 | p95 0.175 | p99 0.217
+Latency, one frame (ms): mean 0.355 | p50 0.354 | p95 0.366 | p99 0.371
+Stage: clear (ms): 0.017
+Stage: splat (ms): 0.021
+Stage: close (ms): 0.020
+Stage: features (ms): 0.037
+Stage: network (ms): 0.210
+Stage: draw (ms): 0.014
+GPU: NVIDIA GeForce RTX 5070 Laptop GPU
+TensorRT: 10.16.1
+GPU memory, whole device (used, total): 560 MiB, 8151 MiB
+</pre><h2>asset1 at 256px (train)</h2><h4>best (view 2)</h4><img src='sheets/asset1_256_best.png'><h4>median (view 67)</h4><img src='sheets/asset1_256_median.png'><h4>worst (view 27)</h4><img src='sheets/asset1_256_worst.png'><p><a href='videos/asset1_256.mp4'>video across all views</a></p><h2>asset17 at 256px (VAL)</h2><h4>best (view 4)</h4><img src='sheets/asset17_256_best.png'><h4>median (view 53)</h4><img src='sheets/asset17_256_median.png'><h4>worst (view 117)</h4><img src='sheets/asset17_256_worst.png'><p><a href='videos/asset17_256.mp4'>video across all views</a></p>

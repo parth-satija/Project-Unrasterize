@@ -26,9 +26,9 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]            # D:\project
-ARCHS = ("impostor", "texgeo", "signature", "fu7", "fu8")
+ARCHS = ("impostor", "texgeo", "signature", "fu7", "fu8", "fu9")
 ARCH_LABEL = {"impostor": "Impostor U-Net", "texgeo": "Texture + Geometry", "signature": "Asset Signature", "fu7": "Fu7Functest (curves)",
-              "fu8": "Fu8Curves (curves)"}
+              "fu8": "Fu8Curves (curves)", "fu9": "Fu9 Silmask (outline)"}
 VIEW_DIM = 16                                            # viewpoint vector of the signature model (train_..._signature.VIEW_DIM)
 
 
@@ -52,6 +52,9 @@ def detect_arch(sd):
     # which no other family has (texgeo's view embedding is `view.mlp.0`)
     if {"mlp.0.weight", "mlp.2.weight", "conv.0.weight", "head.0.weight", "head.2.weight"} <= keys:
         return "fu7"
+    # Fu9 silmask (train_silmask.SilMaskNet): the thin full-resolution branch is unique to it
+    if {"in0.0.weight", "u0.0.weight", "full.0.weight", "full_out.weight", "head.weight"} <= keys:
+        return "fu9"
     return None
 
 
@@ -64,6 +67,9 @@ def _count_keys(sd, pattern):
 def shapes_of(arch, sd):
     """Constructor arguments recovered from the weights themselves (do not trust args stored in the checkpoint)."""
     shp = lambda k: tuple(sd[k].shape)
+    if arch == "fu9":
+        w = (int(shp("in0.0.weight")[0]), int(shp("d1.0.weight")[0]), int(shp("d2.0.weight")[0]))
+        return dict(base=w[0], widths=w, full_ch=int(shp("full.0.weight")[0]), fast=False)
     if arch == "fu7":
         # the coarse grid size and max_off are not recoverable from the weights (the convs are size-agnostic): they come from the stored args
         return dict(base=int(shp("mlp.0.weight")[0]), f_in=int(shp("mlp.0.weight")[1]), fast=False)
@@ -136,6 +142,10 @@ def fu7_module():
 
 def fu8_module():
     return _import("train_fu8curves")
+
+
+def silmask_module():
+    return _import("train_silmask")
 
 
 def build_net(arch, sd):

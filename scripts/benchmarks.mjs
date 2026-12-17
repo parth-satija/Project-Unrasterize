@@ -43,6 +43,12 @@ const Q = [
   ['glow_rim', 'Glow rim (signed, 0 best)', 'Glow, rim', '', 'zero', 4, 'Glow'],
   ['glow_halo', 'Glow halo (signed, 0 best)', 'Glow, halo', '', 'zero', 4, 'Glow'],
   ['glow_gain', 'Contrast gain (1 best)', 'Contrast gain', '', 'one', 4, 'Glow'],
+  ['line_f1_1', 'Line F1 within 1 px (up)', 'Line F1, 1 px', '', 'up', 4, 'Outline'],
+  ['line_f1_2', 'Line F1 within 2 px (up)', 'Line F1, 2 px', '', 'up', 4, 'Outline'],
+  ['line_prec_2', 'Line precision, 2 px (up)', 'Line precision, 2 px', '', 'up', 4, 'Outline'],
+  ['line_rec_2', 'Line recall, 2 px (up)', 'Line recall, 2 px', '', 'up', 4, 'Outline'],
+  ['line_chamfer', 'Line chamfer distance (px, down)', 'Chamfer distance', 'px', 'down', 3, 'Outline'],
+  ['line_hd95', 'Line Hausdorff 95% (px, down)', 'Hausdorff 95%', 'px', 'down', 3, 'Outline'],
 ].map(([key, sum, name, unit, dir, dec, grp]) => ({ key, sum, name, unit, dir, dec, grp }));
 const QBY = Object.fromEntries(Q.map((q) => [q.key, q]));
 const QBYSUM = Object.fromEntries(Q.map((q) => [q.sum, q]));
@@ -202,6 +208,8 @@ async function loadRun(dir, folder) {
     info: sum.info, sections: sum.sections.sort((a, b) => a.res - b.res), rows, scene, report, splits,
     topRes: Math.max(...sum.sections.map((s) => s.res)),
     hasQuality: sum.sections.some((s) => Object.keys(s.quality).length > 0),
+    // Fu7 / Fu8 / Fu9 draw outlines: line metrics and pre-drawn canvases instead of image metrics
+    curves: sum.sections.some((s) => Object.keys(s.quality).some((k) => k.startsWith('line_'))),
   };
 }
 
@@ -411,6 +419,8 @@ function renderRun(run, copied, ctx) {
   if (top.mem) cardsList.push({ value: `${top.mem.used} MiB`, label: 'GPU memory in use', sub: `of ${top.mem.total} MiB` });
   if (run.hasQuality) {
     const q = top.quality;
+    if (q.line_f1_2) cardsList.push({ value: num(q.line_f1_2.mean, 3), label: 'Line F1, 2 px', sub: `sd ${num(q.line_f1_2.sd, 3)}` });
+    if (q.line_chamfer) cardsList.push({ value: `${num(q.line_chamfer.mean, 2)} px`, label: 'Chamfer distance (lower is better)', sub: `sd ${num(q.line_chamfer.sd, 2)}` });
     if (q.psnr) cardsList.push({ value: `${num(q.psnr.mean, 2)} dB`, label: 'PSNR, composited', sub: `sd ${num(q.psnr.sd, 2)}` });
     if (q.ssim) cardsList.push({ value: num(q.ssim.mean, 3), label: 'SSIM', sub: `sd ${num(q.ssim.sd, 3)}` });
     if (q.lpips) cardsList.push({ value: num(q.lpips.mean, 3), label: 'LPIPS (lower is better)', sub: `sd ${num(q.lpips.sd, 3)}` });
@@ -434,12 +444,13 @@ function renderRun(run, copied, ctx) {
       rows.push([`${g}${q.name}${q.unit ? ` (${q.unit})` : ''}`, DIR[q.dir], ...run.sections.map((s) => fq(q, s.quality[q.key]))]);
     }
     L.push(table(head, rows, ['l', 'l', ...resList.map(() => 'r')]));
-    if (!run.sections.some((s) => s.quality.lpips)) L.push('', '> [!TIP]', '> LPIPS is missing from this run: it needs `pip install lpips` in the Python environment the engine uses.');
-    L.push('', '> [!NOTE]', '> Depth comes from the network when the engine has a depth output, otherwise from the warp. The sd column is the spread over views, not a confidence interval.');
+    if (run.curves) L.push('', '> [!NOTE]', '> The model draws outlines, so its drawn lines are compared with the drawn original on a 384 px canvas; distances are in pixels of a 256 px canvas. Fu7 / Fu8 are scored against the original curves and Fu9 against the mask outline, so their numbers are not comparable with each other.');
+    else if (!run.sections.some((s) => s.quality.lpips)) L.push('', '> [!TIP]', '> LPIPS is missing from this run: it needs `pip install lpips` in the Python environment the engine uses.');
+    if (!run.curves) L.push('', '> [!NOTE]', '> Depth comes from the network when the engine has a depth output, otherwise from the warp. The sd column is the spread over views, not a confidence interval.');
 
     if (multi) {
       L.push('', '### Quality across resolutions', '');
-      for (const [key, caption, yFrom0] of [['psnr', 'PSNR, composited (dB) by target resolution', false], ['ssim', 'SSIM by target resolution', false], ['lpips', 'LPIPS by target resolution', true], ['normal_deg', 'Mean normal error (°) by target resolution', true]]) {
+      for (const [key, caption, yFrom0] of [['psnr', 'PSNR, composited (dB) by target resolution', false], ['ssim', 'SSIM by target resolution', false], ['lpips', 'LPIPS by target resolution', true], ['normal_deg', 'Mean normal error (°) by target resolution', true], ['line_f1_2', 'Line F1 (2 px) by target resolution', true]]) {
         const pts = run.sections.filter((s) => s.quality[key]).map((s) => ({ x: s.res, y: s.quality[key].mean }));
         if (pts.length > 1) L.push(lineChart([{ name: QBY[key].name, points: pts }], { caption, xLabel: 'target resolution (px)', xTicks: resList, yFrom0, legend: false }), '');
       }
@@ -472,7 +483,7 @@ function renderRun(run, copied, ctx) {
     L.push(`How the metric moves across the views of each asset at ${run.topRes} px (x is the dataset view id). A wide spread usually means some camera angles are much harder than others.`, '');
     const topRows = run.rows.filter((r) => r.res === run.topRes);
     const assetNames = [...new Set(topRows.map((r) => r.asset))];
-    for (const [key, caption, yFrom0] of [['psnr', 'PSNR, composited (dB) per view', false], ['ssim', 'SSIM per view', false], ['lpips', 'LPIPS per view (lower is better)', true], ['normal_deg', 'Mean normal error (°) per view (lower is better)', true]]) {
+    for (const [key, caption, yFrom0] of [['psnr', 'PSNR, composited (dB) per view', false], ['ssim', 'SSIM per view', false], ['lpips', 'LPIPS per view (lower is better)', true], ['normal_deg', 'Mean normal error (°) per view (lower is better)', true], ['line_f1_2', 'Line F1 (2 px) per view', true], ['line_chamfer', 'Chamfer distance (px) per view (lower is better)', true]]) {
       const series = assetNames.map((a, i) => ({
         name: `${a} (${splitLabel(run.splits[a])})`,
         color: isVal(run.splits[a]) ? '#2563eb' : '#16a34a',
@@ -482,7 +493,7 @@ function renderRun(run, copied, ctx) {
     }
   } else {
     L.push('', '## Quality', '');
-    L.push('> [!NOTE]', '> This model outputs curves rather than images, so the full benchmark records performance only (no image metrics, no scene stress test).');
+    L.push('> [!NOTE]', '> This run of an outline model was recorded before line metrics existed, so it has performance numbers only. Re-run the full benchmark to add quality and visuals.');
   }
 
   // ---- performance
@@ -543,6 +554,9 @@ function renderRun(run, copied, ctx) {
   const blocks = run.report.blocks;
   if (blocks.length) {
     L.push('## Visual results', '');
+    if (run.curves) {
+      L.push(`Sheets and videos are at ${run.topRes} px model resolution. Every sheet has four canvases drawn by the engine: **original**, **model**, **compare** (original in green under the model in white) and **error**. Views are picked by line F1 at 2 px: **best**, **median** and **worst** of the asset.`, '');
+    } else {
     L.push(`Sheets and videos exist only at each asset's largest resolution (${run.topRes} px); the metrics above cover all of them. Every sheet has three columns, **ground truth**, **model** and **error**, and four rows:`, '');
     L.push(table(['Row', 'Model column', 'Error column'], [
       ['Colour', 'Composited prediction over the background', 'Mean absolute RGB difference, ×4, black → red → yellow → white'],
@@ -551,6 +565,7 @@ function renderRun(run, copied, ctx) {
       ['Alpha', 'Predicted alpha', 'Absolute alpha difference, ×2'],
     ]), '');
     L.push('Views are picked by mean colour error: **best**, **median** and **worst** of the asset.', '');
+    }
     for (const b of blocks) {
       L.push(`### ${b.asset} · ${splitLabel(b.split)} · ${b.res} px`, '');
       for (const p of b.picks) {
@@ -569,7 +584,7 @@ function renderRun(run, copied, ctx) {
   // ---- files
   L.push('## Raw data', '');
   const files = [];
-  if (run.csvName && has(run.csvName)) files.push(`- [${run.csvName}](${data(run.csvName)}): one line per measured view, all 17 metrics`);
+  if (run.csvName && has(run.csvName)) files.push(`- [${run.csvName}](${data(run.csvName)}): one line per measured view, every metric`);
   if (has(run.summaryName)) files.push(`- [${run.summaryName}](${data(run.summaryName)}): the summary the engine writes (means, sd, timings)`);
   if (has('scene.csv')) files.push(`- [scene.csv](${data('scene.csv')}): scene stress test measurements`);
   L.push(files.join('\n'), '');
@@ -586,7 +601,7 @@ function headline(run) {
 
 function renderAllRuns(runs, rel, defaultRun = runs[0]) {
   const L = ['# All benchmark runs', '', '<p class="lead">Every full benchmark found in the repository, newest first.</p>', ''];
-  L.push('> [!NOTE]', `> Generated from \`${BENCH_ROOT}\`. Quality and speed are taken at each run's largest resolution. Runs of curve models report performance only.`, '');
+  L.push('> [!NOTE]', `> Generated from \`${BENCH_ROOT}\`. Quality and speed are taken at each run's largest resolution. Outline models (Fu7, Fu8, Fu9) are scored with line metrics instead of image metrics.`, '');
   L.push('## Comparison', '');
   const rows = runs.map((r, i) => {
     const { s, cap } = headline(r);
@@ -607,6 +622,16 @@ function renderAllRuns(runs, rel, defaultRun = runs[0]) {
     L.push(hbarChart(withQ.map((r, i) => ({ label: label(r), value: headline(r).s.quality.psnr.mean, color: PALETTE[i % PALETTE.length] })), { caption: 'PSNR, composited (dB), higher is better', fmt: (v) => num(v, 2), labelW: 230 }), '');
     const lp = withQ.filter((r) => headline(r).s.quality.lpips);
     if (lp.length) L.push(hbarChart(lp.map((r, i) => ({ label: label(r), value: headline(r).s.quality.lpips.mean, color: PALETTE[i % PALETTE.length] })), { caption: 'LPIPS, lower is better', fmt: (v) => num(v, 3), labelW: 230 }), '');
+  }
+  const outline = runs.filter((r) => headline(r).s.quality.line_f1_2);
+  if (outline.length) {
+    L.push('## Outline models', '');
+    L.push(table(['Run', 'Model', 'Line F1, 1 px', 'Line F1, 2 px', 'Chamfer (px)', 'Hausdorff 95% (px)'],
+      outline.map((r) => {
+        const q = headline(r).s.quality;
+        return [r.folder, r.info.arch || '–', ...['line_f1_1', 'line_f1_2', 'line_chamfer', 'line_hd95'].map((k) => (q[k] ? num(q[k].mean, 3) : '–'))];
+      }), ['l', 'l', 'r', 'r', 'r', 'r']), '');
+    L.push('<p class="bench-foot">Fu9 is scored against the mask outline and Fu7 / Fu8 against the original curves, so compare only within the same kind.</p>', '');
   }
   return L.join('\n');
 }

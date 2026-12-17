@@ -35,11 +35,12 @@ def _hr_depth_reader(path):
     import zstandard
     h, ds = GF.read_header(path)
     data = np.fromfile(path, dtype=np.uint8, count=h["data_len"], offset=ds)
-    dctx, res = zstandard.ZstdDecompressor(), int(h["res"])
+    res = int(h["res"])
     row = {int(v): i for i, v in enumerate(h["view_ids"])}
 
     def read(vid):
         i = row[int(vid)]
+        dctx = zstandard.ZstdDecompressor()                # not thread-safe: HrMaskStore calls read() from a thread pool
         planes = [np.frombuffer(dctx.decompress(bytes(data[h["offsets"][i][c]:h["offsets"][i][c] + h["sizes"][i][c]]),
                                                 max_output_size=res * res), np.uint8).reshape(res, res) for c in (0, 1)]
         return np.ascontiguousarray(np.stack(planes, -1)).view("<f2")[..., 0].astype(np.float32)    # depth / R, 0 = background

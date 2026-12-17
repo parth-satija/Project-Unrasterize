@@ -11,7 +11,7 @@ The Rust engine (`impostor_trt`) has a **Full benchmark**: one button that measu
 |---|---|
 | [Overview](01-overview.md) | This page: what the benchmark does, how to run it, what it writes |
 | [Methodology](02-methodology.md) | Exactly how each number is measured |
-| [Metric reference](03-metrics.md) | Definition of all 17 quality metrics and every timing figure |
+| [Metric reference](03-metrics.md) | Definition of the image and outline metrics and every timing figure |
 | [Latest results](latest.md) | The newest full benchmark: tables, charts, sheets, videos. **Generated** |
 | [All runs](all-runs.md) | Every full benchmark side by side. **Generated** |
 
@@ -22,14 +22,14 @@ The Rust engine (`impostor_trt`) has a **Full benchmark**: one button that measu
 
 For the model that is open in the viewer, it measures, in this order:
 
-1. **Quality and speed**, for every target resolution of the model (all of them for a multires model, the single resolution otherwise) on two assets: one held-out (VAL) asset and one asset the model was trained on. Every view of both assets is rendered and scored with 17 metrics. At each resolution it also runs the speed test (throughput, frame-time percentiles, single-frame latency, per-stage GPU time, GPU memory).
+1. **Quality and speed**, for every target resolution of the model (all of them for a multires model, the single resolution otherwise) on two assets: one held-out (VAL) asset and one asset the model was trained on. Every view of both assets is rendered and scored (17 image metrics, or 6 line metrics for outline models). At each resolution it also runs the speed test (throughput, frame-time percentiles, single-frame latency, per-stage GPU time, GPU memory).
 2. **LPIPS**, computed afterwards in Python from the images kept during the quality pass.
 3. **Scene stress test**: how many objects the scene renderer sustains inside a 16.7 ms frame, per distance band.
 4. **Export** of the per-view CSV and the text summary.
 5. **Visuals**: best, median and worst view sheets, a video across all views, side-by-side comparisons with other models and a standalone `report.html`.
 
 > [!NOTE]
-> Curve models (Fu7, Fu8) output curves, not images. For them the full benchmark records performance only: no image metrics and no scene test.
+> Outline models (Fu7, Fu8, Fu9) draw lines, not colour images. For them the full benchmark records performance, [line metrics](03-metrics.md#outline-models), and sheets and videos of the drawn outlines. There is no scene test. See [outline models](02-methodology.md#outline-models).
 
 ## Running it
 
@@ -38,7 +38,7 @@ For the model that is open in the viewer, it measures, in this order:
 3. Open the **Benchmark** window (toggle in the header, top right) and press **Full benchmark**. If `bench_results/<run>` already exists you are asked to **Overwrite**, **Keep both** (the new run gets a `_2`, `_3`, ... suffix) or **Cancel**.
 4. Wait for "Report ready.". The measuring is done one small step per GUI frame, so the window stays responsive, but avoid other GPU work while it runs because it disturbs the speed numbers.
 
-**Full benchmark: all latest models** does the same for the highest revision of every properly named checkpoint found in `runs/` and `models/`, building engines first when they are missing. A proper name is `<model>_s<steps>k_a<n>_r<n>.pt`, where `<model>` is `co<digit>` optionally followed by a lowercase name (`co1`, `co1impostor`, `co2texgeo`, `co3signature`) or `fu<digits>` (`fu7`, `fu8`). Examples: `co1impostor_s50k_a60_r2.pt`, `fu8_s50k_a60_r2.pt`. The `_r<n>` part is the revision, so with `co1impostor_s50k_a60_r2.pt` and `co1impostor_s50k_a60_r3.pt` only `r3` is benchmarked. Anything else is skipped: working checkpoints such as `ckpt_last.pt`, `ckpt_best.pt` or `epoch000.pt`, and loose names such as `s50k_a60_r2.pt` or `u_s50k_a60_r1.pt`. Rename a checkpoint to this form when it is ready to be benchmarked. Runs that already have an export are skipped unless **Redo finished ones** is ticked, which deletes and recreates their folders.
+**Full benchmark: all latest models** does the same for the highest revision of every properly named checkpoint found in `runs/` and `models/`, building engines first when they are missing. A proper name is `<model>_s<steps>k_a<n>_r<n>.pt`, where `<model>` is `co<digit>` optionally followed by a lowercase name (`co1`, `co1impostor`, `co2texgeo`, `co3signature`) or `fu<digits>` (`fu7`, `fu8`, `fu9`). Examples: `co1impostor_s50k_a60_r2.pt`, `fu8_s50k_a60_r2.pt`. The `_r<n>` part is the revision, so with `co1impostor_s50k_a60_r2.pt` and `co1impostor_s50k_a60_r3.pt` only `r3` is benchmarked. Anything else is skipped: working checkpoints such as `ckpt_last.pt`, `ckpt_best.pt` or `epoch000.pt`, and loose names such as `s50k_a60_r2.pt` or `u_s50k_a60_r1.pt`. Rename a checkpoint to this form when it is ready to be benchmarked. Runs that already have an export are skipped unless **Redo finished ones** is ticked, which deletes and recreates their folders.
 
 The docs site applies the same rules: only the newest revision of each model, and only properly named checkpoints, appear in [Latest results](latest.md) and [All runs](all-runs.md).
 
@@ -68,7 +68,7 @@ Everything goes to `impostor_trt/bench_results/<run>/`, where `<run>` is the che
 
 ```text
 bench_results/<run>/
-  <run>.csv               one line per measured view, 17 metrics
+  <run>.csv               one line per measured view, every metric
   <run>_summary.txt       checkpoint header, then per resolution: metric mean (sd) and timings
   scene.csv               scene stress test, one line per band and object count
   report.html             standalone report (what the engine opens when it is done)

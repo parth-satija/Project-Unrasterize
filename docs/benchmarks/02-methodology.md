@@ -64,6 +64,12 @@ LPIPS is computed after the measuring pass by `tools/lpips_eval.py` in the engin
 
 Per resolution, the mean and the **population** standard deviation are taken over all measured views of both assets, ignoring undefined values (empty cells in the CSV). So the headline quality numbers mix the held-out and the trained asset; the [latest results](latest.md) also split them per asset.
 
+## Outline models
+
+Fu7, Fu8 and Fu9 draw lines instead of colour images, so they are scored on what the engine draws. For each view, held out from its own sources, the engine renders a 384 px canvas of the model's outline and one of the original outline, and compares the line pixels (those that differ clearly from the background). The original is the view's own curves for Fu7 and Fu8, and the outline of its mask for Fu9, so scores are only comparable within the same kind.
+
+The full benchmark also saves the compare and error canvases. Best, median and worst sheets (by line F1 at 2 px), a video over all views and comparisons with other outline models show the four canvases: original, model, compare and error. There is no LPIPS and no scene test. Because the scores come from rendered pixels, they can differ from the figures the training scripts report.
+
 ## Speed test
 
 Run once per resolution, on the first asset of the queue (the held-out one) and its first view, as a single RGB tile (1 by 1 layout, tile size `max(resolution, 64)`, no smoothing). The numbers therefore describe the neural render path, not the viewer's UI.

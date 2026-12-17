@@ -1,16 +1,22 @@
 Checkpoint: D:\project\models\fu7_s50k_a60_r3.pt | fu7_s50k_a60_r3.pt | Fu7Functest (curves) | ema fp16 | K=3 | step 18000 | best val PSNR ?
 
 == 256 px ==
-Throughput (FPS): 3629
-Frame time, wall (ms): mean 0.276 | p50 0.273 | p95 0.288 | p99 0.327
-Frame time, GPU (ms): mean 0.206 | p50 0.204 | p95 0.207 | p99 0.230
-Latency, one frame (ms): mean 0.314 | p50 0.315 | p95 0.330 | p99 0.383
-Stage: clear (ms): 0.020
-Stage: splat (ms): 0.011
-Stage: close (ms): 0.021
-Stage: features (ms): 0.034
-Stage: network (ms): 0.190
-Stage: draw (ms): 0.096
+Line F1 within 1 px (up): 0.9105 (sd 0.0274)
+Line F1 within 2 px (up): 0.9674 (sd 0.0149)
+Line precision, 2 px (up): 0.9393 (sd 0.0272)
+Line recall, 2 px (up): 0.9978 (sd 0.0039)
+Line chamfer distance (px, down): 0.3038 (sd 0.0731)
+Line Hausdorff 95% (px, down): 2.3217 (sd 0.5849)
+Throughput (FPS): 2837
+Frame time, wall (ms): mean 0.352 | p50 0.350 | p95 0.368 | p99 0.431
+Frame time, GPU (ms): mean 0.216 | p50 0.214 | p95 0.220 | p99 0.269
+Latency, one frame (ms): mean 0.386 | p50 0.378 | p95 0.419 | p99 0.442
+Stage: clear (ms): 0.016
+Stage: splat (ms): 0.014
+Stage: close (ms): 0.024
+Stage: features (ms): 0.032
+Stage: network (ms): 0.239
+Stage: draw (ms): 0.111
 GPU: NVIDIA GeForce RTX 5070 Laptop GPU
 TensorRT: 10.16.1
-GPU memory, whole device (used, total): 594 MiB, 8151 MiB
+GPU memory, whole device (used, total): 651 MiB, 8151 MiB

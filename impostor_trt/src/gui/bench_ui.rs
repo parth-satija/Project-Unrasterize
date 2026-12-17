@@ -427,7 +427,7 @@ impl GuiApp {
         ui.separator();
         ui.label(RichText::new(&b.model).strong());
         if self.session.as_ref().map_or(false, |s| s.meta.is_fu7()) {
-            ui.colored_label(WARN, "Curve models output curves, not images: only the performance numbers apply.");
+            ui.colored_label(WARN, "Curve / outline models: the line metrics compare the drawn lines with the drawn original (not comparable between Fu9 and Fu7 / Fu8, whose originals differ).");
         }
         if !rows.is_empty() {
             egui::Grid::new("bench_quality").striped(true).show(ui, |ui| {
@@ -437,6 +437,10 @@ impl GuiApp {
                 }
                 ui.end_row();
                 for (q, (_, label)) in QUALITY.iter().enumerate() {
+                    // image and curve models fill different metrics: skip the rows that have no value at all
+                    if perf.iter().all(|p| bench_all::stats(rows, p.res, q).is_none()) {
+                        continue;
+                    }
                     ui.label(*label);
                     for p in perf {
                         match bench_all::stats(rows, p.res, q) {

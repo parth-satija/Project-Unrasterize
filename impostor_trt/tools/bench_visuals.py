@@ -8,15 +8,26 @@ def main():
     from PIL import Image, ImageDraw
 
     out = Path(sys.argv[1]).resolve()
-    records = {}  # (res, asset) -> [(view, split, planes)]
-    raw = out / "raw.bin"
-    if raw.exists():
-        with open(raw, "rb") as f:
+
+    def read_records(path):
+        """(header, planes) per view. Image models: 16 planes res x res. Curve models: [4, size, size, 3] = model, original, compare, error."""
+        with open(path, "rb") as f:
             while n := f.read(4):
                 h = json.loads(f.read(struct.unpack("<I", n)[0]))
-                r = h["res"]
-                data = np.frombuffer(f.read(16 * r * r), np.uint8).reshape(16, r, r)
-                records.setdefault((r, h["asset"]), []).append((h["view"], h["split"], data))
+                if h.get("kind") == "curves":
+                    s = h["size"]
+                    yield h, np.frombuffer(f.read(12 * s * s), np.uint8).reshape(4, s, s, 3)
+                else:
+                    r = h["res"]
+                    yield h, np.frombuffer(f.read(16 * r * r), np.uint8).reshape(16, r, r)
+
+    records = {}  # (res, asset) -> [(view, split, planes)]
+    f1 = {}  # (res, asset, view) -> line F1 of a curve model
+    raw = out / "raw.bin"
+    if raw.exists():
+        for h, data in read_records(raw):
+            records.setdefault((h["res"], h["asset"]), []).append((h["view"], h["split"], data))
+            f1[(h["res"], h["asset"], h["view"])] = h.get("f1", 0.0)
 
     def rgb(p):
         return p.transpose(1, 2, 0)
@@ -97,30 +108,36 @@ def main():
             continue
         tag = f"{asset}_{res}".replace("/", "_").replace("\\", "_")
         body.append(f"<h2>{html.escape(asset)} at {res}px ({views[0][1]})</h2>")
-        err = [np.abs(d[0:3].astype(float) - d[3:6]).mean() for _, _, d in views]
-        order = np.argsort(err)
+        curves = views[0][2].ndim == 4
+        if curves:
+            # canvases are already drawn by the engine: original | model | compare | error
+            def show(d):
+                return sheet([("outline", d[1], d[0], d[2], d[3])], ["original", "model", "compare", "error"])
+            order = np.argsort([-f1[(res, asset, v)] for v, _, _ in views])
+        else:
+            def show(d):
+                return sheet(panels(d), heads)
+            order = np.argsort([np.abs(d[0:3].astype(float) - d[3:6]).mean() for _, _, d in views])
         picks = {"best": order[0], "median": order[len(order) // 2], "worst": order[-1]}
         for name, i in picks.items():
             p = out / "sheets" / f"{tag}_{name}.png"
-            sheet(panels(views[i][2]), heads).save(p)
+            show(views[i][2]).save(p)
             body.append(f"<h4>{name} (view {views[i][0]})</h4><img src='{link(p)}'>")
-        mp4 = video((sheet(panels(d), heads) for _, _, d in views), tag)
+        mp4 = video((show(d) for _, _, d in views), tag)
         body.append(f"<p><a href='{link(mp4)}'>video across all views</a></p>")
 
         # compare with every earlier export that benchmarked the same asset and resolution
         for other in others:
-            theirs = {}
-            with open(other / "raw.bin", "rb") as f:
-                while n := f.read(4):
-                    h = json.loads(f.read(struct.unpack("<I", n)[0]))
-                    block = f.read(16 * h["res"] ** 2)
-                    if (h["res"], h["asset"]) == (res, asset):
-                        theirs[h["view"]] = np.frombuffer(block, np.uint8).reshape(16, res, res)
+            # only records of the same kind and size can sit in one sheet
+            theirs = {h["view"]: d for h, d in read_records(other / "raw.bin")
+                      if (h["res"], h["asset"]) == (res, asset) and d.shape == views[0][2].shape}
             shared = [(v, d) for v, _, d in views if v in theirs]
             if not shared:
                 continue
 
             def versus(d, e):
+                if curves:
+                    return sheet([("outline", d[1], d[0], e[0], d[3], e[3])], ["original", out.name, other.name, "error: this", "error: other"])
                 rows = [(a[0], a[1], a[2], b[2], a[3], b[3]) for a, b in zip(panels(d), panels(e))]
                 return sheet(rows, ["ground truth", out.name, other.name, "error: this", "error: other"])
 
