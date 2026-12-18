@@ -78,6 +78,20 @@ pub struct Settings {
     pub dlss_sr: bool,
     /// at most this many (the nearest) objects use it per frame
     pub dlss_max_objects: usize,
+    /// Co1 + Fu9 edge sharpening: switched on when a Co1 style model is opened (needs the Fu9 engine below)
+    pub sharpen: bool,
+    /// Fu9 silmask engine (<name>.engine with its .meta.json); empty = IMPOSTOR_SHARPEN, else the first Fu9 engine found in `engines_dir`
+    pub sharpen_engine: String,
+    /// sharpened output size in pixels (at most 512); 0 = follow the network resolution
+    pub sharpen_res: usize,
+    /// width of the zone around the contour where alpha comes from the curve, in network pixels
+    pub sharpen_band: f32,
+    /// how far inside the contour colour is taken from, in network pixels
+    pub sharpen_margin: f32,
+    /// 0..1, how much of the network alpha is removed far outside the contour
+    pub sharpen_cut: f32,
+    /// take colour from inside the contour
+    pub sharpen_pull: bool,
 }
 
 impl Settings {
@@ -111,6 +125,13 @@ impl Settings {
             dlss_sdk_dir: String::new(),
             dlss_sr: false,
             dlss_max_objects: 4,
+            sharpen: false,
+            sharpen_engine: String::new(),
+            sharpen_res: 0,
+            sharpen_band: 2.0,
+            sharpen_margin: 1.5,
+            sharpen_cut: 0.0,
+            sharpen_pull: true,
         }
     }
 

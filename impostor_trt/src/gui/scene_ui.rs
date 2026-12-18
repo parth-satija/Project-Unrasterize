@@ -294,6 +294,9 @@ impl GuiApp {
                 });
             }
         }
+        if self.session.as_ref().map_or(false, |s| s.scene_mode) {
+            self.ui_sharpen(ui, &mut soft);
+        }
         if leave {
             if let Some(s) = self.session.as_mut() {
                 soft.extend(s.exit_scene().err());

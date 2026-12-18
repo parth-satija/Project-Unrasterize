@@ -48,9 +48,19 @@ Elevation is clamped to ±88 deg because the roll convention is undefined at the
 | Display | `use_graph`, `smooth`, `auto_tile` / `tile` |
 | Resolution | `wanted_res`, `dynamic_res` / `dynamic_min` |
 | Scene | `scene_scale`, `scene_file`, `vsync` |
+| Sharpening | `sharpen`, `sharpen_engine`, `sharpen_res`, `sharpen_band`, `sharpen_margin`, `sharpen_cut`, `sharpen_pull` |
 
 - `scene_scale` is the internal render scale as a fraction of the window (default 0.6, at most 1920 x 1080).
 - `vsync` is off by default so the scene is not capped at the monitor refresh. It takes effect on restart.
+
+### Fu9 edge sharpening (Co1)
+
+The View tab has a **Sharpen edges with Fu9** switch for Co1 style impostor models (not signature or curve / outline models). It runs the Fu9 silmask engine after the Co1 network and redraws the alpha edge as one anti-aliased pixel from the Fu9 outline, with colour, normals and depth taken from just inside the contour. Scene mode is unchanged.
+
+- `sharpen` is the switch; when it is on, sharpening is applied again each time a supported model is opened.
+- `sharpen_engine` is the Fu9 `.engine` (with its `.meta.json` from `tools/export_fu9.py`). Empty means `IMPOSTOR_SHARPEN`, else the first Fu9 engine found in `engines_dir`. The engine must use the same K, source resolution and camera as the Co1 model; a mismatch is reported as a message and the viewer keeps running unsharpened.
+- `sharpen_res` is the sharpened output size (0 = the network resolution, at most 512). `sharpen_band`, `sharpen_margin`, `sharpen_cut` and `sharpen_pull` are the `IMPOSTOR_SHARPEN_BAND`, `_MARGIN`, `_CUT` and `_PULL` values from `sharpen.rs` (defaults 2, 1.5, 0, on) and change live under **Sharpen settings**.
+- Setting `IMPOSTOR_SHARPEN` still works: the engine is loaded and switched on at start-up, and the controls show its values.
 
 > [!NOTE]
 > Saved values override defaults key by key, so new settings appear with sensible defaults in old files.

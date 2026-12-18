@@ -3,7 +3,7 @@
   "use_wsl": false,
   "wsl_distro": "",
   "python_wsl": "python3",
-  "ckpt": "D:\\project\\models\\co2_s50k_a60_r1.pt",
+  "ckpt": "D:\\project\\models\\co1_s50k_a60_r3.pt",
   "weights": "ema",
   "precision": "fp16",
   "k": 3,
@@ -27,5 +27,12 @@
   "vsync": false,
   "dlss_sdk_dir": "",
   "dlss_sr": true,
-  "dlss_max_objects": 4
+  "dlss_max_objects": 4,
+  "sharpen": true,
+  "sharpen_engine": "D:\\project\\impostor_trt\\engines\\models__fu9_s50k_a60_r3\\ema_k3_fp16_r256.engine",
+  "sharpen_res": 512,
+  "sharpen_band": 8.0,
+  "sharpen_margin": 5.1,
+  "sharpen_cut": 0.44,
+  "sharpen_pull": false
 }

@@ -9,6 +9,7 @@
 //!
 //! The GPU session lives on the UI thread (CUDA context + CUDA graph); everything slow (Python, TensorRT builds, file
 //! dialogs) runs on worker threads and reports back through channels.
+use crate::pipeline::sharpen::SharpCfg;
 use crate::pipeline::{DispCfg, Meta};
 use crate::prep::{self, BuildEnv, CkptInfo, EngineState, EnvInfo, Job, JobMsg, PrepRequest, PyCmd};
 use crate::session::{self, CropMode, DataDirs, Session, Shown, DIST_MAX, DIST_MIN, EL_MAX};
@@ -76,6 +77,8 @@ enum DialogKind {
     CalibDir,
     EnginesDir,
     Python,
+    /// the Fu9 outline engine of Co1 + Fu9 sharpening
+    SharpEngine,
 }
 
 enum Pick {
@@ -385,7 +388,7 @@ impl GuiApp {
         }
         let start: Option<PathBuf> = match kind {
             DialogKind::Ckpt => Some(self.paths.project_dir.join("runs")),
-            DialogKind::Engine | DialogKind::EnginesDir => Some(PathBuf::from(&self.settings.engines_dir)),
+            DialogKind::Engine | DialogKind::EnginesDir | DialogKind::SharpEngine => Some(PathBuf::from(&self.settings.engines_dir)),
             DialogKind::CacheDir => Some(PathBuf::from(&self.settings.cache_dir)),
             DialogKind::DataRoot => Some(PathBuf::from(&self.settings.data_root)),
             DialogKind::CalibDir => Some(PathBuf::from(&self.settings.calib_dir)),
@@ -399,7 +402,7 @@ impl GuiApp {
             }
             let r = match kind {
                 DialogKind::Ckpt => d.add_filter("checkpoint", &["pt", "pth"]).pick_file(),
-                DialogKind::Engine => d.add_filter("TensorRT engine", &["engine"]).pick_file(),
+                DialogKind::Engine | DialogKind::SharpEngine => d.add_filter("TensorRT engine", &["engine"]).pick_file(),
                 DialogKind::Python => d.pick_file(),
                 _ => d.pick_folder(),
             };
@@ -463,6 +466,7 @@ impl GuiApp {
                     DialogKind::CalibDir => { self.settings.calib_dir = s; self.data_dirty = true; self.save(); }
                     DialogKind::EnginesDir => { self.settings.engines_dir = s; self.states_dirty = true; self.rescan(); self.save(); }
                     DialogKind::Python => { self.settings.python = s; self.settings.use_wsl = false; self.save(); self.start_env_check(); }
+                    DialogKind::SharpEngine => { self.settings.sharpen_engine = s; self.save(); }
                 }
             }
         }
@@ -648,7 +652,27 @@ impl GuiApp {
                     return;
                 }
                 self.log_line(format!("viewing {} ({} px)", s.host.name, s.pipe.res));
+                // a Fu9 engine that IMPOSTOR_SHARPEN already loaded: show its numbers in the sharpening controls
+                if let Some(c) = s.sharpen_cfg() {
+                    self.settings.sharpen_res = c.out_res;
+                    self.settings.sharpen_band = c.band;
+                    self.settings.sharpen_margin = c.margin;
+                    self.settings.sharpen_cut = c.cut;
+                    self.settings.sharpen_pull = c.pull;
+                    if let Some(p) = s.sharpen_engine_path() {
+                        self.settings.sharpen_engine = p.to_string_lossy().into_owned();
+                    }
+                }
                 self.session = Some(s);
+                // sharpening was on last time: switch it on again for models that support it (a problem is a message, not a failure)
+                let again = self.settings.sharpen && self.session.as_ref().map_or(false, |s| s.sharpen_supported() && !s.sharpen_on());
+                if again {
+                    let mut errs = Vec::new();
+                    self.apply_sharpen(true, &mut errs);
+                    if let Some(e) = errs.into_iter().next() {
+                        self.fail_session(e);
+                    }
+                }
             }
             Err(e) => self.fail(format!("{e:#}")),
         }
@@ -1289,12 +1313,172 @@ impl GuiApp {
         if let Some(r) = want_res {
             errs.extend(s.set_target_res(r).err());
         }
+        self.ui_sharpen(ui, &mut errs);
         ui.checkbox(&mut self.continuous, "Render continuously (benchmark)");
         if settings_dirty {
             self.settings.save(&self.paths);
         }
         if let Some(e) = errs.into_iter().next() {
             self.fail_session(e);
+        }
+    }
+
+    // ---- Co1 + Fu9 edge sharpening ------------------------------------------------------------------------------------
+
+    fn sharp_cfg(&self) -> SharpCfg {
+        let st = &self.settings;
+        SharpCfg {
+            out_res: st.sharpen_res.min(crate::pipeline::sharpen::MAX_SHARP_N),
+            band: st.sharpen_band.max(0.0),
+            margin: st.sharpen_margin.max(0.0),
+            cut: st.sharpen_cut.clamp(0.0, 1.0),
+            pull: st.sharpen_pull,
+        }
+    }
+
+    /// The Fu9 engine for sharpening: the path in the settings, else IMPOSTOR_SHARPEN, else the first Fu9 engine in the engine cache
+    /// (that one is written back to the settings so the path field shows what is used).
+    fn resolve_sharpen_engine(&mut self) -> Option<PathBuf> {
+        let typed = self.settings.sharpen_engine.trim().to_string();
+        if !typed.is_empty() {
+            return Some(PathBuf::from(typed));
+        }
+        if let Ok(e) = std::env::var("IMPOSTOR_SHARPEN") {
+            if !e.trim().is_empty() {
+                return Some(PathBuf::from(e.trim()));
+            }
+        }
+        let found = self.engines_found.iter().find(|p| Meta::load(p.as_path()).map_or(false, |m| m.is_fu9())).cloned();
+        if let Some(p) = &found {
+            self.settings.sharpen_engine = p.to_string_lossy().into_owned();
+            self.save();
+        }
+        found
+    }
+
+    /// Switches Co1 + Fu9 sharpening on or off, loading the Fu9 engine first when it is not loaded yet (or another one was chosen).
+    /// A Fu9 engine that does not fit the model is a message and leaves the session as it was; a failure while switching is returned in
+    /// `errs` (the GPU state is then in doubt). Returns whether the requested state was reached.
+    fn apply_sharpen(&mut self, on: bool, errs: &mut Vec<anyhow::Error>) -> bool {
+        if !on {
+            return match self.session.as_mut() {
+                Some(s) if s.sharpen_loaded() => match s.set_sharpen(false) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        errs.push(e);
+                        false
+                    }
+                },
+                _ => true,
+            };
+        }
+        let Some(path) = self.resolve_sharpen_engine() else {
+            self.notice = Some("No Fu9 engine found. Export one with tools\\export_fu9.py, build it (impostor_trt build), then pick the .engine file next to the sharpening switch.".into());
+            return false;
+        };
+        let cfg = self.sharp_cfg();
+        let Some(s) = self.session.as_mut() else { return false };
+        if s.sharpen_engine_path().as_deref() != Some(path.as_path()) {
+            if let Err(e) = s.load_sharpen(&path, cfg) {
+                self.notice = Some(format!("Fu9 sharpening is not available with this model / engine: {e:#}"));
+                return false;
+            }
+        }
+        match s.set_sharpen(true) {
+            Ok(()) => true,
+            Err(e) => {
+                errs.push(e);
+                false
+            }
+        }
+    }
+
+    /// Co1 + Fu9 edge sharpening: a weight-free step after the Co1 network that redraws the alpha edge as one anti-aliased pixel from the
+    /// Fu9 outline field and pulls colour, normals and depth from just inside the contour. Only for Co1 style impostor models.
+    fn ui_sharpen(&mut self, ui: &mut egui::Ui, errs: &mut Vec<anyhow::Error>) {
+        let (supported, loaded, is_on, in_scene) = match self.session.as_ref() {
+            Some(s) => (s.sharpen_supported(), s.sharpen_loaded(), s.sharpen_on(), s.scene_mode),
+            None => return,
+        };
+        if !supported {
+            return; // signature and curve / outline models have no Co1 edge to sharpen
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Fu9 edge sharpening (Co1)").strong().color(ACCENT));
+        let mut on = is_on;
+        let toggled = ui
+            .checkbox(&mut on, "Sharpen edges with Fu9")
+            .on_hover_text("Runs the small Fu9 silhouette network next to Co1 and redraws the object's edge from its outline: a crisp one-pixel anti-aliased alpha edge, with colour, normals and depth taken from just inside the contour. Needs a Fu9 engine exported for the same source views as this model. Works in the orbit viewer and in scene mode (there every sprite the network re-renders gets the extra pass, except tiny far-away ones).")
+            .changed();
+        if toggled && self.apply_sharpen(on, errs) {
+            self.settings.sharpen = on;
+            self.save();
+        }
+
+        let mut browse = false;
+        let mut path_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Fu9 engine");
+            path_changed |= ui
+                .add(egui::TextEdit::singleline(&mut self.settings.sharpen_engine).hint_text("auto: first Fu9 engine in the engine cache").desired_width(ui.available_width() - 90.0))
+                .changed();
+            if ui.button("Browse").clicked() {
+                browse = true;
+            }
+        });
+        if path_changed {
+            self.save();
+        }
+        if browse {
+            self.open_dialog(DialogKind::SharpEngine);
+        }
+        if is_on && in_scene {
+            ui.weak(format!("Scene sprites are sharpened at their own resolution; those under {} px are skipped. Every sprite that is re-rendered costs one more small network pass.", crate::pipeline::scene_gpu::SCENE_SHARPEN_MIN_RES));
+        } else if is_on {
+            if let Some(s) = self.session.as_ref() {
+                ui.weak(format!("network {} px -> sharpened {} px", s.pipe.res, s.pipe.out_res()));
+            }
+        } else if !loaded {
+            ui.weak("Pick the Fu9 engine (<name>.engine with its .meta.json from tools/export_fu9.py) or leave the field empty to use the first one found; it is loaded when you switch sharpening on.");
+        }
+        if path_changed && loaded {
+            ui.weak("A different engine is loaded the next time sharpening is switched on.");
+        }
+
+        if loaded {
+            let mut chg = false;
+            egui::CollapsingHeader::new("Sharpen settings").default_open(false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("output size");
+                    chg |= ui
+                        .add(egui::DragValue::new(&mut self.settings.sharpen_res).range(0..=crate::pipeline::sharpen::MAX_SHARP_N).speed(8).suffix(" px"))
+                        .on_hover_text("Orbit viewer only (scene sprites keep their own network resolution). 0 = the network resolution. The sharpened image can be re-gridded to a larger size (at most 512 px).")
+                        .changed();
+                });
+                chg |= ui
+                    .add(egui::Slider::new(&mut self.settings.sharpen_band, 0.0..=8.0).text("edge band"))
+                    .on_hover_text("Width of the zone around the contour where alpha comes from the curve, in network pixels.")
+                    .changed();
+                chg |= ui
+                    .add(egui::Slider::new(&mut self.settings.sharpen_margin, 0.0..=6.0).text("colour margin"))
+                    .on_hover_text("How far inside the contour colour, normals and depth are taken from, in network pixels.")
+                    .changed();
+                chg |= ui
+                    .add(egui::Slider::new(&mut self.settings.sharpen_cut, 0.0..=1.0).text("cut outside"))
+                    .on_hover_text("How much of the network alpha is removed far outside the contour (0 keeps it).")
+                    .changed();
+                chg |= ui.checkbox(&mut self.settings.sharpen_pull, "Take colour from inside the contour").changed();
+            });
+            if chg {
+                self.save();
+                let cfg = self.sharp_cfg();
+                if let Some(s) = self.session.as_mut() {
+                    if let Err(e) = s.set_sharpen_cfg(cfg) {
+                        errs.push(e);
+                    }
+                }
+            }
         }
     }
 

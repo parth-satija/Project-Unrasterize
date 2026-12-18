@@ -615,6 +615,9 @@ fn performance(s: &mut Session, fp: &FrameParams, frames: usize) -> Result<Vec<(
     for (name, ms) in s.pipe.profile_stages(fp, 100)? {
         out.push((format!("Stage: {name} (ms)"), format!("{ms:.3}")));
     }
+    if s.pipe.sharpen_available() {
+        out.push(("Sharpening (Fu9 outline)".to_string(), if s.pipe.sharpen_on() { format!("on, output {}px", s.pipe.out_res()) } else { "off".to_string() }));
+    }
     if let Some(name) = unr_gpu::device_name() {
         out.push(("GPU".to_string(), name));
     }

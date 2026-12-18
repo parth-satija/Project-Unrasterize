@@ -3,7 +3,7 @@
 Status: implemented. The curve loss was rewritten after the first checkpoint (`fu8_s50k_a60_r2`, 0.372 ms GPU and 0.446 ms wall per frame at 256 px,
 2241 FPS) showed collapsed presence and short straight curves; that checkpoint was trained with the old loss and cannot be loaded by the current
 script (different curve shapes), so retrain. The edge quality of the retrained model is not reported here, so everything below describes what the
-code does. See also [the plan for a 2D silhouette](08-plan-2d-silhouette.md). The script is
+code does. The silhouette now has its own model, [Fu9 Silmask](04-pilot-fu9-silmask.md). The script is
 `train_fu8curves.py`; it imports the data, warp, depth-test and training-harness code of `train_fu7functest.py` and
 `train_neural_impostor.py`, so the per-point Fu7Functest model stays available as the baseline to compare against.
 
@@ -124,7 +124,7 @@ run has few curves and a predicted discrepancy close to the ground truth's.
 * The loss weights (`--w_curv`, `--w_smooth`, `--w_junction`, `--w_temporal`) are first guesses. If curves are jagged, raise `--w_curv`; if they cut
   real corners, lower it or `--w_smooth`.
 * The decoder writes every control point from one 64-number slot vector, so thin spikes of a silhouette are hard to place. The
-  [2D silhouette plan](08-plan-2d-silhouette.md) replaces the silhouette slots with an outline taken from the warped mask.
+  [Fu9 Silmask](04-pilot-fu9-silmask.md) replaces the silhouette slots with an outline taken from the warped mask.
 * The crease and material lines still come from the per-point head: its offset limit (`--max_off`) lets duplicates of one crease drift apart.
 * No CUDA-graph step in this script (pair batches and set losses are not captured); `--compile` is supported.
 * The silhouette depth comes from the surface around the boundary and is least reliable at grazing silhouettes; a depth error shifts the curve

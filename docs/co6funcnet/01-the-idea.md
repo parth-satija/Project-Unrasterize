@@ -41,5 +41,6 @@ Curves are used only for sprites larger than the RGB model's native maximum reso
 1. [Curve sets and data](02-curve-sets-and-data.md)
 2. [The model and sharpening](03-model-and-sharpening.md)
 3. [Pilot: `fu7functest`](04-pilot-fu7functest.md)
-4. [Risks and order of work](05-risks-and-order-of-work.md)
-5. Deferred ideas: [colour without a colour-predicting network](06-deferred-colour-ideas.md) and [a swarm of tiny models](07-deferred-swarm-and-tests.md)
+4. [Pilot: Fu8Curves](04-pilot-fu8curves.md) and [Fu9 Silmask](04-pilot-fu9-silmask.md)
+5. [Risks and order of work](05-risks-and-order-of-work.md)
+6. Deferred ideas: [colour without a colour-predicting network](06-deferred-colour-ideas.md) and [a swarm of tiny models](07-deferred-swarm-and-tests.md)

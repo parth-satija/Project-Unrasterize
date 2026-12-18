@@ -30,6 +30,8 @@ pub use crate::scene_layout::{
 };
 /// most objects that go through DLSS Super Resolution in one frame (each is its own DLSS viewport)
 pub const MAX_SR: usize = 8;
+/// scene mode: sprites below this network resolution skip the Fu9 sharpening pass (see `Pipeline::pass_sprites`)
+pub const SCENE_SHARPEN_MIN_RES: usize = 48;
 /// the Depth view of `GpuAov` maps scene z from 0 (bright) to this many metres (black)
 pub const AOV_DEPTH_RANGE_M: f32 = 60.0;
 /// floats a `custom:kernel` pass can be given (`params` in the graph); the kernel reads them through its last argument
@@ -588,16 +590,26 @@ impl Pipeline {
             }
             self.run_net_stages(&mut |_| Ok(()))?;
             let n = o.res * o.res;
-            self.copy_u16(self.p.o_rgb, sprite[0], 3 * n)?;
-            self.copy_u16(self.p.o_nrm, sprite[1], 3 * n)?;
-            self.copy_u16(self.p.o_alpha, sprite[2], n)?;
-            self.copy_u16(self.p.o_depth, sprite[3], n)?;
+            // Co1 + Fu9 sharpening (the same switch as the orbit viewer): runs on this object's re-pointed asset buffers and parameter block, at
+            // the sprite's own resolution, and its sharpened planes replace the network's own in the sprite slot (and in DLSS' input).
+            // Tiny far-away sprites are left alone: a few pixels on screen gain nothing from a second network pass.
+            let (src_rgb, src_nrm, src_alpha, src_depth) = match self.sharp.as_ref().filter(|_| self.sharp_on && o.res >= SCENE_SHARPEN_MIN_RES && o.res <= super::sharpen::MAX_SHARP_N) {
+                Some(sh) => {
+                    sh.run_at(self, o.res, &mut |_| Ok(()))?;
+                    (sh.p_rgb, sh.p_nrm, sh.p_alpha, sh.p_depth)
+                }
+                None => (self.p.o_rgb, self.p.o_nrm, self.p.o_alpha, self.p.o_depth),
+            };
+            self.copy_u16(src_rgb, sprite[0], 3 * n)?;
+            self.copy_u16(src_nrm, sprite[1], 3 * n)?;
+            self.copy_u16(src_alpha, sprite[2], n)?;
+            self.copy_u16(src_depth, sprite[3], n)?;
             if let Some(s) = self.scene.sprites[o.slot].as_mut() {
                 s.filled = true;
             }
-            // DLSS: the network output of this pass (still in the shared buffers) becomes DLSS' input; the result is composited below
+            // DLSS: the network output of this pass (still in the shared buffers, or the sharpened planes) becomes DLSS' input; the result is composited below
             if let Some(s) = sr_objs[i].as_ref() {
-                match self.run_sr(s, o.res) {
+                match self.run_sr(s, o.res, [src_rgb, src_alpha, src_depth]) {
                     Ok(()) => sr_ok[i] = true,
                     Err(e) => self.scene.sr_error = Some(format!("DLSS stopped: {e:#}")),
                 }
@@ -831,11 +843,11 @@ impl Pipeline {
         out
     }
 
-    /// Packs the network output that is still in the shared buffers (`o_rgb`, `o_alpha`, `o_depth`, `res` x `res`) into DLSS' inputs
-    /// and queues the upscale; the result is ready on the stream afterwards.
-    fn run_sr(&mut self, s: &SrObj, res: usize) -> Result<()> {
+    /// Packs the network output (`src` = rgb, alpha, depth planes, `res` x `res`; the shared `o_*` buffers or the sharpened planes) into
+    /// DLSS' inputs and queues the upscale; the result is ready on the stream afterwards.
+    fn run_sr(&mut self, s: &SrObj, res: usize, src: [u64; 3]) -> Result<()> {
         let blk = self.scene.sr_blk_ptr + (s.k * SR_STRIDE * std::mem::size_of::<f32>()) as u64;
-        let (rgb, alpha, depth) = (self.p.o_rgb, self.p.o_alpha, self.p.o_depth);
+        let [rgb, alpha, depth] = src;
         let (ci, di, mi) = (s.bufs.color_in, s.bufs.depth_in, s.bufs.mvec_in);
         let (r, pc, pd, pm) = (res as i32, s.bufs.pitch_color_in as i32, s.bufs.pitch_depth_in as i32, s.bufs.pitch_mvec_in as i32);
         {

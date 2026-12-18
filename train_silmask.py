@@ -1,5 +1,5 @@
 r"""
-train_silmask.py -- Fu9: mask correction network for the 2D silhouette (docs/co6funcnet/08-plan-2d-silhouette.md, step 2).
+train_silmask.py -- Fu9: mask correction network for the 2D silhouette (docs/co6funcnet/04-pilot-fu9-silmask.md).
 
 Input  [B,7,H,H]: warped mask, warped depth - 2.5 (0 in holes), 3 per-source masks, their count / 3, step 1 baseline field.
 Output [B,1,H,H]: logits. Contour = marching squares on the LOGITS at level 0 (the same set as sigmoid = 0.5).

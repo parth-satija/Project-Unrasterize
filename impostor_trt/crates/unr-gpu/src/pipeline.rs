@@ -26,6 +26,7 @@ use std::sync::Arc;
 pub mod fu7;
 pub mod fu9;
 pub mod scene_gpu;
+pub mod sharpen;
 pub mod sr_backend;
 
 pub const NPARAMS: usize = 40;
@@ -337,6 +338,10 @@ pub struct Pipeline {
     fu7: Option<fu7::Fu7Gpu>,
     /// Fu9 silmask: input / logit buffers and kernels (None for every other model)
     fu9: Option<fu9::Fu9Gpu>,
+    /// Co1 + Fu9 sharpening (None until `enable_sharpen`); `sharp_on` switches it for the frame / benchmark without unloading Fu9
+    sharp: Option<sharpen::Sharpen>,
+    sharp_on: bool,
+    module: Arc<cudarc::driver::CudaModule>,
     engines: HashMap<usize, EngineSlot>,
     hole_iters: usize,
     finalized: bool,
@@ -513,7 +518,7 @@ impl Pipeline {
             focal_s: ((src_res as f64 / 2.0) / h_full) as f32,
             h_full: h_full as f32,
             bg: [meta.bg[0] as f32, meta.bg[1] as f32, meta.bg[2] as f32],
-            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs, fu7, fu9,
+            f_prep, f_fill, f_splat, f_close, f_closemin, f_warp, f_compose, f_d0half, f_viewvec, sig_mode, sig_dim, sigs, fu7, fu9, sharp: None, sharp_on: false, module: module.clone(),
             engines: engines.iter().map(|(r, p)| (*r, EngineSlot { path: p.clone(), eng: None })).collect(),
             hole_iters: 2, finalized: false,
             dyn_range: if meta.dynamic && meta.res_max > 0 { Some((meta.res_min.max(16), meta.res_max)) } else { None },
@@ -522,7 +527,106 @@ impl Pipeline {
             max_views, n_views: 0, disp_cfg, max_disp_px: MAX_TILE_PX, use_graph, graph: None, slots, scene,
         };
         me.ensure_engine(initial_res)?;
+        if let Ok(path) = std::env::var("IMPOSTOR_SHARPEN") {
+            if !path.trim().is_empty() {
+                me.enable_sharpen(Path::new(path.trim()), sharpen::SharpCfg::from_env())?;
+            }
+        }
         Ok(me)
+    }
+
+    /// Loads the Fu9 outline engine and switches the sharpening step on (Co1 style impostor engines only). The CUDA graph is
+    /// captured by `finalize`, which runs after this, so nothing has to be re-captured here.
+    pub fn enable_sharpen(&mut self, fu9_engine: &Path, cfg: sharpen::SharpCfg) -> Result<()> {
+        if self.finalized {
+            bail!("enable_sharpen must be called before finalize (use set_sharpen to switch it afterwards)");
+        }
+        self.stream.synchronize()?;
+        let s = sharpen::Sharpen::new(self, fu9_engine, cfg)?;
+        self.sharp = Some(s);
+        self.sharp_on = true;
+        Ok(())
+    }
+
+    /// A sharpening step is loaded (IMPOSTOR_SHARPEN / `enable_sharpen`).
+    pub fn sharpen_available(&self) -> bool {
+        self.sharp.is_some()
+    }
+    pub fn sharpen_on(&self) -> bool {
+        self.sharp.is_some() && self.sharp_on
+    }
+    /// Switches sharpening on / off (A/B in one process): runs one eager frame, then re-captures the graph.
+    pub fn set_sharpen(&mut self, on: bool, fp: &FrameParams) -> Result<()> {
+        if self.sharp.is_none() {
+            bail!("no sharpening step loaded: start with IMPOSTOR_SHARPEN=<fu9 engine>");
+        }
+        if on == self.sharp_on {
+            return Ok(());
+        }
+        self.stream.synchronize()?;
+        self.sharp_on = on;
+        self.upload_params_now(fp)?;
+        self.run_stages(&mut |_| Ok(()))?;
+        self.stream.synchronize()?;
+        if self.finalized {
+            self.recapture()?;
+        }
+        Ok(())
+    }
+
+    /// Loads a Fu9 outline engine at any time (the GUI opens models first and offers sharpening afterwards). Before `finalize` this is
+    /// `enable_sharpen`; afterwards the new step is loaded switched OFF and the graph is re-captured without it, so the caller then
+    /// switches it on with `set_sharpen`. A step that was loaded before is replaced (its buffers must not stay in a captured graph).
+    pub fn load_sharpen(&mut self, fu9_engine: &Path, cfg: sharpen::SharpCfg) -> Result<()> {
+        if !self.finalized {
+            return self.enable_sharpen(fu9_engine, cfg);
+        }
+        self.stream.synchronize()?;
+        let s = sharpen::Sharpen::new(self, fu9_engine, cfg)?;
+        self.graph = None; // the old graph may point into the step that is being dropped
+        self.sharp = Some(s);
+        self.sharp_on = false;
+        self.recapture()
+    }
+
+    /// The Fu9 engine file the loaded sharpening step came from.
+    pub fn sharpen_engine_path(&self) -> Option<PathBuf> {
+        self.sharp.as_ref().map(|s| s.engine_path().to_path_buf())
+    }
+
+    /// Settings of the loaded sharpening step.
+    pub fn sharpen_cfg(&self) -> Option<sharpen::SharpCfg> {
+        self.sharp.as_ref().map(|s| s.cfg)
+    }
+
+    /// Changes band / margin / cut / pull live (they live in a device buffer, so the captured graph picks them up). A new output size
+    /// is baked into the launch, so the graph is re-captured when that changed while sharpening is on.
+    pub fn set_sharpen_cfg(&mut self, cfg: sharpen::SharpCfg) -> Result<()> {
+        let res = self.res;
+        let cu = self.cu();
+        let Some(s) = self.sharp.as_mut() else {
+            bail!("no sharpening step loaded");
+        };
+        let old_n = s.out_n(res);
+        self.ctx.bind_to_thread()?;
+        s.set_cfg(cfg, cu)?;
+        let size_changed = s.out_n(res) != old_n;
+        if size_changed && self.sharp_on && self.finalized {
+            self.recapture()?;
+        }
+        Ok(())
+    }
+
+    /// Edge of the image compose / read-back see: the sharpened output size while sharpening is on, else the network resolution.
+    pub fn out_res(&self) -> usize {
+        match &self.sharp {
+            Some(s) if self.sharp_on => s.out_n(self.res),
+            _ => self.res,
+        }
+    }
+    /// the sharpened buffers when they have the same size as the network output (so read-backs keep their `res`-based layout)
+    fn sharp_same_res(&self) -> Option<&sharpen::Sharpen> {
+        self.sharp.as_ref().filter(|s| self.sharp_on && s.out_n(self.res) == self.res)
     }
 
     fn cu(&self) -> sys::CUstream {
@@ -720,6 +824,9 @@ impl Pipeline {
     /// The whole frame, stage by stage. `mark` is called after every stage (used by the profiler; no-op otherwise).
     fn run_stages(&self, mark: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
         self.run_net_stages(mark)?;
+        if let Some(s) = self.sharp.as_ref().filter(|_| self.sharp_on) {
+            s.run(self, mark)?;
+        }
         self.run_compose(mark)
     }
 
@@ -829,15 +936,20 @@ impl Pipeline {
             fu.draw(&self.stream, self.p.params, self.p.disp, self.disp_cfg.size().0 as usize, self.h_full)?;
             return mark("draw");
         }
-        let (wt, ws) = (self.res as i32, self.src_res as i32);
         let (p, st) = (&self.p, &self.stream);
+        // sharpened outputs (N x N) replace Co1's own when sharpening is on
+        let (c_rgb, c_nrm, c_alpha, c_depth, wt) = match self.sharp.as_ref().filter(|_| self.sharp_on) {
+            Some(s) => (s.p_rgb, s.p_nrm, s.p_alpha, s.p_depth, s.out_n(self.res) as i32),
+            None => (p.o_rgb, p.o_nrm, p.o_alpha, p.o_depth, self.res as i32),
+        };
+        let ws = self.src_res as i32;
         {
             let d = self.disp_cfg;
             let (ow, oh) = d.size();
             let (tile, cols, rows, sm) = (d.tile as i32, d.cols as i32, d.rows as i32, d.smooth as i32);
             let [b0, b1, b2] = self.bg;
             let mut b = st.launch_builder(&self.f_compose);
-            b.arg(&p.o_rgb).arg(&p.o_nrm).arg(&p.o_alpha).arg(&p.o_depth).arg(&p.raw).arg(&p.nrm16).arg(&p.depth16).arg(&p.params).arg(&p.disp)
+            b.arg(&c_rgb).arg(&c_nrm).arg(&c_alpha).arg(&c_depth).arg(&p.raw).arg(&p.nrm16).arg(&p.depth16).arg(&p.params).arg(&p.disp)
                 .arg(&ws).arg(&wt).arg(&tile).arg(&cols).arg(&rows).arg(&sm).arg(&b0).arg(&b1).arg(&b2);
             let cfg = LaunchConfig { grid_dim: ((ow + 15) / 16, (oh + 15) / 16, 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
             unsafe { b.launch(cfg)? };
@@ -1026,12 +1138,21 @@ impl Pipeline {
         self.dl(&self.glob, 5 * self.res * self.res)
     }
     pub fn dl_rgb(&self) -> Result<Vec<u16>> {
+        if let Some(s) = self.sharp_same_res() {
+            return self.dl(&s.s_rgb, 3 * self.res * self.res);
+        }
         self.dl(&self.o_rgb, 3 * self.res * self.res)
     }
     pub fn dl_alpha_logit(&self) -> Result<Vec<u16>> {
+        if let Some(s) = self.sharp_same_res() {
+            return self.dl(&s.s_alpha, self.res * self.res);
+        }
         self.dl(&self.o_alpha, self.res * self.res)
     }
     pub fn dl_nrm(&self) -> Result<Vec<u16>> {
+        if let Some(s) = self.sharp_same_res() {
+            return self.dl(&s.s_nrm, 3 * self.res * self.res);
+        }
         self.dl(&self.o_nrm, 3 * self.res * self.res)
     }
     /// Ground truth of source view `vt` as derived on the GPU: (world-space normals [3][HW], depth [HW]), both fp16.
@@ -1051,6 +1172,9 @@ impl Pipeline {
     }
     /// network depth if the engine has that output, else the warp's depth (see `net_depth`)
     pub fn dl_depth(&self) -> Result<Vec<u16>> {
+        if let Some(s) = self.sharp_same_res() {
+            return self.dl(&s.s_depth, self.res * self.res);
+        }
         self.dl(&self.o_depth, self.res * self.res)
     }
     /// the loaded engine of the current resolution produces depth itself (texture/geometry models)

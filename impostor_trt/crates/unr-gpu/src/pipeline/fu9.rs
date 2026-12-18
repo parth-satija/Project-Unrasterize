@@ -56,6 +56,11 @@ impl Fu9Gpu {
         Ok(Self { meta: meta.clone(), res, f_input, f_blur, f_draw, x, ero, logits, p_x, p_ero, p_logits })
     }
 
+    /// device pointer of the fp16 logits [1,1,res,res] (read by the sharpening kernel)
+    pub fn logits_ptr(&self) -> u64 {
+        self.p_logits
+    }
+
     pub fn check_and_bind(&self, e: &Engine, path: &Path) -> Result<()> {
         let r = self.res as i64;
         for (name, dims, ptr) in [("x", [1, N_CH as i64, r, r], self.p_x), ("logits", [1, 1, r, r], self.p_logits)] {

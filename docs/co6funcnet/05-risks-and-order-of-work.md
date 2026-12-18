@@ -24,7 +24,7 @@ description: The open risks of the curve approach and the planned order of work.
 4. The pipeline test with the frozen Model 1 at 512 and 1024 px, against bilinear magnification and M4's baseline, including GPU ms.
 5. Decide: train the Co6Funcnet sibling, or ship the curves as a deferrable pass.
 
-The silhouette of Fu8Curves has its own plan: [a 2D silhouette from the warped mask](08-plan-2d-silhouette.md).
+The silhouette of Fu8Curves is drawn by its own model: [Fu9 Silmask](04-pilot-fu9-silmask.md).
 
 > [!NOTE]
 > The deferred ideas are not part of this order of work.

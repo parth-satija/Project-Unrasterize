@@ -9,6 +9,7 @@
 use crate::asset::{self, HostAsset};
 use crate::geom::{azel_to_dir, camera_axes, dot, scale, V3};
 use crate::pipeline::scene_gpu::{SceneFrame, ScenePass, SrDraw, DEFAULT_SCENE_PASSES};
+use crate::pipeline::sharpen::SharpCfg;
 use crate::pipeline::{DispCfg, FrameParams, Meta, Pipeline};
 use crate::scene::{BuildParams, RenderState};
 use crate::sr_plan::{self, SrCfg, SrTracker};
@@ -918,6 +919,8 @@ impl Session {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         (w, h, self.meta.k, self.multires, self.pipe.res, self.pipe.src_res, self.lod, self.lod_scale.to_bits(), self.scene_ladder(), self.aov, self.scene.fingerprint(&self.engine.world)).hash(&mut hs);
+        // Co1 + Fu9 sharpening changes every sprite
+        (self.pipe.sharpen_on(), self.pipe.sharpen_cfg().map(|c| (c.band.to_bits(), c.margin.to_bits(), c.cut.to_bits(), c.pull))).hash(&mut hs);
         hs.finish()
     }
 
@@ -1051,6 +1054,63 @@ impl Session {
         if let Some(r) = next {
             self.set_target_res(r)?;
         }
+        Ok(())
+    }
+
+    // ---- Co1 + Fu9 edge sharpening --------------------------------------------------------------------------------------
+
+    /// The model can be sharpened: a Co1 style impostor engine (warp + network), not a signature or a curve / outline model.
+    pub fn sharpen_supported(&self) -> bool {
+        !self.meta.is_signature() && !self.meta.is_fu7()
+    }
+
+    /// A Fu9 outline engine is loaded (sharpening can be switched on and off without loading anything).
+    pub fn sharpen_loaded(&self) -> bool {
+        self.pipe.sharpen_available()
+    }
+
+    /// Sharpening is part of the frame right now.
+    pub fn sharpen_on(&self) -> bool {
+        self.pipe.sharpen_on()
+    }
+
+    pub fn sharpen_engine_path(&self) -> Option<PathBuf> {
+        self.pipe.sharpen_engine_path()
+    }
+
+    pub fn sharpen_cfg(&self) -> Option<SharpCfg> {
+        self.pipe.sharpen_cfg()
+    }
+
+    /// Loads a Fu9 engine (switched off; follow with `set_sharpen(true)`). Refused with a message when it does not match this model
+    /// (K, source resolution, camera, not a Fu9 engine); the session keeps working as before in that case.
+    pub fn load_sharpen(&mut self, engine: &Path, cfg: SharpCfg) -> Result<()> {
+        if !self.sharpen_supported() {
+            bail!("sharpening needs a Co1 style impostor model (warp + network), not a signature / curve model");
+        }
+        let _ = self.flush()?;
+        self.pipe.load_sharpen(engine, cfg)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Switches the sharpening step on or off (one eager frame and a graph re-capture). Scene mode re-renders every sprite, because the
+    /// cached ones were drawn with the other setting.
+    pub fn set_sharpen(&mut self, on: bool) -> Result<()> {
+        let _ = self.flush()?;
+        let (fp, _) = self.make_frame()?;
+        self.pipe.set_sharpen(on, &fp)?;
+        self.scene.sprites = Default::default();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// New band / margin / cut / pull / output size for the loaded sharpening step (scene sprites are re-rendered).
+    pub fn set_sharpen_cfg(&mut self, cfg: SharpCfg) -> Result<()> {
+        let _ = self.flush()?;
+        self.pipe.set_sharpen_cfg(cfg)?;
+        self.scene.sprites = Default::default();
+        self.dirty = true;
         Ok(())
     }
 

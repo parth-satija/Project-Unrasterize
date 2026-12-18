@@ -1428,4 +1428,102 @@ __global__ void k_fu9_draw(const float* P, const u16* x, const u16* logits, cons
     disp[i] = c;
 }
 
+// ============================================================================================================
+// Co1 + Fu9 sharpening (deterministic, no weights). Pipeline::enable_sharpen, pipeline/sharpen.rs.
+//
+// Fu9's logits are a smooth field whose zero level is the silhouette. Near that contour logit / |grad logit| is the signed distance
+// to it (> 0 inside) in logit-grid pixels, so a one pixel wide anti-aliased edge needs no contour extraction at all:
+//     alpha = clamp(0.5 + d, 0, 1),   d = logit / |grad logit| in OUTPUT pixels.
+// Co1's outputs are re-gridded to N x N (N = the output resolution, may exceed the network resolution). Within `band` network pixels of the
+// contour alpha comes from the curve; a pixel the curve newly covers (or that sits within `margin` px of the contour) takes its
+// colour / normal / depth from the point `margin - d` pixels further inside along the logit gradient, so no background halo bleeds in.
+// Far outside the band the network alpha is kept (times 1 - cut); far inside it is kept as it is: Fu9 can only trim or add edge
+// pixels, it never removes interior detail.
+// ============================================================================================================
+
+// Fu9 runs on the full source frame (ht = h_full, rel = 1) whatever crop Co1 renders: copy the frame parameters and override those two.
+__global__ void k_sharp_params(const float* P, float* P2, float h_full) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 40) return;
+    float v = P[i];
+    if (i == P_HT) v = h_full;
+    if (i == P_REL) v = 1.f;
+    P2[i] = v;
+}
+
+__device__ __forceinline__ float sh_sig(float x) { return 1.f / (1.f + expf(-x)); }
+
+// bilinear fetch of a W x W fp16 plane at pixel-centre position (x, y), clamped to the grid
+__device__ __forceinline__ float sh_bil(const u16* pl, int W, float x, float y) {
+    x = clampf(x, 0.f, (float)(W - 1));
+    y = clampf(y, 0.f, (float)(W - 1));
+    int x0 = min((int)floorf(x), W - 2), y0 = min((int)floorf(y), W - 2);
+    if (W < 2) return h2f(pl[0]);
+    float ax = x - (float)x0, ay = y - (float)y0;
+    float a = h2f(pl[y0 * W + x0]), b = h2f(pl[y0 * W + x0 + 1]), c = h2f(pl[(y0 + 1) * W + x0]), d = h2f(pl[(y0 + 1) * W + x0 + 1]);
+    float top = a + (b - a) * ax, bot = c + (d - c) * ax;
+    return top + (bot - top) * ay;
+}
+
+// same, for a logit plane: the probabilities are interpolated (as k_compose does), not the logits
+__device__ __forceinline__ float sh_bil_alpha(const u16* pl, int W, float x, float y) {
+    x = clampf(x, 0.f, (float)(W - 1));
+    y = clampf(y, 0.f, (float)(W - 1));
+    int x0 = min((int)floorf(x), W - 2), y0 = min((int)floorf(y), W - 2);
+    if (W < 2) return sh_sig(h2f(pl[0]));
+    float ax = x - (float)x0, ay = y - (float)y0;
+    float a = sh_sig(h2f(pl[y0 * W + x0])), b = sh_sig(h2f(pl[y0 * W + x0 + 1]));
+    float c = sh_sig(h2f(pl[(y0 + 1) * W + x0])), d = sh_sig(h2f(pl[(y0 + 1) * W + x0 + 1]));
+    float top = a + (b - a) * ax, bot = c + (d - c) * ax;
+    return top + (bot - top) * ay;
+}
+
+// one thread per OUTPUT pixel (N x N). o_* = Co1's outputs at Wt x Wt; logits = Fu9's at Wf x Wf (full frame); P = Co1's frame parameters
+// (P_REL = the central fraction of the full frame the crop spans). Outputs are planar fp16 at N x N; s_alpha is a logit like o_alpha.
+__global__ void k_sharpen(const u16* o_rgb, const u16* o_nrm, const u16* o_alpha, const u16* o_depth, const u16* logits, const float* P,
+                          u16* s_rgb, u16* s_nrm, u16* s_alpha, u16* s_depth, int Wt, int Wf, int N, const float* cfg) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * N) return;
+    int ox = i % N, oy = i / N;
+    float rel = P[P_REL];
+    // cfg lives on the device so the viewer can change it without re-capturing the CUDA graph:
+    // [0] band, [1] margin (both in NETWORK pixels: the halo is a few network pixels wide), [2] cut, [3] pull (> 0.5 = on)
+    float sc = (float)N / (float)Wt;
+    float band = cfg[0] * sc, margin = cfg[1] * sc, cut = cfg[2];
+    int pull = cfg[3] > 0.5f;
+    // output pixel -> network grid (own position) and -> Fu9 grid (the crop window inside the full frame)
+    float nx = ((float)ox + 0.5f) * (float)Wt / (float)N - 0.5f, ny = ((float)oy + 0.5f) * (float)Wt / (float)N - 0.5f;
+    float gx_ = (((float)ox + 0.5f) / (float)N * 2.f - 1.f) * rel, gy_ = (((float)oy + 0.5f) / (float)N * 2.f - 1.f) * rel;
+    float fx = (gx_ + 1.f) * 0.5f * (float)Wf - 0.5f, fy = (gy_ + 1.f) * 0.5f * (float)Wf - 0.5f;
+    float step = rel * (float)Wf / (float)N;   // Fu9 pixels per output pixel
+
+    float v = fu9_field(logits, 0, 0.f, Wf, fx, fy);
+    float gx = fu9_field(logits, 0, 0.f, Wf, fx + 0.5f, fy) - fu9_field(logits, 0, 0.f, Wf, fx - 0.5f, fy);
+    float gy = fu9_field(logits, 0, 0.f, Wf, fx, fy + 0.5f) - fu9_field(logits, 0, 0.f, Wf, fx, fy - 0.5f);
+    float gl = sqrtf(gx * gx + gy * gy);       // |grad| per Fu9 pixel
+    bool have = gl * step > 1e-6f;
+    float d = have ? v / (gl * step) : 0.f;    // signed distance to the contour in output pixels, > 0 inside
+
+    float a = sh_bil_alpha(o_alpha, Wt, nx, ny);
+    float sx = nx, sy = ny;
+    if (have) {
+        if (fabsf(d) <= band) a = clampf(0.5f + d, 0.f, 1.f);
+        else if (d < -band) a = a * (1.f - cut);
+        if (pull && d < margin && d >= -band) {
+            // move inward along the logit gradient by margin - d output pixels (in network pixels: * Wt / N)
+            float t = (margin - d) * (float)Wt / (float)N;
+            sx = nx + gx / gl * t;
+            sy = ny + gy / gl * t;
+        }
+    }
+    int HWt = Wt * Wt, HWn = N * N;
+    for (int c = 0; c < 3; c++) {
+        s_rgb[c * HWn + i] = f2h(sh_bil(o_rgb + c * HWt, Wt, sx, sy));
+        s_nrm[c * HWn + i] = f2h(sh_bil(o_nrm + c * HWt, Wt, sx, sy));
+    }
+    s_depth[i] = f2h(sh_bil(o_depth, Wt, sx, sy));
+    float pa = clampf(a, 1e-4f, 1.f - 1e-4f);
+    s_alpha[i] = f2h(logf(pa / (1.f - pa)));
+}
+
 }  // extern "C"
